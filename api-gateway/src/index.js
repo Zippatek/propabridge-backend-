@@ -24,6 +24,7 @@ app.use(limiter);
 
 // Routes
 app.use('/health', healthRoutes);
+app.use('/test', require('./routes/test'));
 
 // Root endpoint
 app.get('/', (req, res) => {

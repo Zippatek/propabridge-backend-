@@ -1,30 +1,22 @@
-const { Sequelize } = require('sequelize');
+const { Pool } = require('pg');
 require('dotenv').config();
 
-const sequelize = new Sequelize(
-    process.env.DB_NAME,
-    process.env.DB_USER,
-    process.env.DB_PASSWORD,
-    {
-        host: process.env.DB_HOST,
-        dialect: 'postgres',
-        logging: false,
-        dialectOptions: {
-            // ssl: {
-            //   require: true,
-            //   rejectUnauthorized: false
-            // }
-        }
-    }
-);
+const pool = new Pool({
+    host: process.env.DB_HOST,
+    user: process.env.DB_USER,
+    password: process.env.DB_PASSWORD,
+    database: process.env.DB_NAME,
+    port: process.env.DB_PORT || 5432,
+});
 
 const testConnection = async () => {
     try {
-        await sequelize.authenticate();
+        const client = await pool.connect();
         console.log('PostgreSQL connection established successfully.');
+        client.release();
     } catch (error) {
         console.error('Unable to connect to the database:', error);
     }
 };
 
-module.exports = { sequelize, testConnection };
+module.exports = { pool, testConnection };

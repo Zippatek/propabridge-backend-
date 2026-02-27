@@ -1,0 +1,2832 @@
+openapi: 3.0.3
+info:
+  title: Propabridge AI Real Estate Platform API
+  description: |
+    Complete REST API specification for Propabridge — an AI-powered real estate platform built on Google Cloud.
+    Covers user management, property listings, lead tracking, agent management, and AI-powered search.
+    
+    **Base URL:** `https://api.propabridge.com/v1`
+    
+    **Authentication:** All endpoints require a valid Firebase JWT token in the `Authorization: Bearer <token>` header, 
+    except for public endpoints marked with `[PUBLIC]`.
+    
+    **Rate Limits:** 100 requests/minute per user token
+    
+  version: 1.0.0
+  contact:
+    name: Zippatek Digital Ltd
+    email: api@propabridge.com
+  license:
+    name: Proprietary
+    url: https://propabridge.com/license
+
+servers:
+  - url: https://api.propabridge.com/v1
+    description: Production API
+  - url: https://staging-api.propabridge.com/v1
+    description: Staging API (for testing)
+  - url: http://localhost:3000/v1
+    description: Local development
+
+tags:
+  - name: Authentication
+    description: User sign-up, login, and KYC verification
+  - name: Users
+    description: User profile management and role-based access control
+  - name: Listings
+    description: Property listing CRUD operations and management
+  - name: Search
+    description: AI-powered semantic search and filters
+  - name: Leads
+    description: Lead capture, qualification, and tracking
+  - name: Agents
+    description: Agent profiles and availability management
+  - name: Neighborhoods
+    description: Neighborhood insights, amenities, and scoring
+  - name: Admin
+    description: Admin-only endpoints for dashboard, fraud alerts, and approvals
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Firebase JWT token obtained from authentication endpoint
+
+  schemas:
+    # ============ USER SCHEMAS ============
+    User:
+      type: object
+      required:
+        - id
+        - email
+        - phone
+        - role
+        - firstName
+        - lastName
+        - createdAt
+      properties:
+        id:
+          type: string
+          format: uuid
+          example: "550e8400-e29b-41d4-a716-446655440000"
+        email:
+          type: string
+          format: email
+          example: "john@example.com"
+        phone:
+          type: string
+          example: "+234 801 234 5678"
+        role:
+          type: string
+          enum: [buyer, landlord, agent, admin]
+          example: "buyer"
+        firstName:
+          type: string
+          example: "John"
+        lastName:
+          type: string
+          example: "Doe"
+        profilePicture:
+          type: string
+          format: uri
+          nullable: true
+          example: "https://storage.googleapis.com/propabridge-prod/users/550e8400.jpg"
+        bio:
+          type: string
+          nullable: true
+          example: "Looking for a 3-bedroom flat in Gwarinpa"
+        location:
+          type: string
+          nullable: true
+          example: "Abuja, Nigeria"
+        kycStatus:
+          type: string
+          enum: [pending, verified, rejected]
+          example: "verified"
+        kycDocument:
+          type: object
+          nullable: true
+          properties:
+            type:
+              type: string
+              enum: [national_id, passport, driver_license]
+            documentId:
+              type: string
+              example: "12345678"
+            verifiedAt:
+              type: string
+              format: date-time
+        preferences:
+          type: object
+          properties:
+            budget:
+              type: object
+              properties:
+                min:
+                  type: number
+                  example: 500000
+                max:
+                  type: number
+                  example: 3500000
+            propertyType:
+              type: array
+              items:
+                type: string
+              example: ["residential", "apartment"]
+            locations:
+              type: array
+              items:
+                type: string
+              example: ["Gwarinpa", "Maitama"]
+            notificationsEnabled:
+              type: boolean
+              example: true
+        createdAt:
+          type: string
+          format: date-time
+          example: "2026-02-24T09:00:00Z"
+        updatedAt:
+          type: string
+          format: date-time
+          example: "2026-02-24T15:30:00Z"
+
+    UserRegistration:
+      type: object
+      required:
+        - email
+        - password
+        - phone
+        - role
+        - firstName
+        - lastName
+      properties:
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          format: password
+          minLength: 8
+          description: Must contain uppercase, lowercase, number, and special character
+        phone:
+          type: string
+          pattern: '^\+234[0-9]{10}$'
+        role:
+          type: string
+          enum: [buyer, landlord, agent]
+        firstName:
+          type: string
+          minLength: 1
+        lastName:
+          type: string
+          minLength: 1
+
+    UserProfile:
+      type: object
+      properties:
+        firstName:
+          type: string
+        lastName:
+          type: string
+        bio:
+          type: string
+        location:
+          type: string
+        profilePicture:
+          type: string
+          format: uri
+        preferences:
+          type: object
+          properties:
+            budget:
+              type: object
+              properties:
+                min:
+                  type: number
+                max:
+                  type: number
+            propertyType:
+              type: array
+              items:
+                type: string
+            locations:
+              type: array
+              items:
+                type: string
+            notificationsEnabled:
+              type: boolean
+
+    # ============ LISTING SCHEMAS ============
+    Listing:
+      type: object
+      required:
+        - id
+        - title
+        - description
+        - price
+        - currency
+        - propertyType
+        - bedrooms
+        - bathrooms
+        - location
+        - ownerId
+        - status
+        - createdAt
+      properties:
+        id:
+          type: string
+          format: uuid
+          example: "660f8400-e29b-41d4-a716-446655440000"
+        title:
+          type: string
+          example: "3-Bedroom Luxury Apartment in Gwarinpa"
+        description:
+          type: string
+          example: "Modern apartment with gym, pool, and 24/7 security"
+        price:
+          type: number
+          format: double
+          example: 3500000
+        currency:
+          type: string
+          enum: [NGN, USD]
+          default: NGN
+        pricePerUnit:
+          type: string
+          enum: [year, month, day]
+          default: year
+          example: "year"
+        propertyType:
+          type: string
+          enum: [residential, apartment, commercial, land, office, warehouse]
+          example: "apartment"
+        bedrooms:
+          type: integer
+          example: 3
+        bathrooms:
+          type: integer
+          example: 2
+        area:
+          type: number
+          description: "Area in square meters"
+          example: 250
+        location:
+          type: object
+          required:
+            - address
+            - city
+            - state
+            - latitude
+            - longitude
+          properties:
+            address:
+              type: string
+              example: "123 Gwarinpa Street"
+            city:
+              type: string
+              example: "Abuja"
+            state:
+              type: string
+              example: "Federal Capital Territory"
+            postalCode:
+              type: string
+              nullable: true
+            latitude:
+              type: number
+              format: double
+              example: 9.0765
+            longitude:
+              type: number
+              format: double
+              example: 7.3986
+            neighborhood:
+              type: string
+              example: "Gwarinpa"
+        images:
+          type: array
+          items:
+            type: object
+            properties:
+              url:
+                type: string
+                format: uri
+              caption:
+                type: string
+              isMain:
+                type: boolean
+          example:
+            - url: "https://storage.googleapis.com/propabridge-prod/listings/660f8400-01.jpg"
+              caption: "Main living room"
+              isMain: true
+        amenities:
+          type: array
+          items:
+            type: string
+          example: ["gym", "pool", "security", "parking", "elevator"]
+        ownerId:
+          type: string
+          format: uuid
+          example: "550e8400-e29b-41d4-a716-446655440000"
+        ownerName:
+          type: string
+          example: "Jane Landlord"
+        ownerPhone:
+          type: string
+          nullable: true
+        documents:
+          type: array
+          items:
+            type: object
+            properties:
+              type:
+                type: string
+                enum: [title_deed, survey_plan, building_plan, tax_clearance]
+              url:
+                type: string
+                format: uri
+              uploadedAt:
+                type: string
+                format: date-time
+        status:
+          type: string
+          enum: [draft, pending_review, approved, rejected, archived]
+          example: "approved"
+        fraudScore:
+          type: number
+          description: "0-100, higher = more suspicious"
+          example: 5
+          minimum: 0
+          maximum: 100
+        fraudFlags:
+          type: array
+          items:
+            type: string
+          example: ["duplicate_listing", "suspicious_document"]
+        views:
+          type: integer
+          example: 145
+        favorites:
+          type: integer
+          example: 23
+        matchScore:
+          type: number
+          description: "AI recommendation match score (0-100) for current user"
+          nullable: true
+          example: 87
+        createdAt:
+          type: string
+          format: date-time
+          example: "2026-02-20T10:00:00Z"
+        updatedAt:
+          type: string
+          format: date-time
+          example: "2026-02-24T14:30:00Z"
+
+    ListingCreate:
+      type: object
+      required:
+        - title
+        - price
+        - propertyType
+        - bedrooms
+        - bathrooms
+        - location
+      properties:
+        title:
+          type: string
+          minLength: 10
+        description:
+          type: string
+        price:
+          type: number
+          exclusiveMinimum: 0
+        pricePerUnit:
+          type: string
+          enum: [year, month, day]
+          default: year
+        propertyType:
+          type: string
+          enum: [residential, apartment, commercial, land, office, warehouse]
+        bedrooms:
+          type: integer
+          minimum: 0
+        bathrooms:
+          type: integer
+          minimum: 0
+        area:
+          type: number
+          description: "Area in square meters"
+        location:
+          type: object
+          required:
+            - address
+            - city
+            - latitude
+            - longitude
+          properties:
+            address:
+              type: string
+            city:
+              type: string
+            state:
+              type: string
+            postalCode:
+              type: string
+            latitude:
+              type: number
+            longitude:
+              type: number
+            neighborhood:
+              type: string
+        amenities:
+          type: array
+          items:
+            type: string
+        documents:
+          type: array
+          items:
+            type: object
+            properties:
+              type:
+                type: string
+              fileId:
+                type: string
+                description: "Google Cloud Storage file ID"
+
+    ListingUpdate:
+      type: object
+      properties:
+        title:
+          type: string
+        description:
+          type: string
+        price:
+          type: number
+        propertyType:
+          type: string
+        bedrooms:
+          type: integer
+        bathrooms:
+          type: integer
+        area:
+          type: number
+        location:
+          type: object
+          properties:
+            address:
+              type: string
+            neighborhood:
+              type: string
+        amenities:
+          type: array
+          items:
+            type: string
+        status:
+          type: string
+          enum: [draft, pending_review, approved, rejected, archived]
+
+    # ============ SEARCH & RECOMMENDATION SCHEMAS ============
+    SearchQuery:
+      type: object
+      required:
+        - query
+      properties:
+        query:
+          type: string
+          description: "Natural language search query"
+          example: "3-bedroom flat in Gwarinpa under 3.5 million naira"
+        filters:
+          type: object
+          properties:
+            propertyType:
+              type: array
+              items:
+                type: string
+            priceRange:
+              type: object
+              properties:
+                min:
+                  type: number
+                max:
+                  type: number
+            bedrooms:
+              type: object
+              properties:
+                min:
+                  type: integer
+                max:
+                  type: integer
+            locations:
+              type: array
+              items:
+                type: string
+            radius:
+              type: number
+              description: "Search radius in kilometers from a location"
+        sortBy:
+          type: string
+          enum: [relevance, price_asc, price_desc, newest, popularity]
+          default: relevance
+        limit:
+          type: integer
+          default: 20
+          maximum: 100
+        offset:
+          type: integer
+          default: 0
+
+    SearchResult:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        title:
+          type: string
+        price:
+          type: number
+        pricePerUnit:
+          type: string
+        propertyType:
+          type: string
+        bedrooms:
+          type: integer
+        bathrooms:
+          type: integer
+        location:
+          type: object
+          properties:
+            address:
+              type: string
+            neighborhood:
+              type: string
+            latitude:
+              type: number
+            longitude:
+              type: number
+        mainImage:
+          type: string
+          format: uri
+        matchScore:
+          type: number
+          description: "AI relevance score 0-100"
+        distance:
+          type: number
+          nullable: true
+          description: "Distance from search center in km"
+
+    SearchResponse:
+      type: object
+      properties:
+        query:
+          type: string
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/SearchResult'
+        totalResults:
+          type: integer
+        limit:
+          type: integer
+        offset:
+          type: integer
+        executionTime:
+          type: number
+          description: "Query execution time in milliseconds"
+
+    RecommendationFeed:
+      type: object
+      properties:
+        userId:
+          type: string
+          format: uuid
+        listings:
+          type: array
+          items:
+            type: object
+            properties:
+              listing:
+                $ref: '#/components/schemas/Listing'
+              matchScore:
+                type: number
+              reason:
+                type: string
+                example: "Matches your budget and location preferences"
+        lastUpdated:
+          type: string
+          format: date-time
+
+    # ============ LEAD SCHEMAS ============
+    Lead:
+      type: object
+      required:
+        - id
+        - userId
+        - listingId
+        - status
+        - createdAt
+      properties:
+        id:
+          type: string
+          format: uuid
+        userId:
+          type: string
+          format: uuid
+        userName:
+          type: string
+        userEmail:
+          type: string
+        userPhone:
+          type: string
+        listingId:
+          type: string
+          format: uuid
+        listingTitle:
+          type: string
+        listingPrice:
+          type: number
+        source:
+          type: string
+          enum: [search, chatbot, direct, recommendation]
+          description: "How the lead was generated"
+        intent:
+          type: string
+          enum: [buy, rent, inquire]
+          example: "rent"
+        qualificationScore:
+          type: number
+          minimum: 0
+          maximum: 100
+          description: "AI-calculated buyer intent score"
+          example: 85
+        status:
+          type: string
+          enum: [new, contacted, qualified, viewed, negotiating, closed, cold]
+          example: "qualified"
+        assignedAgentId:
+          type: string
+          format: uuid
+          nullable: true
+        assignedAgentName:
+          type: string
+          nullable: true
+        notes:
+          type: string
+          nullable: true
+        interactions:
+          type: array
+          items:
+            type: object
+            properties:
+              type:
+                type: string
+                enum: [call, sms, whatsapp, email, in_person_visit]
+              timestamp:
+                type: string
+                format: date-time
+              notes:
+                type: string
+        followUpScheduled:
+          type: string
+          format: date-time
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    LeadCreate:
+      type: object
+      required:
+        - listingId
+        - intent
+      properties:
+        listingId:
+          type: string
+          format: uuid
+        intent:
+          type: string
+          enum: [buy, rent, inquire]
+        notes:
+          type: string
+
+    LeadUpdate:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [new, contacted, qualified, viewed, negotiating, closed, cold]
+        assignedAgentId:
+          type: string
+          format: uuid
+        notes:
+          type: string
+        followUpScheduled:
+          type: string
+          format: date-time
+
+    # ============ AGENT SCHEMAS ============
+    Agent:
+      type: object
+      required:
+        - id
+        - userId
+        - name
+        - email
+        - phone
+        - status
+      properties:
+        id:
+          type: string
+          format: uuid
+        userId:
+          type: string
+          format: uuid
+        name:
+          type: string
+        email:
+          type: string
+          format: email
+        phone:
+          type: string
+        profilePicture:
+          type: string
+          format: uri
+          nullable: true
+        bio:
+          type: string
+          nullable: true
+        licenseNumber:
+          type: string
+          example: "RE/ABJ/2024/001"
+        licenseExpiry:
+          type: string
+          format: date
+        specializations:
+          type: array
+          items:
+            type: string
+          example: ["residential", "commercial", "land"]
+        rating:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 5
+          example: 4.7
+        reviewCount:
+          type: integer
+          example: 42
+        yearsExperience:
+          type: integer
+          example: 5
+        status:
+          type: string
+          enum: [active, inactive, suspended]
+          example: "active"
+        availability:
+          type: object
+          properties:
+            workDays:
+              type: array
+              items:
+                type: string
+                enum: [Monday, Tuesday, Wednesday, Thursday, Friday, Saturday, Sunday]
+            workHours:
+              type: object
+              properties:
+                start:
+                  type: string
+                  format: time
+                end:
+                  type: string
+                  format: time
+        leadsAssigned:
+          type: integer
+          example: 12
+        dealsCompleted:
+          type: integer
+          example: 8
+        totalSalesValue:
+          type: number
+          example: 250000000
+        calendarId:
+          type: string
+          description: "Google Calendar ID for scheduling"
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    AgentCreate:
+      type: object
+      required:
+        - name
+        - email
+        - phone
+        - licenseNumber
+        - licenseExpiry
+      properties:
+        name:
+          type: string
+        email:
+          type: string
+          format: email
+        phone:
+          type: string
+        licenseNumber:
+          type: string
+        licenseExpiry:
+          type: string
+          format: date
+        bio:
+          type: string
+        specializations:
+          type: array
+          items:
+            type: string
+        availability:
+          type: object
+          properties:
+            workDays:
+              type: array
+              items:
+                type: string
+            workHours:
+              type: object
+              properties:
+                start:
+                  type: string
+                end:
+                  type: string
+
+    # ============ NEIGHBORHOOD SCHEMAS ============
+    Neighborhood:
+      type: object
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+          example: "Gwarinpa"
+        city:
+          type: string
+          example: "Abuja"
+        center:
+          type: object
+          properties:
+            latitude:
+              type: number
+            longitude:
+              type: number
+        safetyScore:
+          type: number
+          minimum: 0
+          maximum: 100
+          description: "Safety/security rating"
+        amenities:
+          type: object
+          properties:
+            schools:
+              type: array
+              items:
+                type: object
+                properties:
+                  name:
+                    type: string
+                  distance:
+                    type: number
+                    description: "Distance in km"
+            hospitals:
+              type: array
+              items:
+                type: object
+            markets:
+              type: array
+              items:
+                type: object
+            transit:
+              type: array
+              items:
+                type: object
+        averagePrice:
+          type: number
+          description: "Average property price in area"
+        listingCount:
+          type: integer
+          description: "Number of listings in area"
+        population:
+          type: integer
+          nullable: true
+        demographics:
+          type: object
+          nullable: true
+          properties:
+            averageIncome:
+              type: string
+        reviews:
+          type: array
+          items:
+            type: object
+            properties:
+              author:
+                type: string
+              rating:
+                type: number
+              text:
+                type: string
+              createdAt:
+                type: string
+                format: date-time
+
+    # ============ ADMIN SCHEMAS ============
+    AdminFraudAlert:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        listingId:
+          type: string
+          format: uuid
+        listingTitle:
+          type: string
+        fraudScore:
+          type: number
+          minimum: 0
+          maximum: 100
+        flags:
+          type: array
+          items:
+            type: string
+          example: ["duplicate_listing", "invalid_document", "price_anomaly"]
+        status:
+          type: string
+          enum: [pending_review, resolved, false_positive]
+        assignedTo:
+          type: string
+          nullable: true
+        notes:
+          type: string
+          nullable: true
+        detectedAt:
+          type: string
+          format: date-time
+        resolvedAt:
+          type: string
+          format: date-time
+          nullable: true
+
+    AdminAnalytics:
+      type: object
+      properties:
+        dateRange:
+          type: object
+          properties:
+            start:
+              type: string
+              format: date
+            end:
+              type: string
+              format: date
+        listings:
+          type: object
+          properties:
+            total:
+              type: integer
+            approved:
+              type: integer
+            pending:
+              type: integer
+            rejected:
+              type: integer
+            avgTime:
+              type: number
+              description: "Average approval time in hours"
+        leads:
+          type: object
+          properties:
+            total:
+              type: integer
+            qualified:
+              type: integer
+            converted:
+              type: integer
+            conversionRate:
+              type: number
+              format: double
+        users:
+          type: object
+          properties:
+            total:
+              type: integer
+            newThisWeek:
+              type: integer
+            byRole:
+              type: object
+              properties:
+                buyers:
+                  type: integer
+                landlords:
+                  type: integer
+                agents:
+                  type: integer
+        revenue:
+          type: object
+          properties:
+            totalSalesValue:
+              type: number
+            avgTransactionValue:
+              type: number
+            topAgents:
+              type: array
+              items:
+                type: object
+                properties:
+                  agentId:
+                    type: string
+                  name:
+                    type: string
+                  salesValue:
+                    type: number
+
+    # ============ ERROR SCHEMAS ============
+    Error:
+      type: object
+      required:
+        - code
+        - message
+      properties:
+        code:
+          type: string
+          example: "VALIDATION_ERROR"
+        message:
+          type: string
+          example: "Invalid email format"
+        details:
+          type: object
+          nullable: true
+
+    NotFound:
+      allOf:
+        - $ref: '#/components/schemas/Error'
+        - type: object
+          properties:
+            code:
+              example: "NOT_FOUND"
+            message:
+              example: "Resource not found"
+
+    Unauthorized:
+      allOf:
+        - $ref: '#/components/schemas/Error'
+        - type: object
+          properties:
+            code:
+              example: "UNAUTHORIZED"
+            message:
+              example: "Missing or invalid authentication token"
+
+    Forbidden:
+      allOf:
+        - $ref: '#/components/schemas/Error'
+        - type: object
+          properties:
+            code:
+              example: "FORBIDDEN"
+            message:
+              example: "You do not have permission to access this resource"
+
+# ============ AUTHENTICATION ENDPOINTS ============
+paths:
+  /auth/register:
+    post:
+      operationId: registerUser
+      tags:
+        - Authentication
+      summary: Register a new user
+      description: |
+        Create a new user account. Available roles are buyer, landlord, and agent.
+        A verification email will be sent to the provided email address.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UserRegistration'
+      responses:
+        '201':
+          description: User registered successfully
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                    example: "Registration successful. Verification email sent."
+                  userId:
+                    type: string
+                    format: uuid
+                  email:
+                    type: string
+        '400':
+          description: Invalid input or validation error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Email already registered
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /auth/login:
+    post:
+      operationId: loginUser
+      tags:
+        - Authentication
+      summary: Login user
+      description: |
+        Authenticate user and return Firebase JWT token.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - email
+                - password
+              properties:
+                email:
+                  type: string
+                  format: email
+                password:
+                  type: string
+                  format: password
+      responses:
+        '200':
+          description: Login successful
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  token:
+                    type: string
+                    description: Firebase JWT token for subsequent requests
+                  user:
+                    $ref: '#/components/schemas/User'
+                  expiresIn:
+                    type: integer
+                    description: Token expiration in seconds
+        '401':
+          description: Invalid credentials
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Unauthorized'
+
+  /auth/verify-otp:
+    post:
+      operationId: verifyOTP
+      tags:
+        - Authentication
+      summary: Verify phone OTP
+      description: |
+        Verify a one-time password sent to user's phone number.
+        Used during registration or password reset flow.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - phone
+                - otp
+              properties:
+                phone:
+                  type: string
+                otp:
+                  type: string
+                  pattern: '^\d{6}$'
+      responses:
+        '200':
+          description: OTP verified successfully
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  verified:
+                    type: boolean
+                  token:
+                    type: string
+        '400':
+          description: Invalid OTP
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /auth/kyc/submit:
+    post:
+      operationId: submitKYC
+      tags:
+        - Authentication
+      summary: Submit KYC documents
+      description: |
+        Submit Know Your Customer documents for verification.
+        Landlords and agents must complete KYC before listing properties.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - documentType
+                - documentId
+                - documentImageUrl
+              properties:
+                documentType:
+                  type: string
+                  enum: [national_id, passport, driver_license]
+                documentId:
+                  type: string
+                documentImageUrl:
+                  type: string
+                  format: uri
+                  description: "URL to uploaded document image in Cloud Storage"
+      responses:
+        '202':
+          description: KYC submission received for review
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  kycStatus:
+                    type: string
+                    enum: [pending, verified, rejected]
+                  message:
+                    type: string
+        '400':
+          description: Invalid documents or missing information
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Unauthorized'
+
+# ============ USER MANAGEMENT ENDPOINTS ============
+  /users/{userId}:
+    get:
+      operationId: getUser
+      tags:
+        - Users
+      summary: Get user profile
+      description: |
+        Retrieve a user's profile information.
+        Users can view their own profile; admins can view any profile.
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: path
+          name: userId
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: User profile retrieved
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Unauthorized'
+        '403':
+          description: Forbidden - insufficient permissions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Forbidden'
+        '404':
+          description: User not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotFound'
+
+    patch:
+      operationId: updateUser
+      tags:
+        - Users
+      summary: Update user profile
+      description: |
+        Update user profile information.
+        Users can only update their own profile.
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: path
+          name: userId
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UserProfile'
+      responses:
+        '200':
+          description: Profile updated successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+        '400':
+          description: Invalid input
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Unauthorized'
+        '403':
+          description: Forbidden - cannot modify other users
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Forbidden'
+        '404':
+          description: User not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotFound'
+
+  /users/{userId}/preferences:
+    get:
+      operationId: getUserPreferences
+      tags:
+        - Users
+      summary: Get user preferences
+      description: |
+        Retrieve user's saved search preferences and notification settings.
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: path
+          name: userId
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: User preferences retrieved
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  budget:
+                    type: object
+                  propertyType:
+                    type: array
+                  locations:
+                    type: array
+                  notificationsEnabled:
+                    type: boolean
+
+    put:
+      operationId: updateUserPreferences
+      tags:
+        - Users
+      summary: Update user preferences
+      description: |
+        Update user's search preferences and notification settings.
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: path
+          name: userId
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                budget:
+                  type: object
+                  properties:
+                    min:
+                      type: number
+                    max:
+                      type: number
+                propertyType:
+                  type: array
+                  items:
+                    type: string
+                locations:
+                  type: array
+                  items:
+                    type: string
+                notificationsEnabled:
+                  type: boolean
+      responses:
+        '200':
+          description: Preferences updated
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /users:
+    get:
+      operationId: listUsers
+      tags:
+        - Users
+      summary: List all users (admin only)
+      description: |
+        List all users in the system with optional filters.
+        Requires admin role.
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: query
+          name: role
+          schema:
+            type: string
+            enum: [buyer, landlord, agent, admin]
+          description: Filter by user role
+        - in: query
+          name: kycStatus
+          schema:
+            type: string
+            enum: [pending, verified, rejected]
+          description: Filter by KYC verification status
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            default: 20
+        - in: query
+          name: offset
+          schema:
+            type: integer
+            default: 0
+      responses:
+        '200':
+          description: Users list retrieved
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  users:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/User'
+                  total:
+                    type: integer
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Unauthorized'
+        '403':
+          description: Forbidden - admin role required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Forbidden'
+
+# ============ LISTING ENDPOINTS ============
+  /listings:
+    get:
+      operationId: listListings
+      tags:
+        - Listings
+      summary: List all approved listings [PUBLIC]
+      description: |
+        Retrieve approved property listings with optional filters.
+        Public endpoint - no authentication required.
+      parameters:
+        - in: query
+          name: propertyType
+          schema:
+            type: array
+            items:
+              type: string
+            style: form
+            explode: true
+          description: Filter by property type
+        - in: query
+          name: priceMin
+          schema:
+            type: number
+        - in: query
+          name: priceMax
+          schema:
+            type: number
+        - in: query
+          name: bedrooms
+          schema:
+            type: array
+            items:
+              type: integer
+            style: form
+            explode: true
+        - in: query
+          name: city
+          schema:
+            type: string
+          description: Filter by city
+        - in: query
+          name: neighborhood
+          schema:
+            type: string
+          description: Filter by neighborhood
+        - in: query
+          name: sortBy
+          schema:
+            type: string
+            enum: [newest, price_asc, price_desc, popularity]
+            default: newest
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            default: 20
+            maximum: 100
+        - in: query
+          name: offset
+          schema:
+            type: integer
+            default: 0
+      responses:
+        '200':
+          description: Listings retrieved successfully
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  listings:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Listing'
+                  total:
+                    type: integer
+                  limit:
+                    type: integer
+                  offset:
+                    type: integer
+
+    post:
+      operationId: createListing
+      tags:
+        - Listings
+      summary: Create a new property listing
+      description: |
+        Create a new property listing.
+        Only landlords and agents with verified KYC can create listings.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ListingCreate'
+      responses:
+        '201':
+          description: Listing created successfully
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  listing:
+                    $ref: '#/components/schemas/Listing'
+                  message:
+                    type: string
+                    example: "Listing submitted for fraud verification"
+        '400':
+          description: Invalid input
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Unauthorized'
+        '403':
+          description: Forbidden - landlord role and verified KYC required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Forbidden'
+
+  /listings/{listingId}:
+    get:
+      operationId: getListing
+      tags:
+        - Listings
+      summary: Get listing details [PUBLIC]
+      description: |
+        Retrieve complete details for a single property listing.
+        Public endpoint - no authentication required.
+      parameters:
+        - in: path
+          name: listingId
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Listing retrieved successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Listing'
+        '404':
+          description: Listing not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotFound'
+
+    patch:
+      operationId: updateListing
+      tags:
+        - Listings
+      summary: Update a listing
+      description: |
+        Update listing details.
+        Only listing owner can update; cannot modify status (admin only).
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: path
+          name: listingId
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ListingUpdate'
+      responses:
+        '200':
+          description: Listing updated successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Listing'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Unauthorized'
+        '403':
+          description: Forbidden - only owner can modify
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Forbidden'
+        '404':
+          description: Listing not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotFound'
+
+    delete:
+      operationId: deleteListing
+      tags:
+        - Listings
+      summary: Delete a listing (archive)
+      description: |
+        Archive a listing - marks it as deleted but keeps history.
+        Only listing owner or admin can delete.
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: path
+          name: listingId
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '204':
+          description: Listing deleted successfully
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Unauthorized'
+        '403':
+          description: Forbidden - only owner or admin can delete
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Forbidden'
+        '404':
+          description: Listing not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotFound'
+
+  /listings/{listingId}/similar:
+    get:
+      operationId: getSimilarListings
+      tags:
+        - Listings
+      summary: Get similar listings
+      description: |
+        Retrieve listings similar to the specified listing using AI recommendation engine.
+      parameters:
+        - in: path
+          name: listingId
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            default: 5
+      responses:
+        '200':
+          description: Similar listings retrieved
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  listings:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Listing'
+
+  /listings/{listingId}/views:
+    post:
+      operationId: recordListingView
+      tags:
+        - Listings
+      summary: Record a listing view
+      description: |
+        Increment view count for a listing. Used for popularity tracking.
+      parameters:
+        - in: path
+          name: listingId
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '204':
+          description: View recorded
+
+  /listings/{listingId}/favorite:
+    post:
+      operationId: favoriteListing
+      tags:
+        - Listings
+      summary: Add listing to favorites
+      description: |
+        Add a listing to user's saved/favorite listings.
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: path
+          name: listingId
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '201':
+          description: Listing added to favorites
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Unauthorized'
+
+    delete:
+      operationId: unfavoriteListing
+      tags:
+        - Listings
+      summary: Remove listing from favorites
+      description: |
+        Remove a listing from user's favorites.
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: path
+          name: listingId
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '204':
+          description: Listing removed from favorites
+
+  /listings/user/{userId}:
+    get:
+      operationId: getUserListings
+      tags:
+        - Listings
+      summary: Get listings for a user
+      description: |
+        Get all listings owned by a specific user (landlord).
+        Public - shows only approved listings.
+      parameters:
+        - in: path
+          name: userId
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            default: 20
+        - in: query
+          name: offset
+          schema:
+            type: integer
+            default: 0
+      responses:
+        '200':
+          description: User listings retrieved
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  listings:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Listing'
+                  total:
+                    type: integer
+
+# ============ SEARCH ENDPOINTS ============
+  /search:
+    post:
+      operationId: semanticSearch
+      tags:
+        - Search
+      summary: AI-powered semantic search [PUBLIC]
+      description: |
+        Search for properties using natural language and AI.
+        Parses intent using Gemini NLP, retrieves similar listings using embeddings.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SearchQuery'
+      responses:
+        '200':
+          description: Search results retrieved
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SearchResponse'
+        '400':
+          description: Invalid search query
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /search/history:
+    get:
+      operationId: getSearchHistory
+      tags:
+        - Search
+      summary: Get user's search history
+      description: |
+        Retrieve user's previous search queries.
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            default: 20
+      responses:
+        '200':
+          description: Search history retrieved
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  searches:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        query:
+                          type: string
+                        resultsCount:
+                          type: integer
+                        timestamp:
+                          type: string
+                          format: date-time
+
+  /recommendations:
+    get:
+      operationId: getUserRecommendations
+      tags:
+        - Search
+      summary: Get personalized recommendations
+      description: |
+        Get AI-powered personalized property recommendations based on user preferences.
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            default: 10
+      responses:
+        '200':
+          description: Recommendations retrieved
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecommendationFeed'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Unauthorized'
+
+# ============ LEAD ENDPOINTS ============
+  /leads:
+    post:
+      operationId: createLead
+      tags:
+        - Leads
+      summary: Create a new lead
+      description: |
+        Create a lead when user shows interest in a property.
+        Automatically qualifies lead using AI and assigns to agent.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LeadCreate'
+      responses:
+        '201':
+          description: Lead created and qualified
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  lead:
+                    $ref: '#/components/schemas/Lead'
+                  qualificationScore:
+                    type: number
+                  suggestedAgent:
+                    type: object
+                    properties:
+                      agentId:
+                        type: string
+                      name:
+                        type: string
+                      phone:
+                        type: string
+                  followUpMessage:
+                    type: string
+        '400':
+          description: Invalid input
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Unauthorized'
+
+    get:
+      operationId: listLeads
+      tags:
+        - Leads
+      summary: List leads (agent/admin)
+      description: |
+        List leads assigned to user (agent) or all leads (admin).
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: query
+          name: status
+          schema:
+            type: string
+            enum: [new, contacted, qualified, viewed, negotiating, closed, cold]
+        - in: query
+          name: assignedTo
+          schema:
+            type: string
+            format: uuid
+          description: Filter by assigned agent ID
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            default: 20
+        - in: query
+          name: offset
+          schema:
+            type: integer
+            default: 0
+      responses:
+        '200':
+          description: Leads list retrieved
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  leads:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Lead'
+                  total:
+                    type: integer
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Unauthorized'
+
+  /leads/{leadId}:
+    get:
+      operationId: getLead
+      tags:
+        - Leads
+      summary: Get lead details
+      description: |
+        Retrieve full lead information.
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: path
+          name: leadId
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Lead retrieved
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Lead'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Unauthorized'
+        '404':
+          description: Lead not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotFound'
+
+    patch:
+      operationId: updateLead
+      tags:
+        - Leads
+      summary: Update lead status
+      description: |
+        Update lead information, status, and assignment.
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: path
+          name: leadId
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LeadUpdate'
+      responses:
+        '200':
+          description: Lead updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Lead'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Unauthorized'
+        '404':
+          description: Lead not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotFound'
+
+  /leads/{leadId}/schedule-viewing:
+    post:
+      operationId: scheduleViewing
+      tags:
+        - Leads
+      summary: Schedule a property viewing
+      description: |
+        Schedule a viewing for a lead. Syncs with agent's Google Calendar
+        and sends WhatsApp confirmation to lead.
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: path
+          name: leadId
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - dateTime
+              properties:
+                dateTime:
+                  type: string
+                  format: date-time
+                notes:
+                  type: string
+      responses:
+        '201':
+          description: Viewing scheduled
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  viewingId:
+                    type: string
+                  scheduledAt:
+                    type: string
+                    format: date-time
+                  confirmationMessage:
+                    type: string
+        '400':
+          description: Invalid date/time
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Unauthorized'
+
+# ============ AGENT ENDPOINTS ============
+  /agents:
+    get:
+      operationId: listAgents
+      tags:
+        - Agents
+      summary: List all agents [PUBLIC]
+      description: |
+        List all active real estate agents with ratings and specializations.
+      parameters:
+        - in: query
+          name: specialization
+          schema:
+            type: array
+            items:
+              type: string
+            style: form
+            explode: true
+          description: Filter by specialization
+        - in: query
+          name: minRating
+          schema:
+            type: number
+            default: 0
+            maximum: 5
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            default: 20
+        - in: query
+          name: offset
+          schema:
+            type: integer
+            default: 0
+      responses:
+        '200':
+          description: Agents list retrieved
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  agents:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Agent'
+                  total:
+                    type: integer
+
+    post:
+      operationId: createAgent
+      tags:
+        - Agents
+      summary: Register as an agent
+      description: |
+        Register a new agent. User must have landlord role or be approved by admin.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AgentCreate'
+      responses:
+        '201':
+          description: Agent registered
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  agent:
+                    $ref: '#/components/schemas/Agent'
+                  message:
+                    type: string
+                    example: "Agent profile created. License verification pending."
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Unauthorized'
+
+  /agents/{agentId}:
+    get:
+      operationId: getAgent
+      tags:
+        - Agents
+      summary: Get agent profile [PUBLIC]
+      description: |
+        Get detailed agent profile including ratings and transaction history.
+      parameters:
+        - in: path
+          name: agentId
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Agent profile retrieved
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent'
+        '404':
+          description: Agent not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotFound'
+
+    patch:
+      operationId: updateAgent
+      tags:
+        - Agents
+      summary: Update agent profile
+      description: |
+        Update agent information. Only agent or admin can update.
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: path
+          name: agentId
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AgentCreate'
+      responses:
+        '200':
+          description: Agent updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Unauthorized'
+
+  /agents/{agentId}/availability:
+    get:
+      operationId: getAgentAvailability
+      tags:
+        - Agents
+      summary: Get agent's availability calendar
+      description: |
+        Get agent's available time slots for the next 30 days.
+      parameters:
+        - in: path
+          name: agentId
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - in: query
+          name: startDate
+          schema:
+            type: string
+            format: date
+        - in: query
+          name: endDate
+          schema:
+            type: string
+            format: date
+      responses:
+        '200':
+          description: Availability retrieved
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  agentId:
+                    type: string
+                  availableSlots:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        date:
+                          type: string
+                          format: date
+                        startTime:
+                          type: string
+                          format: time
+                        endTime:
+                          type: string
+                          format: time
+                        available:
+                          type: boolean
+
+# ============ NEIGHBORHOOD ENDPOINTS ============
+  /neighborhoods:
+    get:
+      operationId: listNeighborhoods
+      tags:
+        - Neighborhoods
+      summary: List neighborhoods [PUBLIC]
+      description: |
+        List all neighborhoods with amenity data and scores.
+      parameters:
+        - in: query
+          name: city
+          schema:
+            type: string
+          description: Filter by city
+        - in: query
+          name: minSafetyScore
+          schema:
+            type: number
+            minimum: 0
+            maximum: 100
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            default: 20
+      responses:
+        '200':
+          description: Neighborhoods list retrieved
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  neighborhoods:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Neighborhood'
+                  total:
+                    type: integer
+
+  /neighborhoods/{neighborhoodId}:
+    get:
+      operationId: getNeighborhood
+      tags:
+        - Neighborhoods
+      summary: Get neighborhood details [PUBLIC]
+      description: |
+        Get detailed information about a neighborhood including amenities,
+        safety score, average prices, and reviews.
+      parameters:
+        - in: path
+          name: neighborhoodId
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Neighborhood details retrieved
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Neighborhood'
+        '404':
+          description: Neighborhood not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotFound'
+
+# ============ ADMIN ENDPOINTS ============
+  /admin/fraud-alerts:
+    get:
+      operationId: listFraudAlerts
+      tags:
+        - Admin
+      summary: List fraud alerts (admin only)
+      description: |
+        List flagged listings for fraud review.
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: query
+          name: status
+          schema:
+            type: string
+            enum: [pending_review, resolved, false_positive]
+        - in: query
+          name: minScore
+          schema:
+            type: number
+            default: 50
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            default: 20
+      responses:
+        '200':
+          description: Fraud alerts retrieved
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  alerts:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/AdminFraudAlert'
+                  total:
+                    type: integer
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Unauthorized'
+        '403':
+          description: Forbidden - admin role required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Forbidden'
+
+  /admin/fraud-alerts/{alertId}:
+    patch:
+      operationId: resolveFraudAlert
+      tags:
+        - Admin
+      summary: Resolve fraud alert (admin only)
+      description: |
+        Review and resolve a fraud alert - either approve listing or reject it.
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: path
+          name: alertId
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - status
+              properties:
+                status:
+                  type: string
+                  enum: [resolved, false_positive]
+                listingApproved:
+                  type: boolean
+                notes:
+                  type: string
+      responses:
+        '200':
+          description: Alert resolved
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminFraudAlert'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Unauthorized'
+        '403':
+          description: Forbidden - admin role required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Forbidden'
+
+  /admin/analytics:
+    get:
+      operationId: getAnalytics
+      tags:
+        - Admin
+      summary: Get platform analytics (admin only)
+      description: |
+        Get comprehensive analytics for the platform including listings,
+        leads, users, and revenue metrics.
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: query
+          name: startDate
+          schema:
+            type: string
+            format: date
+          required: true
+        - in: query
+          name: endDate
+          schema:
+            type: string
+            format: date
+          required: true
+      responses:
+        '200':
+          description: Analytics retrieved
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminAnalytics'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Unauthorized'
+        '403':
+          description: Forbidden - admin role required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Forbidden'
+
+  /admin/listings/approve/{listingId}:
+    post:
+      operationId: approveListing
+      tags:
+        - Admin
+      summary: Approve a listing (admin only)
+      description: |
+        Approve a listing that passed fraud review.
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: path
+          name: listingId
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Listing approved
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Listing'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Unauthorized'
+        '403':
+          description: Forbidden - admin role required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Forbidden'
+
+  /admin/listings/reject/{listingId}:
+    post:
+      operationId: rejectListing
+      tags:
+        - Admin
+      summary: Reject a listing (admin only)
+      description: |
+        Reject a listing due to fraud or policy violations.
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: path
+          name: listingId
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - reason
+              properties:
+                reason:
+                  type: string
+      responses:
+        '200':
+          description: Listing rejected
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Listing'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Unauthorized'
+        '403':
+          description: Forbidden - admin role required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Forbidden'
+
+  /admin/users/{userId}/kyc/review:
+    post:
+      operationId: reviewKYC
+      tags:
+        - Admin
+      summary: Review user KYC (admin only)
+      description: |
+        Manually review and approve/reject user KYC verification.
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: path
+          name: userId
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - approved
+              properties:
+                approved:
+                  type: boolean
+                reason:
+                  type: string
+      responses:
+        '200':
+          description: KYC reviewed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  userId:
+                    type: string
+                  kycStatus:
+                    type: string
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Unauthorized'
+        '403':
+          description: Forbidden - admin role required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Forbidden'
