@@ -38,57 +38,6 @@ router.post('/auth-test', verifyFirebaseToken, async (req, res) => {
     try {
         await client.query('BEGIN');
 
-        // Ensure tables exist for testing purposes
-        await client.query(`
-            CREATE TABLE IF NOT EXISTS users (
-                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-                firebase_uid VARCHAR UNIQUE NOT NULL,
-                email VARCHAR NOT NULL,
-                phone VARCHAR,
-                role VARCHAR NOT NULL DEFAULT 'buyer' CHECK (role IN ('buyer', 'landlord', 'agent', 'admin')),
-                first_name VARCHAR,
-                last_name VARCHAR,
-                profile_picture VARCHAR,
-                bio TEXT,
-                location VARCHAR,
-                kyc_status VARCHAR CHECK (kyc_status IN ('pending', 'verified', 'rejected')),
-                kyc_document JSONB,
-                preferences JSONB,
-                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                updated_at TIMESTAMP
-            );
-        `);
-
-        await client.query(`
-            CREATE TABLE IF NOT EXISTS listings (
-                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-                title VARCHAR NOT NULL,
-                description TEXT NOT NULL,
-                price NUMERIC NOT NULL,
-                currency VARCHAR NOT NULL DEFAULT 'NGN' CHECK (currency IN ('NGN', 'USD')),
-                price_per_unit VARCHAR DEFAULT 'year' CHECK (price_per_unit IN ('year', 'month', 'day')),
-                property_type VARCHAR NOT NULL CHECK (property_type IN ('residential', 'apartment', 'commercial', 'land', 'office', 'warehouse')),
-                bedrooms INTEGER NOT NULL,
-                bathrooms INTEGER NOT NULL,
-                area NUMERIC,
-                location JSONB NOT NULL,
-                images JSONB,
-                amenities JSONB,
-                owner_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                owner_name VARCHAR,
-                owner_phone VARCHAR,
-                documents JSONB,
-                status VARCHAR NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'pending_review', 'approved', 'rejected', 'archived')),
-                fraud_score NUMERIC,
-                fraud_flags JSONB,
-                views INTEGER DEFAULT 0,
-                favorites INTEGER DEFAULT 0,
-                match_score NUMERIC,
-                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                updated_at TIMESTAMP
-            );
-        `);
-
         // Check if user exists
         const userQuery = await client.query('SELECT * FROM users WHERE firebase_uid = $1', [uid]);
 
