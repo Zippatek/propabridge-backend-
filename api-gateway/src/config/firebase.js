@@ -15,7 +15,7 @@ const serviceAccount = process.env.FIREBASE_SERVICE_ACCOUNT
 if (serviceAccount.projectId) {
     admin.initializeApp({
         credential: admin.credential.cert(serviceAccount),
-        // databaseURL: `https://${serviceAccount.projectId}.firebaseio.com` // For Realtime Database
+        storageBucket: process.env.FIREBASE_STORAGE_BUCKET || `${serviceAccount.projectId}.appspot.com`
     });
     console.log('Firebase Admin initialized');
 } else {
@@ -24,5 +24,6 @@ if (serviceAccount.projectId) {
 
 const auth = admin.auth();
 const db = admin.firestore(); // Firestore instance 
+const storage = admin.storage(); // Cloud Storage instance
 
-module.exports = { admin, auth, db };
+module.exports = { admin, auth, db, storage };
