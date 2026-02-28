@@ -17,11 +17,11 @@ const verifyFirebaseToken = async (req, res, next) => {
         req.user = decodedToken;
         next();
     } catch (error) {
-        console.error('Error verifying Firebase ID token:', error);
+        console.error('Error verifying Firebase ID token:', error ? error.message : 'Unknown');
         return res.status(401).json({
             code: 'UNAUTHORIZED',
             message: 'Missing or invalid authentication token',
-            details: error.message
+            details: error ? String(error) : 'Internal auth error'
         });
     }
 };
