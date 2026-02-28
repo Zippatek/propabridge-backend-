@@ -36,6 +36,10 @@ router.post('/', verifyFirebaseToken, async (req, res) => {
             user_id: dbUserId,
             action_type: 'create_listing',
             metadata: listingPayload
+        }, {
+            headers: {
+                'X-Internal-API-Key': process.env.INTERNAL_API_KEY
+            }
         });
 
         const { fraud_score, risk_level, flags } = evaluationResponse.data;

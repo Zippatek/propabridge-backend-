@@ -3,11 +3,18 @@ const router = express.Router();
 const { pool } = require('../config/database');
 const { verifyFirebaseToken } = require('../middleware/auth');
 const axios = require('axios');
+const rateLimit = require('express-rate-limit');
+
+const authLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000, // 15 minutes
+    max: 5, // limit each IP to 5 requests per windowMs for auth interactions
+    message: { success: false, message: 'Too many requests from this IP, please try again after 15 minutes' }
+});
 
 // Route: POST /auth/kyc/submit
 // Desciption: Accepts document_url, sends to fraud_service for OCR Name extraction, 
 // compares with DB name to auto-verify or queue for manual review.
-router.post('/kyc/submit', verifyFirebaseToken, async (req, res) => {
+router.post('/kyc/submit', authLimiter, verifyFirebaseToken, async (req, res) => {
     const { document_url } = req.body;
     const { uid } = req.user;
 
@@ -33,6 +40,10 @@ router.post('/kyc/submit', verifyFirebaseToken, async (req, res) => {
         const fraudServiceUrl = process.env.FRAUD_SERVICE_URL || 'http://localhost:8000';
         const ocrResponse = await axios.post(`${fraudServiceUrl}/fraud/analyze-document`, {
             document_url: document_url
+        }, {
+            headers: {
+                'X-Internal-API-Key': process.env.INTERNAL_API_KEY
+            }
         });
 
         const { extracted_text, parsed_fields } = ocrResponse.data;

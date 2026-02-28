@@ -2,6 +2,8 @@ const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
+const xss = require('xss-clean');
+const hpp = require('hpp');
 require('dotenv').config();
 
 const { errorHandler } = require('./middleware/error');
@@ -14,6 +16,20 @@ const PORT = process.env.PORT || 3000;
 app.use(helmet());
 app.use(cors());
 app.use(express.json());
+
+// Prevent XSS attacks
+app.use(xss());
+
+// Prevent HTTP Param Pollution
+app.use(hpp());
+
+// Enforce HTTPS
+app.use((req, res, next) => {
+  if (process.env.NODE_ENV === 'production' && req.headers['x-forwarded-proto'] !== 'https') {
+    return res.redirect(`https://${req.get('host')}${req.url}`);
+  }
+  next();
+});
 
 // Rate Limiting
 const limiter = rateLimit({
