@@ -3,6 +3,7 @@
 .env.local
 .env.*.local
 *.env
+vision-credentials.json
 
 # Node.js
 node_modules/
