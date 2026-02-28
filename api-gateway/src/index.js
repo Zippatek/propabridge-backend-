@@ -25,15 +25,25 @@ app.use(limiter);
 // Routes
 app.use('/health', healthRoutes);
 app.use('/test', require('./routes/test'));
+app.use('/auth', require('./routes/auth'));
+app.use('/admin', require('./routes/admin'));
+app.use('/listings', require('./routes/listings'));
 
 // Root endpoint
 app.get('/', (req, res) => {
   res.json({ message: 'PropaBridge API Gateway is running' });
 });
 
+const http = require('http');
+const { initSocket } = require('./utils/socket');
+
+// Create HTTP server & bind Socket.io
+const server = http.createServer(app);
+initSocket(server);
+
 // Global Error Handler
 app.use(errorHandler);
 
-app.listen(PORT, () => {
-  console.log(`API Gateway running on port ${PORT}`);
+server.listen(PORT, () => {
+  console.log(`API Gateway with WebSockets running on port ${PORT}`);
 });
