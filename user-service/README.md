@@ -49,7 +49,7 @@ app/
 ```bash
 # Clone the repository
 git clone <repo-url>
-cd propabridge-backend
+cd user-service
 
 # Create virtual environment
 python -m venv venv
@@ -498,7 +498,7 @@ FIREBASE_PRIVATE_KEY=<prod-key>
 
 Make sure you're running from the project root:
 ```bash
-cd propabridge-backend
+cd user-service
 python -m uvicorn app.main:app --reload
 ```
 
