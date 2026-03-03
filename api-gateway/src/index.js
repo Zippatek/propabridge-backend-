@@ -40,7 +40,7 @@ app.use(limiter);
 
 // Routes
 app.use('/health', healthRoutes);
-app.use('/test', require('./routes/test'));
+
 app.use('/auth', require('./routes/auth'));
 app.use('/admin', require('./routes/admin'));
 app.use('/listings', require('./routes/listings'));
