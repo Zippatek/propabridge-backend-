@@ -20,11 +20,6 @@ Start-Process powershell -ArgumentList "-NoExit -Command `"cd '$RootDir\api-gate
 Write-Host "2. Starting Fraud Service (Port 8000)..." -ForegroundColor Green
 Start-Process powershell -ArgumentList "-NoExit -Command `"cd '$RootDir\fraud-service'; if (Test-Path 'venv\Scripts\activate.ps1') { .\venv\Scripts\activate.ps1 } else { echo 'venv not found, using global python' }; python app/main.py`""
 
-# Start User Service
-Write-Host "3. Starting User Service (Port 8001)..." -ForegroundColor Green
-Start-Process powershell -ArgumentList "-NoExit -Command `"cd '$RootDir\user-service'; if (Test-Path 'venv\Scripts\activate.ps1') { .\venv\Scripts\activate.ps1 } else { echo 'venv not found, using global python' }; python -m uvicorn app.main:app --reload --host 0.0.0.0 --port 8001`""
-
 Write-Host "All services have been initiated in separate windows!" -ForegroundColor Yellow
 Write-Host "API Gateway -> http://localhost:3000"
 Write-Host "Fraud Service -> http://localhost:8000"
-Write-Host "User Service -> http://localhost:8001"

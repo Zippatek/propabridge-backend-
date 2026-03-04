@@ -1,0 +1,82 @@
+-- PropaBridge Backend Database Schema (Conversational AI Model)
+
+CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+
+-- 1. Clients Table (Replaces traditional users)
+-- Stores information gathered by the AI agent during conversations
+CREATE TABLE clients (
+    id UUID DEFAULT uuid_generate_v4() PRIMARY KEY,
+    name VARCHAR(255),
+    email VARCHAR(255) UNIQUE,
+    phone VARCHAR(50) UNIQUE,
+    preferences_json JSONB DEFAULT '{}', -- Stores inferred needs (e.g., budget, beds, location)
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+
+-- 2. Chat Sessions Table
+-- Tracks individual conversation threads, whether via Web or WhatsApp
+CREATE TABLE chat_sessions (
+    id UUID DEFAULT uuid_generate_v4() PRIMARY KEY,
+    client_id UUID REFERENCES clients(id) ON DELETE SET NULL,
+    platform VARCHAR(50) DEFAULT 'web', -- 'web', 'whatsapp'
+    status VARCHAR(50) DEFAULT 'active', -- 'active', 'closed'
+    last_interaction TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+
+-- 3. Chat History Table
+-- The sequential log of messages between the AI and the client
+CREATE TABLE chat_history (
+    id UUID DEFAULT uuid_generate_v4() PRIMARY KEY,
+    session_id UUID REFERENCES chat_sessions(id) ON DELETE CASCADE,
+    sender VARCHAR(50) NOT NULL, -- 'user', 'ai'
+    message TEXT NOT NULL,
+    timestamp TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+
+-- 4. Listings Table (Existing structure adapted for AI matching)
+CREATE TABLE listings (
+    id UUID DEFAULT uuid_generate_v4() PRIMARY KEY,
+    title VARCHAR(255) NOT NULL,
+    description TEXT NOT NULL,
+    price NUMERIC(15,2) NOT NULL,
+    location VARCHAR(255) NOT NULL,
+    bedrooms INTEGER,
+    bathrooms INTEGER,
+    property_type VARCHAR(100), -- 'apartment', 'house', 'land'
+    status VARCHAR(50) DEFAULT 'available', -- 'available', 'sold', 'rented'
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+
+-- 5. Meeting Requests Table
+-- When the AI successfully gathers intent to schedule, it creates this record
+CREATE TABLE meeting_requests (
+    id UUID DEFAULT uuid_generate_v4() PRIMARY KEY,
+    session_id UUID REFERENCES chat_sessions(id) ON DELETE CASCADE,
+    listing_id UUID REFERENCES listings(id) ON DELETE SET NULL,
+    requested_slot TIMESTAMP WITH TIME ZONE NOT NULL,
+    admin_status VARCHAR(50) DEFAULT 'pending', -- 'pending', 'confirmed', 'rejected'
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+
+-- 6. Admin Fraud Alerts (Existing structure kept for completeness)
+CREATE TABLE admin_fraud_alerts (
+    id UUID DEFAULT uuid_generate_v4() PRIMARY KEY,
+    listing_id UUID REFERENCES listings(id) ON DELETE CASCADE,
+    listing_title VARCHAR(255),
+    fraud_score NUMERIC(5,2),
+    flags JSONB,
+    status VARCHAR(50) DEFAULT 'open', -- 'open', 'resolved', 'false_positive'
+    notes TEXT,
+    detected_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    resolved_at TIMESTAMP WITH TIME ZONE
+);
+
+-- Insert Mock Listings for AI to Recommend
+INSERT INTO listings (title, description, price, location, bedrooms, bathrooms, property_type) VALUES
+('Luxury 3-Bed Apartment in Gombe City Center', 'Spacious apartment with modern finishing, close to major shopping malls.', 2500000.00, 'Gombe City Center, Gombe', 3, 3, 'apartment'),
+('Cozy 2-Bed in Tunfure', 'Affordable 2-bedroom flat with reliable water supply.', 1500000.00, 'Tunfure, Gombe', 2, 2, 'apartment'),
+('Prime Commercial Plot near Federal Teaching Hospital', 'Excellent land for development.', 10000000.00, 'Ashaka Road, Gombe', NULL, NULL, 'land');

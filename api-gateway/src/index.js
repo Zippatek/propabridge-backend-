@@ -9,16 +9,24 @@ require('dotenv').config();
 const { errorHandler } = require('./middleware/error');
 const healthRoutes = require('./routes/health');
 
+const swaggerUi = require('swagger-ui-express');
+const YAML = require('yamljs');
+const path = require('path');
+
 const app = express();
 const PORT = process.env.PORT || 3000;
+
+// Swagger UI Documentation
+const swaggerDocument = YAML.load(path.join(__dirname, '../../propabridge-openapi.yaml'));
+app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(swaggerDocument));
 
 // Security Middleware
 app.use(helmet());
 app.use(cors());
 app.use(express.json());
 
-// Prevent XSS attacks
-app.use(xss());
+// Prevent XSS attacks (Temporarily disabled for Node 18+ compatibility with body-parser)
+// app.use(xss());
 
 // Prevent HTTP Param Pollution
 app.use(hpp());
@@ -41,13 +49,16 @@ app.use(limiter);
 // Routes
 app.use('/health', healthRoutes);
 
-app.use('/auth', require('./routes/auth'));
+app.use('/ai', require('./routes/ai'));
 app.use('/admin', require('./routes/admin'));
 app.use('/listings', require('./routes/listings'));
 app.use('/upload', require('./routes/upload'));
 
-// Root endpoint
-app.get('/', (req, res) => {
+// Serve static frontend for testing
+app.use(express.static(path.join(__dirname, '../public')));
+
+// API Status endpoint
+app.get('/api-status', (req, res) => {
   res.json({ message: 'PropaBridge API Gateway is running' });
 });
 

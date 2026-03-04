@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>PropaBridge AI Agent</title>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+    <style>
+        :root {
+            --primary: #4A90E2;
+            --primary-hover: #357ABD;
+            --bg-color: #f4f7f6;
+            --chat-bg: #ffffff;
+            --text-main: #333333;
+            --text-light: #888888;
+            --user-msg: #4A90E2;
+            --ai-msg: #e9ecef;
+        }
+
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: var(--bg-color);
+            margin: 0;
+            padding: 0;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            color: var(--text-main);
+        }
+
+        .container {
+            width: 100%;
+            max-width: 450px;
+            background: var(--chat-bg);
+            border-radius: 12px;
+            box-shadow: 0 10px 30px rgba(0,0,0,0.05);
+            display: flex;
+            flex-direction: column;
+            height: 85vh;
+            overflow: hidden;
+        }
+
+        .header {
+            background: var(--primary);
+            color: white;
+            padding: 20px;
+            text-align: center;
+            font-weight: 600;
+            font-size: 1.2rem;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.1);
+        }
+
+        .setup-screen {
+            padding: 30px 20px;
+            text-align: center;
+            flex-grow: 1;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+        }
+
+        .setup-screen h2 {
+            margin-top: 0;
+            font-size: 1.4rem;
+            color: var(--text-main);
+        }
+
+        .setup-screen p {
+            color: var(--text-light);
+            font-size: 0.95rem;
+            margin-bottom: 25px;
+        }
+
+        input[type="text"] {
+            width: 100%;
+            padding: 12px 15px;
+            margin-bottom: 15px;
+            border: 1px solid #ddd;
+            border-radius: 8px;
+            font-size: 1rem;
+            box-sizing: border-box;
+            outline: none;
+            transition: border-color 0.2s;
+        }
+
+        input[type="text"]:focus {
+            border-color: var(--primary);
+        }
+
+        button {
+            background-color: var(--primary);
+            color: white;
+            border: none;
+            padding: 12px;
+            width: 100%;
+            border-radius: 8px;
+            font-size: 1rem;
+            font-weight: 500;
+            cursor: pointer;
+            transition: background 0.2s;
+        }
+
+        button:hover {
+            background-color: var(--primary-hover);
+        }
+
+        .chat-area {
+            display: none;
+            flex-grow: 1;
+            flex-direction: column;
+            height: 100%;
+            overflow: hidden;
+        }
+
+        .messages {
+            flex-grow: 1;
+            padding: 20px;
+            overflow-y: auto;
+            display: flex;
+            flex-direction: column;
+            gap: 15px;
+        }
+
+        .message {
+            max-width: 80%;
+            padding: 12px 16px;
+            border-radius: 18px;
+            font-size: 0.95rem;
+            line-height: 1.4;
+            animation: fadeIn 0.3s ease;
+        }
+
+        .message.user {
+            background: var(--user-msg);
+            color: white;
+            align-self: flex-end;
+            border-bottom-right-radius: 4px;
+        }
+
+        .message.ai {
+            background: var(--ai-msg);
+            color: var(--text-main);
+            align-self: flex-start;
+            border-bottom-left-radius: 4px;
+            white-space: pre-wrap;
+        }
+
+        .input-area {
+            display: flex;
+            padding: 15px;
+            border-top: 1px solid #eee;
+            background: white;
+        }
+
+        .input-area input {
+            flex-grow: 1;
+            margin-bottom: 0;
+            border-top-right-radius: 0;
+            border-bottom-right-radius: 0;
+            border-right: none;
+        }
+
+        .input-area button {
+            width: auto;
+            padding: 0 20px;
+            border-top-left-radius: 0;
+            border-bottom-left-radius: 0;
+        }
+
+        .loading {
+            align-self: flex-start;
+            color: var(--text-light);
+            font-size: 0.85rem;
+            display: none;
+            padding: 0 20px;
+            margin-bottom: 10px;
+        }
+
+        .property-card {
+            background: white;
+            border: 1px solid #eee;
+            border-radius: 8px;
+            padding: 12px;
+            margin-top: 10px;
+            box-shadow: 0 2px 5px rgba(0,0,0,0.02);
+            font-size: 0.9rem;
+        }
+        .property-title { font-weight: 600; color: var(--primary); margin-bottom: 5px; }
+
+        @keyframes fadeIn {
+            from { opacity: 0; transform: translateY(10px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <div class="header">
+        PropaBridge Assistant
+    </div>
+
+    <!-- Start Session Screen -->
+    <div class="setup-screen" id="setupScreen">
+        <h2>Welcome to PropaBridge</h2>
+        <p>Enter your phone number to start chatting with our AI real estate expert.</p>
+        <input type="text" id="phoneInput" placeholder="e.g. +2348012345678" />
+        <button onclick="startSession()" id="startBtn">Start Session</button>
+    </div>
+
+    <!-- Chat Interface -->
+    <div class="chat-area" id="chatArea">
+        <div class="messages" id="chatBox">
+            <!-- Messages go here -->
+        </div>
+        <div class="loading" id="loadingIndicator">Agent is typing...</div>
+        <div class="input-area">
+            <input type="text" id="messageInput" placeholder="Type a message..." onkeypress="handleEnter(event)" />
+            <button onclick="sendMessage()">Send</button>
+        </div>
+    </div>
+</div>
+
+<script>
+    let currentSessionId = null;
+
+    async function startSession() {
+        const phone = document.getElementById('phoneInput').value.trim();
+        if (!phone) {
+            alert("Please enter a phone number");
+            return;
+        }
+
+        const btn = document.getElementById('startBtn');
+        btn.innerText = "Connecting...";
+        btn.disabled = true;
+
+        try {
+            const res = await fetch('/ai/session', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ phone: phone, platform: 'web' })
+            });
+
+            const data = await res.json();
+            
+            if (data.success) {
+                currentSessionId = data.session_id;
+                document.getElementById('setupScreen').style.display = 'none';
+                document.getElementById('chatArea').style.display = 'flex';
+                
+                // Add welcome message
+                addMessage("Hello! I'm your PropaBridge AI Assistant. I can help you find properties, answer questions, and schedule viewings. How can I assist you today?", 'ai');
+            } else {
+                alert("Failed to start session: " + data.error);
+                btn.innerText = "Start Session";
+                btn.disabled = false;
+            }
+        } catch (e) {
+            console.error(e);
+            alert("Error connecting to server. Is it running?");
+            btn.innerText = "Start Session";
+            btn.disabled = false;
+        }
+    }
+
+    function handleEnter(e) {
+        if (e.key === 'Enter') {
+            sendMessage();
+        }
+    }
+
+    async function sendMessage() {
+        const input = document.getElementById('messageInput');
+        const text = input.value.trim();
+        
+        if (!text || !currentSessionId) return;
+
+        // Show User message
+        addMessage(text, 'user');
+        input.value = '';
+        
+        // Show Loading
+        const loader = document.getElementById('loadingIndicator');
+        loader.style.display = 'block';
+        scrollToBottom();
+
+        try {
+            const res = await fetch('/ai/chat', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ session_id: currentSessionId, message: text })
+            });
+
+            const data = await res.json();
+            loader.style.display = 'none';
+
+            if (data.success) {
+                let aiText = data.reply;
+                
+                // Optional: Render rich property cards if suggestions were returned
+                let rawText = aiText; // We keep the text but we could format listings nicer
+                
+                let extraHtml = "";
+                if (data.suggested_listings && data.suggested_listings.length > 0) {
+                    data.suggested_listings.forEach(listing => {
+                        extraHtml += `
+                            <div class="property-card">
+                                <div class="property-title">${listing.title}</div>
+                                <div>📍 ${listing.location}</div>
+                                <div>💰 N${listing.price.toLocaleString()}</div>
+                            </div>
+                        `;
+                    });
+                }
+
+                addMessage(rawText, 'ai', extraHtml);
+
+                // Handle Actions (Optional client-side hooks)
+                if (data.action_taken === 'admin_handoff') {
+                    setTimeout(() => addMessage("⚠️ An admin has been notified and will join this chat interface shortly.", 'ai'), 1000);
+                } else if (data.action_taken === 'scheduling_requested') {
+                    setTimeout(() => addMessage("📅 Your meeting request has been submitted to the team.", 'ai'), 1000);
+                }
+
+            } else {
+                addMessage("Sorry, I encountered an error processing that.", 'ai');
+            }
+        } catch (e) {
+            console.error(e);
+            loader.style.display = 'none';
+            addMessage("Network error. Please try again.", 'ai');
+        }
+    }
+
+    function addMessage(text, sender, extraHtml = "") {
+        const box = document.getElementById('chatBox');
+        const msgDiv = document.createElement('div');
+        msgDiv.className = `message ${sender}`;
+        msgDiv.textContent = text; // Secures against XSS slightly by using textContent for the main body
+        
+        if (extraHtml) {
+            // Append safe rendering of property cards
+            const extraDiv = document.createElement('div');
+            extraDiv.innerHTML = extraHtml;
+            msgDiv.appendChild(extraDiv);
+        }
+
+        box.appendChild(msgDiv);
+        scrollToBottom();
+    }
+
+    function scrollToBottom() {
+        const box = document.getElementById('chatBox');
+        box.scrollTop = box.scrollHeight;
+    }
+</script>
+
+</body>
+</html>

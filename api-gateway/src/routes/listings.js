@@ -1,14 +1,11 @@
 const express = require('express');
 const router = express.Router();
-const axios = require('axios');
 const { pool } = require('../config/database');
-const { verifyFirebaseToken } = require('../middleware/auth');
 const { emitFraudAlert } = require('../utils/socket');
 
 // Route: POST /listings
-// Description: Submits a new property listing. Cross-references the Postgres listings table 
-// remotely using the fraud-service and emits socket alerts.
-router.post('/', verifyFirebaseToken, async (req, res) => {
+// Description: Allows creating a new listing
+router.post('/', async (req, res) => {
     const listingPayload = req.body;
     const { uid } = req.user;
 
