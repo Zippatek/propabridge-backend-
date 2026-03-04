@@ -55,7 +55,7 @@ const processClientChat = async (sessionId, clientId, userMessage) => {
         } else {
             const openai = getOpenAI();
             const completion = await openai.chat.completions.create({
-                model: 'gpt-4', // Use gpt-3.5-turbo or gpt-4 depending on cost preferences
+                model: 'gpt-4o-mini', // Use gpt-4o-mini as the fallback standard
                 messages: messages,
                 temperature: 0.7,
             });
