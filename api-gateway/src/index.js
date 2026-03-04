@@ -21,7 +21,7 @@ const swaggerDocument = YAML.load(path.join(__dirname, '../../propabridge-openap
 app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(swaggerDocument));
 
 // Security Middleware
-app.use(helmet());
+app.use(helmet({ contentSecurityPolicy: false }));
 app.use(cors());
 app.use(express.json());
 
