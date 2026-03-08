@@ -1,43 +1,23 @@
-// Simple mock for Postgres Pool to test logic locally without DB setup
-class MockPool {
-    async query(queryText, params) {
-        console.log('[MOCK DB Query]:', queryText, params);
+const { Pool } = require('pg');
+require('dotenv').config();
 
-        // Return dummy data based on the query type
-        if (queryText.includes("SELECT id, name FROM clients")) {
-            // Fake a user exists
-            return { rows: [{ id: 'mock-client-id-123', name: 'John Doe' }] };
-        }
-
-        if (queryText.includes("INSERT INTO clients") || queryText.includes("INSERT INTO chat_sessions") || queryText.includes("UPDATE chat_sessions")) {
-            return { rows: [{ id: 'mock-session-id-456' }] };
-        }
-
-        if (queryText.includes("SELECT title, price, location FROM listings")) {
-            return {
-                rows: [
-                    { title: 'Test Apartment', price: 2000000, location: 'Gombe' },
-                    { title: 'Luxury Villa', price: 5000000, location: 'Abuja' }
-                ]
-            };
-        }
-
-        if (queryText.includes("SELECT sender, message FROM chat_history")) {
-            return { rows: [] }; // Empty history
-        }
-
-        if (queryText.includes("SELECT client_id FROM chat_sessions")) {
-            return { rows: [{ client_id: 'mock-client-id-123' }] };
-        }
-
-        return { rows: [] };
-    }
-}
-
-const pool = new MockPool();
+const pool = new Pool({
+    host: process.env.DB_HOST,
+    port: process.env.DB_PORT,
+    user: process.env.DB_USER,
+    password: process.env.DB_PASSWORD,
+    database: process.env.DB_NAME,
+    ssl: { rejectUnauthorized: false } // Typical for Cloud SQL connections
+});
 
 const testConnection = async () => {
-    console.log('Mock Database logic initialized successfully.');
+    try {
+        const client = await pool.connect();
+        console.log('Successfully connected to the live PostgreSQL database.');
+        client.release();
+    } catch (err) {
+        console.error('Error connecting to the live database:', err.stack);
+    }
 };
 
 module.exports = { pool, testConnection };
