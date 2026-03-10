@@ -18,7 +18,8 @@ CREATE TABLE IF NOT EXISTS users (
 );
 
 -- Listings Table
-CREATE TABLE IF NOT EXISTS listings (
+DROP TABLE IF EXISTS listings CASCADE;
+CREATE TABLE listings (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     title VARCHAR,
     slug VARCHAR,
