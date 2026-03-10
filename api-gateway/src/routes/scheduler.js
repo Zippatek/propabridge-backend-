@@ -1,0 +1,154 @@
+/**
+ * PROPABRIDGE — Scheduler Route
+ * Property viewing appointments via Google Calendar + WhatsApp + PostgreSQL
+ */
+
+const router = require('express').Router();
+const { createViewingEvent, cancelViewingEvent, getAvailableSlots } = require('../services/calendar');
+const { saveAppointment, getAppointments, updateAppointment, getProperty } = require('../services/db');
+const { sendWhatsApp, templates } = require('../services/twilio');
+
+/**
+ * @swagger
+ * /scheduler/book:
+ *   post:
+ *     tags: [Scheduler]
+ *     summary: Book a property viewing appointment
+ */
+router.post('/book', async (req, res) => {
+    try {
+        const { property_id, lead_name, lead_phone, lead_email, date, time, session_id } = req.body;
+
+        if (!property_id || !lead_name || !lead_phone || !date) {
+            return res.status(400).json({ error: 'property_id, lead_name, lead_phone, and date are required' });
+        }
+
+        const property = await getProperty(property_id);
+        if (!property) return res.status(404).json({ error: 'Property not found' });
+
+        let calendarEvent = null;
+        try {
+            calendarEvent = await createViewingEvent({
+                lead: { name: lead_name, phone: lead_phone, email: lead_email, session_id },
+                property,
+                date,
+                time: time || '10:00 AM',
+            });
+        } catch (e) {
+            console.warn('Calendar unavailable (non-critical):', e.message);
+        }
+
+        const appt = await saveAppointment({
+            property_id: property.property_id,
+            lead_name, lead_phone, lead_email: lead_email || null,
+            property_title: property.title,
+            property_address: property.location,
+            date, time: time || '10:00 AM',
+            agent_name: property.agent,
+            session_id: session_id || null,
+            calendar_event_id: calendarEvent?.event_id || null,
+            calendar_link: calendarEvent?.event_link || null,
+        });
+
+        let whatsappSent = false;
+        try {
+            await sendWhatsApp(lead_phone, templates.viewingConfirmation(lead_name, property, date, time || '10:00 AM', property.agent));
+            whatsappSent = true;
+        } catch (e) {
+            console.warn('WhatsApp confirmation failed:', e.message);
+        }
+
+        res.json({
+            success: true,
+            appointment: appt,
+            calendar_link: calendarEvent?.event_link || null,
+            whatsapp_sent: whatsappSent,
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+/**
+ * @swagger
+ * /scheduler/slots:
+ *   get:
+ *     tags: [Scheduler]
+ *     summary: Get available viewing slots for a date
+ */
+router.get('/slots', async (req, res) => {
+    try {
+        const { date } = req.query;
+        if (!date) return res.status(400).json({ error: 'date is required (YYYY-MM-DD)' });
+        const slots = await getAvailableSlots(date);
+        res.json({ success: true, date, slots });
+    } catch {
+        res.json({
+            success: true, date: req.query.date,
+            slots: ['9:00 AM', '10:00 AM', '11:00 AM', '1:00 PM', '2:00 PM', '3:00 PM', '4:00 PM']
+                .map(time => ({ time, available: true })),
+        });
+    }
+});
+
+/**
+ * @swagger
+ * /scheduler/appointments:
+ *   get:
+ *     tags: [Scheduler]
+ *     summary: Get all scheduled appointments
+ */
+router.get('/appointments', async (req, res) => {
+    try {
+        const data = await getAppointments({
+            leadId: req.query.lead_id,
+            status: req.query.status,
+        });
+        res.json({ success: true, count: data.length, data });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+/**
+ * @swagger
+ * /scheduler/remind/{appointment_id}:
+ *   post:
+ *     tags: [Scheduler]
+ *     summary: Send viewing reminder (24h or 1h)
+ */
+router.post('/remind/:appointment_id', async (req, res) => {
+    try {
+        const { type } = req.body;
+        const appts = await getAppointments();
+        const appt = appts.find(a => String(a.id) === req.params.appointment_id);
+        if (!appt) return res.status(404).json({ error: 'Appointment not found' });
+
+        const message = type === '1h'
+            ? templates.viewingReminder1h(appt.lead_name, appt.property_title, appt.time, appt.property_address)
+            : templates.viewingReminder24h(appt.lead_name, { title: appt.property_title }, appt.time, appt.property_address);
+
+        await sendWhatsApp(appt.lead_phone, message);
+        res.json({ success: true, reminder_type: type, sent_to: appt.lead_phone });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+/**
+ * @swagger
+ * /scheduler/appointments/{id}:
+ *   patch:
+ *     tags: [Scheduler]
+ *     summary: Update appointment status
+ */
+router.patch('/appointments/:id', async (req, res) => {
+    try {
+        await updateAppointment(req.params.id, req.body);
+        res.json({ success: true, id: req.params.id });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+module.exports = router;

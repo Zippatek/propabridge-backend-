@@ -46,10 +46,19 @@ const limiter = rateLimit({
 });
 app.use(limiter);
 
+// Request Logger
+app.use((req, res, next) => {
+  console.log(`[${new Date().toISOString()}] ${req.method} ${req.path}`);
+  next();
+});
+
 // Routes
 app.use('/health', healthRoutes);
 
 app.use('/ai', require('./routes/ai'));
+app.use('/leads', require('./routes/leads'));
+app.use('/scheduler', require('./routes/scheduler'));
+app.use('/notifications', require('./routes/notifications'));
 app.use('/admin', require('./routes/admin'));
 app.use('/listings', require('./routes/listings'));
 app.use('/upload', require('./routes/upload'));
@@ -59,7 +68,22 @@ app.use(express.static(path.join(__dirname, '../public')));
 
 // API Status endpoint
 app.get('/api-status', (req, res) => {
-  res.json({ message: 'PropaBridge API Gateway is running' });
+  res.json({
+    name: '🏠 Propabridge AI Agent API',
+    version: '2.0.0',
+    status: 'running',
+    ai: process.env.GEMINI_API_KEY ? 'Gemini connected' : 'Gemini key not set',
+    whatsapp: process.env.TWILIO_ACCOUNT_SID ? 'Twilio connected' : 'Twilio not configured',
+    endpoints: {
+      chat: 'POST /ai/chat',
+      session: 'GET /ai/session/:id',
+      listings: 'GET /listings',
+      leads: 'GET /leads',
+      scheduler: 'POST /scheduler/book',
+      notifications: 'POST /notifications/whatsapp',
+      docs: 'GET /api-docs',
+    },
+  });
 });
 
 const http = require('http');

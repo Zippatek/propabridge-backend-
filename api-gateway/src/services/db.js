@@ -1,0 +1,298 @@
+/**
+ * PROPABRIDGE — PostgreSQL Database Service
+ * Replaces Firestore — all data stored in PostgreSQL (Google Cloud SQL)
+ * Handles: sessions, chat history, leads, appointments, properties
+ */
+
+const { pool } = require('../config/database');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SESSIONS
+// ─────────────────────────────────────────────────────────────────────────────
+
+async function createSession(sessionId) {
+    const session = {
+        session_id: sessionId,
+        created_at: new Date().toISOString(),
+        last_active: new Date().toISOString(),
+        message_count: 0,
+        history: [],
+        lead: null,
+        stage: 'greeting',
+        properties_shown: [],
+        appointment_id: null,
+    };
+
+    await pool.query(
+        `INSERT INTO chat_sessions (session_id, stage, message_count, lead_data, properties_shown, appointment_id, created_at, last_active)
+     VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW())
+     ON CONFLICT (session_id) DO NOTHING`,
+        [sessionId, 'greeting', 0, JSON.stringify(null), JSON.stringify([]), null]
+    );
+
+    return session;
+}
+
+async function getSession(sessionId) {
+    const result = await pool.query(
+        `SELECT s.session_id, s.stage, s.message_count, s.lead_data, s.properties_shown, s.appointment_id, s.created_at, s.last_active,
+            COALESCE(
+              json_agg(ch ORDER BY ch.created_at ASC) FILTER (WHERE ch.id IS NOT NULL),
+              '[]'
+            ) AS history
+     FROM chat_sessions s
+     LEFT JOIN chat_history ch ON ch.session_id = s.session_id
+     WHERE s.session_id = $1
+     GROUP BY s.session_id, s.stage, s.message_count, s.lead_data, s.properties_shown, s.appointment_id, s.created_at, s.last_active`,
+        [sessionId]
+    );
+
+    if (!result.rows[0]) return null;
+
+    const row = result.rows[0];
+    return {
+        session_id: row.session_id,
+        stage: row.stage,
+        message_count: row.message_count,
+        lead: row.lead_data,
+        properties_shown: row.properties_shown || [],
+        appointment_id: row.appointment_id,
+        created_at: row.created_at,
+        last_active: row.last_active,
+        history: (row.history || []).map(h => ({
+            role: h.role,
+            text: h.content,
+            timestamp: h.created_at,
+        })),
+    };
+}
+
+async function updateSession(sessionId, updates) {
+    const setClauses = ['last_active = NOW()'];
+    const values = [];
+    let idx = 1;
+
+    if (updates.stage !== undefined) { setClauses.push(`stage = $${idx++}`); values.push(updates.stage); }
+    if (updates.lead !== undefined) { setClauses.push(`lead_data = $${idx++}`); values.push(JSON.stringify(updates.lead)); }
+    if (updates.properties_shown !== undefined) { setClauses.push(`properties_shown = $${idx++}`); values.push(JSON.stringify(updates.properties_shown)); }
+    if (updates.appointment_id !== undefined) { setClauses.push(`appointment_id = $${idx++}`); values.push(updates.appointment_id); }
+    if (updates.message_count !== undefined) { setClauses.push(`message_count = $${idx++}`); values.push(updates.message_count); }
+
+    values.push(sessionId);
+    await pool.query(
+        `UPDATE chat_sessions SET ${setClauses.join(', ')} WHERE session_id = $${idx}`,
+        values
+    );
+}
+
+async function addMessageToSession(sessionId, role, content) {
+    await pool.query(
+        `INSERT INTO chat_history (session_id, role, content, created_at)
+     VALUES ($1, $2, $3, NOW())`,
+        [sessionId, role, content]
+    );
+    await pool.query(
+        `UPDATE chat_sessions SET message_count = message_count + 1, last_active = NOW() WHERE session_id = $1`,
+        [sessionId]
+    );
+}
+
+async function getSessions({ limit = 50 } = {}) {
+    const result = await pool.query(
+        `SELECT session_id, stage, message_count, lead_data, created_at, last_active
+     FROM chat_sessions ORDER BY last_active DESC LIMIT $1`,
+        [limit]
+    );
+    return result.rows.map(r => ({
+        ...r,
+        lead: r.lead_data,
+    }));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// LEADS
+// ─────────────────────────────────────────────────────────────────────────────
+
+async function saveLead(lead) {
+    const result = await pool.query(
+        `INSERT INTO leads (id, session_id, name, phone, email, budget, intent, location_preference, bedrooms, urgency, score, status, source, property_interest, whatsapp_sent, created_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, NOW())
+     ON CONFLICT (id) DO UPDATE SET
+       name = EXCLUDED.name, phone = EXCLUDED.phone, email = EXCLUDED.email,
+       budget = EXCLUDED.budget, intent = EXCLUDED.intent, score = EXCLUDED.score,
+       status = EXCLUDED.status, updated_at = NOW()
+     RETURNING id`,
+        [
+            lead.id, lead.session_id, lead.name, lead.phone, lead.email,
+            lead.budget, lead.intent, lead.location_preference, lead.bedrooms,
+            lead.urgency || 'warm', lead.score || 0,
+            lead.status || 'new', lead.source || 'chat',
+            JSON.stringify(lead.property_interest || []),
+            lead.whatsapp_sent || false,
+        ]
+    );
+    return result.rows[0]?.id || lead.id;
+}
+
+async function getLeads({ status, limit = 50 } = {}) {
+    let query = `SELECT * FROM leads ORDER BY created_at DESC LIMIT $1`;
+    let params = [limit];
+
+    if (status) {
+        query = `SELECT * FROM leads WHERE status = $1 ORDER BY created_at DESC LIMIT $2`;
+        params = [status, limit];
+    }
+
+    const result = await pool.query(query, params);
+    return result.rows;
+}
+
+async function getLead(leadId) {
+    const result = await pool.query(`SELECT * FROM leads WHERE id = $1`, [leadId]);
+    return result.rows[0] || null;
+}
+
+async function updateLead(leadId, updates) {
+    const setClauses = ['updated_at = NOW()'];
+    const values = [];
+    let idx = 1;
+
+    for (const [key, val] of Object.entries(updates)) {
+        setClauses.push(`${key} = $${idx++}`);
+        values.push(val);
+    }
+
+    values.push(leadId);
+    await pool.query(
+        `UPDATE leads SET ${setClauses.join(', ')} WHERE id = $${idx}`,
+        values
+    );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PROPERTIES (read from listings table)
+// ─────────────────────────────────────────────────────────────────────────────
+
+async function getProperties(filters = {}) {
+    const conditions = [];
+    const values = [];
+    let idx = 1;
+
+    // Only filter by verified if explicitly requested
+    if (filters.verifiedOnly === true) {
+        conditions.push(`verified = true`);
+    }
+
+    if (filters.transaction_type) {
+        conditions.push(`LOWER(transaction_type) LIKE $${idx++}`);
+        values.push(`%${filters.transaction_type.toLowerCase()}%`);
+    }
+    if (filters.bedrooms) {
+        conditions.push(`bedrooms LIKE $${idx++}`);
+        values.push(`${filters.bedrooms}%`);
+    }
+    if (filters.neighbourhood) {
+        conditions.push(`LOWER(neighbourhood) LIKE $${idx++}`);
+        values.push(`%${filters.neighbourhood.toLowerCase()}%`);
+    }
+    if (filters.category) {
+        conditions.push(`LOWER(category) LIKE $${idx++}`);
+        values.push(`%${filters.category.toLowerCase()}%`);
+    }
+    if (filters.featured) {
+        conditions.push(`featured = true`);
+    }
+    if (filters.property_id) {
+        conditions.push(`property_id = $${idx++}`);
+        values.push(filters.property_id);
+    }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const limit = filters.limit || 15;
+    const query = `
+    SELECT id, property_id, title, slug, category, price, bedrooms, bathrooms,
+           size_sqm, location, neighbourhood, city, finishing, transaction_type,
+           agent, verified, featured, description, images, amenities, views
+    FROM listings
+    ${whereClause}
+    ORDER BY featured DESC, created_at DESC
+    LIMIT ${limit}
+  `;
+
+    const result = await pool.query(query, values);
+    return result.rows;
+}
+
+async function getProperty(propertyId) {
+    const result = await pool.query(
+        `SELECT * FROM listings WHERE property_id = $1 OR id::text = $1`,
+        [propertyId]
+    );
+    return result.rows[0] || null;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// APPOINTMENTS
+// ─────────────────────────────────────────────────────────────────────────────
+
+async function saveAppointment(appt) {
+    const result = await pool.query(
+        `INSERT INTO appointments (lead_id, lead_name, lead_phone, lead_email, property_id, property_title, property_address, date, time, agent_name, agent_phone, session_id, calendar_event_id, calendar_link, status, created_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'confirmed', NOW())
+     RETURNING *`,
+        [
+            appt.lead_id || null, appt.lead_name, appt.lead_phone, appt.lead_email || null,
+            appt.property_id, appt.property_title, appt.property_address || null,
+            appt.date, appt.time, appt.agent_name || 'Propabridge Agent', appt.agent_phone || null,
+            appt.session_id || null, appt.calendar_event_id || null, appt.calendar_link || null,
+        ]
+    );
+    return result.rows[0];
+}
+
+async function getAppointments({ leadId, status } = {}) {
+    let query = `SELECT * FROM appointments ORDER BY created_at DESC`;
+    let params = [];
+
+    if (leadId && status) {
+        query = `SELECT * FROM appointments WHERE lead_id = $1 AND status = $2 ORDER BY created_at DESC`;
+        params = [leadId, status];
+    } else if (leadId) {
+        query = `SELECT * FROM appointments WHERE lead_id = $1 ORDER BY created_at DESC`;
+        params = [leadId];
+    } else if (status) {
+        query = `SELECT * FROM appointments WHERE status = $1 ORDER BY created_at DESC`;
+        params = [status];
+    }
+
+    const result = await pool.query(query, params);
+    return result.rows;
+}
+
+async function updateAppointment(id, updates) {
+    const setClauses = ['updated_at = NOW()'];
+    const values = [];
+    let idx = 1;
+
+    for (const [key, val] of Object.entries(updates)) {
+        setClauses.push(`${key} = $${idx++}`);
+        values.push(val);
+    }
+
+    values.push(id);
+    await pool.query(
+        `UPDATE appointments SET ${setClauses.join(', ')} WHERE id = $${idx}`,
+        values
+    );
+}
+
+module.exports = {
+    // Sessions
+    createSession, getSession, updateSession, addMessageToSession, getSessions,
+    // Leads
+    saveLead, getLeads, getLead, updateLead,
+    // Properties
+    getProperties, getProperty,
+    // Appointments
+    saveAppointment, getAppointments, updateAppointment,
+};

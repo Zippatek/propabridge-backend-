@@ -70,25 +70,70 @@ CREATE TABLE listings (
     updated_at TIMESTAMP
 );
 
--- Leads Table
-CREATE TABLE IF NOT EXISTS leads (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    user_name VARCHAR,
-    user_email VARCHAR,
-    user_phone VARCHAR,
-    listing_id UUID NOT NULL REFERENCES listings(id) ON DELETE CASCADE,
-    listing_title VARCHAR,
-    listing_price NUMERIC,
-    source VARCHAR CHECK (source IN ('search','chatbot','direct','recommendation')),
-    intent VARCHAR CHECK (intent IN ('buy','rent','inquire')),
-    qualification_score NUMERIC,
-    status VARCHAR NOT NULL DEFAULT 'new' CHECK (status IN ('new','contacted','qualified','viewed','negotiating','closed','cold')),
-    assigned_agent_id UUID,
-    assigned_agent_name VARCHAR,
+-- Chat Sessions Table (AI agent conversation sessions)
+CREATE TABLE IF NOT EXISTS chat_sessions (
+    session_id VARCHAR PRIMARY KEY,
+    stage VARCHAR DEFAULT 'greeting',
+    message_count INTEGER DEFAULT 0,
+    lead_data JSONB,
+    properties_shown JSONB DEFAULT '[]',
+    appointment_id INTEGER,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    last_active TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Chat History Table (individual messages per session)
+CREATE TABLE IF NOT EXISTS chat_history (
+    id SERIAL PRIMARY KEY,
+    session_id VARCHAR NOT NULL REFERENCES chat_sessions(session_id) ON DELETE CASCADE,
+    role VARCHAR NOT NULL CHECK (role IN ('user', 'model')),
+    content TEXT NOT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Leads Table (AI chat + web form leads — standalone, no user FK required)
+DROP TABLE IF EXISTS leads CASCADE;
+CREATE TABLE leads (
+    id VARCHAR PRIMARY KEY,
+    session_id VARCHAR,
+    name VARCHAR,
+    phone VARCHAR,
+    email VARCHAR,
+    budget VARCHAR,
+    intent VARCHAR DEFAULT 'unknown',
+    location_preference VARCHAR,
+    bedrooms VARCHAR,
+    urgency VARCHAR DEFAULT 'warm',
+    score INTEGER DEFAULT 0,
+    status VARCHAR DEFAULT 'new' CHECK (status IN ('new', 'contacted', 'viewing_scheduled', 'converted', 'dead')),
+    source VARCHAR DEFAULT 'chat',
+    property_interest JSONB DEFAULT '[]',
+    whatsapp_sent BOOLEAN DEFAULT false,
     notes TEXT,
-    interactions JSONB,
-    follow_up_scheduled TIMESTAMP,
+    last_whatsapp TIMESTAMP,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP
+);
+
+-- Appointments Table (property viewing bookings)
+CREATE TABLE IF NOT EXISTS appointments (
+    id SERIAL PRIMARY KEY,
+    lead_id VARCHAR,
+    lead_name VARCHAR NOT NULL,
+    lead_phone VARCHAR NOT NULL,
+    lead_email VARCHAR,
+    property_id VARCHAR,
+    property_title VARCHAR,
+    property_address VARCHAR,
+    date VARCHAR,
+    time VARCHAR,
+    agent_name VARCHAR,
+    agent_phone VARCHAR,
+    session_id VARCHAR,
+    calendar_event_id VARCHAR,
+    calendar_link VARCHAR,
+    status VARCHAR DEFAULT 'confirmed' CHECK (status IN ('pending', 'confirmed', 'completed', 'cancelled')),
+    reminders_sent JSONB DEFAULT '{}',
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP
 );

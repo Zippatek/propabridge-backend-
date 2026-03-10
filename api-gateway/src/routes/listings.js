@@ -2,6 +2,66 @@ const express = require('express');
 const router = express.Router();
 const { pool } = require('../config/database');
 const { emitFraudAlert } = require('../utils/socket');
+const { getProperties, getProperty } = require('../services/db');
+const { parseSearchQuery } = require('../services/gemini');
+
+/**
+ * GET /listings - List all verified listings with optional filters
+ */
+router.get('/', async (req, res) => {
+    try {
+        const { neighbourhood, category, bedrooms, type, featured, limit } = req.query;
+        const filters = {
+            neighbourhood,
+            category,
+            bedrooms,
+            transaction_type: type,
+            featured: featured === 'true' || featured === '1',
+            limit: parseInt(limit) || 15,
+        };
+        const listings = await getProperties(filters);
+        res.json({ success: true, count: listings.length, data: listings });
+    } catch (err) {
+        console.error('GET /listings error:', err.message);
+        res.status(500).json({ error: err.message });
+    }
+});
+
+/**
+ * GET /listings/search - Semantic search powered by Gemini
+ */
+router.get('/search', async (req, res) => {
+    try {
+        const { q } = req.query;
+        if (!q) return res.status(400).json({ error: 'Query parameter q is required' });
+        const filters = await parseSearchQuery(q).catch(() => ({}));
+        const listings = await getProperties({
+            neighbourhood: filters.neighbourhood,
+            bedrooms: filters.bedrooms,
+            transaction_type: filters.type,
+            category: filters.property_type,
+            limit: parseInt(req.query.limit) || 6,
+        });
+        res.json({ success: true, query: q, filters, count: listings.length, data: listings });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+/**
+ * GET /listings/:id - Get single listing by property_id or UUID
+ */
+router.get('/:id', async (req, res) => {
+    try {
+        const listing = await getProperty(req.params.id);
+        if (!listing) return res.status(404).json({ error: 'Listing not found' });
+        await pool.query('UPDATE listings SET views = views + 1 WHERE property_id = $1 OR id::text = $1', [req.params.id]).catch(() => { });
+        res.json({ success: true, data: listing });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
 
 // Route: POST /listings
 // Description: Allows creating a new listing
