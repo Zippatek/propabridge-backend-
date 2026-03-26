@@ -39,12 +39,12 @@ router.post('/book', async (req, res) => {
         }
 
         const appt = await saveAppointment({
-            property_id: property.property_id,
+            property_id: property.property_id || property.id,
             lead_name, lead_phone, lead_email: lead_email || null,
-            property_title: property.title,
-            property_address: property.location,
+            property_title: property.title || 'Property Viewing',
+            property_address: property.location || property.address || 'Address on file',
             date, time: time || '10:00 AM',
-            agent_name: property.agent,
+            agent_name: property.agent || 'Propabridge Agent',
             session_id: session_id || null,
             calendar_event_id: calendarEvent?.event_id || null,
             calendar_link: calendarEvent?.event_link || null,
@@ -52,7 +52,7 @@ router.post('/book', async (req, res) => {
 
         let whatsappSent = false;
         try {
-            await sendWhatsApp(lead_phone, templates.viewingConfirmation(lead_name, property, date, time || '10:00 AM', property.agent));
+            await sendWhatsApp(lead_phone, templates.viewingConfirmation(lead_name, property, date, time || '10:00 AM', property.agent || 'Propabridge Agent'));
             whatsappSent = true;
         } catch (e) {
             console.warn('WhatsApp confirmation failed:', e.message);

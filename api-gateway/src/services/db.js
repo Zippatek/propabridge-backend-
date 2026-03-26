@@ -286,6 +286,21 @@ async function updateAppointment(id, updates) {
     );
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// SUBSCRIPTIONS
+// ─────────────────────────────────────────────────────────────────────────────
+
+async function saveSubscription(email) {
+    const result = await pool.query(
+        `INSERT INTO subscriptions (email, created_at)
+         VALUES ($1, NOW())
+         ON CONFLICT (email) DO UPDATE SET updated_at = NOW()
+         RETURNING id`,
+        [email]
+    );
+    return result.rows[0];
+}
+
 module.exports = {
     // Sessions
     createSession, getSession, updateSession, addMessageToSession, getSessions,
@@ -295,4 +310,7 @@ module.exports = {
     getProperties, getProperty,
     // Appointments
     saveAppointment, getAppointments, updateAppointment,
+    // Subscriptions
+    saveSubscription,
 };
+

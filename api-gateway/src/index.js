@@ -57,11 +57,13 @@ app.use('/health', healthRoutes);
 
 app.use('/ai', require('./routes/ai'));
 app.use('/leads', require('./routes/leads'));
+app.use('/api', require('./routes/api'));
 app.use('/scheduler', require('./routes/scheduler'));
 app.use('/notifications', require('./routes/notifications'));
 app.use('/admin', require('./routes/admin'));
 app.use('/listings', require('./routes/listings'));
 app.use('/upload', require('./routes/upload'));
+
 
 // Serve static frontend for testing
 app.use(express.static(path.join(__dirname, '../public')));
