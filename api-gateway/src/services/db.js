@@ -183,21 +183,41 @@ async function getProperties(filters = {}) {
         conditions.push(`verified = true`);
     }
 
-    if (filters.transaction_type) {
+    if (filters.transaction_type || filters.type) {
+        const typeStr = filters.transaction_type || filters.type;
         conditions.push(`LOWER(transaction_type) LIKE $${idx++}`);
-        values.push(`%${filters.transaction_type.toLowerCase()}%`);
+        values.push(`%${typeStr.toLowerCase()}%`);
+    }
+    if (filters.status) {
+        conditions.push(`LOWER(status) = $${idx++}`);
+        values.push(filters.status.toLowerCase());
     }
     if (filters.bedrooms) {
-        conditions.push(`bedrooms LIKE $${idx++}`);
-        values.push(`${filters.bedrooms}%`);
+        conditions.push(`bedrooms = $${idx++}`);
+        values.push(filters.bedrooms.toString());
+    }
+    if (filters.bathrooms) {
+        conditions.push(`bathrooms = $${idx++}`);
+        values.push(filters.bathrooms.toString());
+    }
+    if (filters.min_price) {
+        // Assuming price is stored as VARCHAR, but we try to cast or handle it
+        // For now, simple numeric comparison if possible, or string-based
+        conditions.push(`CAST(REPLACE(REPLACE(price, '₦', ''), ',', '') AS NUMERIC) >= $${idx++}`);
+        values.push(filters.min_price);
+    }
+    if (filters.max_price) {
+        conditions.push(`CAST(REPLACE(REPLACE(price, '₦', ''), ',', '') AS NUMERIC) <= $${idx++}`);
+        values.push(filters.max_price);
     }
     if (filters.neighbourhood) {
         conditions.push(`LOWER(neighbourhood) LIKE $${idx++}`);
         values.push(`%${filters.neighbourhood.toLowerCase()}%`);
     }
-    if (filters.category) {
+    if (filters.category || filters.property_type) {
+        const catStr = filters.category || filters.property_type;
         conditions.push(`LOWER(category) LIKE $${idx++}`);
-        values.push(`%${filters.category.toLowerCase()}%`);
+        values.push(`%${catStr.toLowerCase()}%`);
     }
     if (filters.featured) {
         conditions.push(`featured = true`);
@@ -206,6 +226,7 @@ async function getProperties(filters = {}) {
         conditions.push(`property_id = $${idx++}`);
         values.push(filters.property_id);
     }
+
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
     const limit = filters.limit || 15;

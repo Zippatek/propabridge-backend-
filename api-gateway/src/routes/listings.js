@@ -4,18 +4,24 @@ const { pool } = require('../config/database');
 const { emitFraudAlert } = require('../utils/socket');
 const { getProperties, getProperty } = require('../services/db');
 const { parseSearchQuery } = require('../services/gemini');
+const vertex = require('../services/vertex');
 
 /**
  * GET /listings - List all verified listings with optional filters
  */
 router.get('/', async (req, res) => {
     try {
-        const { neighbourhood, category, bedrooms, type, featured, limit } = req.query;
+        const { neighbourhood, category, property_type, bedrooms, bathrooms, type, status, min_price, max_price, featured, limit } = req.query;
         const filters = {
             neighbourhood,
             category,
+            property_type,
             bedrooms,
-            transaction_type: type,
+            bathrooms,
+            type,
+            status,
+            min_price,
+            max_price,
             featured: featured === 'true' || featured === '1',
             limit: parseInt(limit) || 15,
         };
@@ -28,25 +34,42 @@ router.get('/', async (req, res) => {
 });
 
 /**
- * GET /listings/search - Semantic search powered by Gemini
+ * GET /listings/search - Semantic search powered by Vertex AI & Gemini
  */
 router.get('/search', async (req, res) => {
+
     try {
-        const { q } = req.query;
+        const { q, limit } = req.query;
         if (!q) return res.status(400).json({ error: 'Query parameter q is required' });
+
+        // 1. Try Vertex AI Matching Engine (Semantic Search)
+        const semanticResults = await vertex.semanticSearch(q, { limit: parseInt(limit) || 15 });
+        
+        if (semanticResults && semanticResults.length > 0) {
+            // If Vertex AI returns property IDs, fetch them from DB
+            const listings = await pool.query(
+                'SELECT * FROM listings WHERE property_id = ANY($1)',
+                [semanticResults.map(r => r.id)]
+            );
+            return res.json({ success: true, method: 'vertex_ai', count: listings.rows.length, data: listings.rows });
+        }
+
+        // 2. Fallback: Parse query with Gemini and search DB
         const filters = await parseSearchQuery(q).catch(() => ({}));
         const listings = await getProperties({
             neighbourhood: filters.neighbourhood,
             bedrooms: filters.bedrooms,
-            transaction_type: filters.type,
+            type: filters.type,
             category: filters.property_type,
-            limit: parseInt(req.query.limit) || 6,
+            limit: parseInt(limit) || 6,
         });
-        res.json({ success: true, query: q, filters, count: listings.length, data: listings });
+        res.json({ success: true, method: 'gemini_fallback', query: q, filters, count: listings.length, data: listings });
     } catch (err) {
+        console.error('GET /listings/search error:', err.message);
         res.status(500).json({ error: err.message });
     }
 });
+
 
 /**
  * GET /listings/:id - Get single listing by property_id or UUID
