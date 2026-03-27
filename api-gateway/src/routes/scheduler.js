@@ -26,17 +26,33 @@ router.post('/book', async (req, res) => {
         const property = await getProperty(property_id);
         if (!property) return res.status(404).json({ error: 'Property not found' });
 
+        const apptDate = date;
+        const apptTime = time || '10:00 AM';
+
+        // 1. Check Agent Availability
+        const slots = await getAvailableSlots(apptDate).catch(() => []);
+        const isAvailable = slots.length === 0 || slots.find(s => s.time === apptTime && s.available);
+        
+        if (!isAvailable) {
+            const availableTimes = slots.filter(s => s.available).map(s => s.time).slice(0, 3).join(', ');
+            return res.status(400).json({ 
+                error: `The requested time ${apptTime} is already booked.`,
+                suggested_slots: availableTimes 
+            });
+        }
+
         let calendarEvent = null;
         try {
             calendarEvent = await createViewingEvent({
                 lead: { name: lead_name, phone: lead_phone, email: lead_email, session_id },
                 property,
-                date,
-                time: time || '10:00 AM',
+                date: apptDate,
+                time: apptTime,
             });
         } catch (e) {
             console.warn('Calendar unavailable (non-critical):', e.message);
         }
+
 
         const appt = await saveAppointment({
             property_id: property.property_id || property.id,
@@ -51,11 +67,18 @@ router.post('/book', async (req, res) => {
         });
 
         let whatsappSent = false;
+        let whatsappError = null;
         try {
-            await sendWhatsApp(lead_phone, templates.viewingConfirmation(lead_name, property, date, time || '10:00 AM', property.agent || 'Propabridge Agent'));
+            await sendWhatsApp(lead_phone, templates.viewingConfirmation(lead_name, property, apptDate, apptTime, property.agent || 'Propabridge Agent'));
             whatsappSent = true;
         } catch (e) {
-            console.warn('WhatsApp confirmation failed:', e.message);
+            if (e.message.includes('join')) {
+                console.warn('Twilio Sandbox join required');
+                whatsappError = 'WhatsApp Sandbox Join Required';
+            } else {
+                console.warn('WhatsApp confirmation failed:', e.message);
+                whatsappError = e.message;
+            }
         }
 
         res.json({
@@ -63,7 +86,9 @@ router.post('/book', async (req, res) => {
             appointment: appt,
             calendar_link: calendarEvent?.event_link || null,
             whatsapp_sent: whatsappSent,
+            whatsapp_error: whatsappError,
         });
+
     } catch (err) {
         res.status(500).json({ error: err.message });
     }

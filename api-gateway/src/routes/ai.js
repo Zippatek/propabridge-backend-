@@ -8,7 +8,7 @@ const router = require('express').Router();
 const { v4: uuidv4 } = require('uuid');
 const gemini = require('../services/gemini');
 const { sendWhatsApp, templates } = require('../services/twilio');
-const { createViewingEvent } = require('../services/calendar');
+const { createViewingEvent, getAvailableSlots } = require('../services/calendar');
 const {
     createSession, getSession, updateSession, addMessageToSession,
     saveLead, updateLead, getProperties, getProperty, saveAppointment,
@@ -126,13 +126,27 @@ async function dispatchActions({ actions, dataExtracted, session, sessionId, pro
                     const property = await getProperty(propertyId).catch(() => null);
                     if (!property) break;
 
+                    const date = dataExtracted.viewing_date || getTomorrowDate();
+                    const time = dataExtracted.viewing_time || '10:00 AM';
+
+                    // 1. Check Agent Availability
+                    const slots = await getAvailableSlots(date).catch(() => []);
+                    const isAvailable = slots.length === 0 || slots.find(s => s.time === time && s.available);
+                    
+                    if (!isAvailable) {
+                        const availableTimes = slots.filter(s => s.available).map(s => s.time).slice(0, 3).join(', ');
+                        results.error = `The requested time ${time} is already booked. Available slots: ${availableTimes}`;
+                        results.suggestedSlots = availableTimes;
+                        break;
+                    }
+
                     let calendarEvent = null;
                     try {
                         calendarEvent = await createViewingEvent({
                             lead: { ...lead, ...dataExtracted },
                             property,
-                            date: dataExtracted.viewing_date || getTomorrowDate(),
-                            time: '10:00 AM',
+                            date,
+                            time,
                         });
                     } catch (e) {
                         console.error('Calendar error (non-critical):', e.message);
@@ -145,8 +159,8 @@ async function dispatchActions({ actions, dataExtracted, session, sessionId, pro
                         property_id: property.property_id,
                         property_title: property.title,
                         property_address: property.location,
-                        date: dataExtracted.viewing_date || getTomorrowDate(),
-                        time: '10:00 AM',
+                        date,
+                        time,
                         agent_name: property.agent,
                         calendar_event_id: calendarEvent?.event_id || null,
                         calendar_link: calendarEvent?.event_link || null,
@@ -167,13 +181,21 @@ async function dispatchActions({ actions, dataExtracted, session, sessionId, pro
                             );
                             results.confirmationSent = true;
                         } catch (e) {
-                            console.error('Confirmation WhatsApp error:', e.message);
+                            // Map "join" error to a helpful message
+                            if (e.message.includes('join')) {
+                                console.warn('Twilio Sandbox join required');
+                                results.whatsappError = 'Sandbox Join Required';
+                            } else {
+                                console.error('Confirmation WhatsApp error:', e.message);
+                                results.whatsappError = e.message;
+                            }
                         }
                     }
 
                     await updateSession(sessionId, { stage: 'viewing_booked', appointment_id: appt.id });
                     break;
                 }
+
             }
         } catch (err) {
             console.error(`Action ${action} failed:`, err.message);
