@@ -1,0 +1,1 @@
+{"name":"🏠 Propabridge AI Agent API","version":"2.0.0","status":"running","ai":"Gemini key not set","whatsapp":"Twilio not configured","endpoints":{"chat":"POST /ai/chat","session":"GET /ai/session/:id","listings":"GET /listings","leads":"GET /leads","scheduler":"POST /scheduler/book","notifications":"POST /notifications/whatsapp","docs":"GET /api-docs"}}

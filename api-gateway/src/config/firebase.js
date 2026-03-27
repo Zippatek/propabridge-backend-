@@ -12,18 +12,25 @@ const serviceAccount = process.env.FIREBASE_SERVICE_ACCOUNT
         privateKey: process.env.FIREBASE_PRIVATE_KEY?.replace(/\\n/g, '\n'),
     };
 
+let auth, db, storage;
+
 if (serviceAccount.projectId) {
-    admin.initializeApp({
-        credential: admin.credential.cert(serviceAccount),
-        storageBucket: process.env.FIREBASE_STORAGE_BUCKET || `${serviceAccount.projectId}.appspot.com`
-    });
-    console.log('Firebase Admin initialized');
+    try {
+        admin.initializeApp({
+            credential: admin.credential.cert(serviceAccount),
+            storageBucket: process.env.FIREBASE_STORAGE_BUCKET || `${serviceAccount.projectId}.appspot.com`
+        });
+        console.log('Firebase Admin initialized');
+        
+        auth = admin.auth();
+        db = admin.firestore();
+        storage = admin.storage();
+    } catch (e) {
+        console.error('Firebase initialization failed:', e.message);
+    }
 } else {
-    console.warn('Firebase Admin details missing from .env');
+    console.warn('Firebase Admin details missing from .env - Firebase features will be disabled.');
 }
 
-const auth = admin.auth();
-const db = admin.firestore(); // Firestore instance 
-const storage = admin.storage(); // Cloud Storage instance
-
 module.exports = { admin, auth, db, storage };
+
