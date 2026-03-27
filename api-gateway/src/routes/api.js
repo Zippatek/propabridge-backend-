@@ -4,7 +4,7 @@
  */
 
 const router = require('express').Router();
-const { saveLead, saveSubscription } = require('../services/db');
+const { saveLead, saveSubscription, getSession, addMessageToSession } = require('../services/db');
 const { pool } = require('../config/database');
 const { v4: uuidv4 } = require('uuid');
 
@@ -135,4 +135,49 @@ router.post('/property-submit', async (req, res) => {
     }
 });
 
+/**
+ * @swagger
+ * /api/chat/history:
+ *   get:
+ *     tags: [Framer Integration]
+ *     summary: Retrieve chat history for a session
+ */
+router.get('/chat/history', async (req, res) => {
+    try {
+        const { session_id } = req.query;
+        if (!session_id) return res.status(400).json({ error: 'session_id is required' });
+
+        const session = await getSession(session_id).catch(() => null);
+        if (!session) return res.json({ success: true, history: [] });
+
+        res.json({ success: true, history: session.history || [] });
+    } catch (err) {
+        console.error('[API Chat History Error]', err);
+        res.status(500).json({ error: 'Failed to fetch history' });
+    }
+});
+
+/**
+ * @swagger
+ * /api/chat/save:
+ *   post:
+ *     tags: [Framer Integration]
+ *     summary: Persist a single chat message
+ */
+router.post('/chat/save', async (req, res) => {
+    try {
+        const { session_id, role, content } = req.body;
+        if (!session_id || !role || !content) {
+            return res.status(400).json({ error: 'session_id, role, and content are required' });
+        }
+
+        await addMessageToSession(session_id, role, content);
+        res.json({ success: true, message: 'Message saved' });
+    } catch (err) {
+        console.error('[API Chat Save Error]', err);
+        res.status(500).json({ error: 'Failed to save message' });
+    }
+});
+
 module.exports = router;
+
