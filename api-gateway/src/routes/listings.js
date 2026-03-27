@@ -133,8 +133,8 @@ router.post('/', async (req, res) => {
 
         const listingQuery = `
             INSERT INTO listings 
-            (title, description, price, property_type, bedrooms, bathrooms, location, owner_id, status, fraud_score, fraud_flags, created_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())
+            (title, description, price, property_type, bedrooms, bathrooms, location, neighbourhood, city, owner_id, status, fraud_score, fraud_flags, created_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())
             RETURNING id, title, status, fraud_score
         `;
 
@@ -144,7 +144,7 @@ router.post('/', async (req, res) => {
 
         const insertResult = await client.query(listingQuery, [
             title, description, price, property_type, bedrooms, bathrooms,
-            locationJson, dbUserId, finalStatus, fraud_score, flagsJson
+            locationJson, neighbourhood || null, city || null, dbUserId, finalStatus, fraud_score, flagsJson
         ]);
 
         const newListing = insertResult.rows[0];

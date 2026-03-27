@@ -1,3 +1,6 @@
+-- Enable PostGIS for geospatial queries
+CREATE EXTENSION IF NOT EXISTS postgis;
+
 -- Users Table
 CREATE TABLE IF NOT EXISTS users (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

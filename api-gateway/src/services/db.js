@@ -211,9 +211,11 @@ async function getProperties(filters = {}) {
         values.push(filters.max_price);
     }
     if (filters.neighbourhood) {
-        conditions.push(`LOWER(neighbourhood) LIKE $${idx++}`);
-        values.push(`%${filters.neighbourhood.toLowerCase()}%`);
+        const term = `%${filters.neighbourhood.toLowerCase()}%`;
+        conditions.push(`(LOWER(neighbourhood) LIKE $${idx++} OR LOWER(location) LIKE $${idx - 1})`);
+        values.push(term);
     }
+
     if (filters.category || filters.property_type) {
         const catStr = filters.category || filters.property_type;
         conditions.push(`LOWER(category) LIKE $${idx++}`);
