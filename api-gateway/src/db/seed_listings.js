@@ -389,6 +389,8 @@ const seedDatabase = async () => {
         } catch (e) { } // Ignore if users table doesn't exist yet in mock
 
         console.log(`Using owner_id: ${userId}`);
+        console.log('Truncating existing listings explicitly...');
+        await client.query('TRUNCATE TABLE listings CASCADE;');
 
         for (const data of listingsData) {
             console.log(`Inserting listing: [${data.property_id}] ${data.title}`);
