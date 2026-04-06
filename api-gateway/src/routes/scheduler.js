@@ -5,7 +5,7 @@
 
 const router = require('express').Router();
 const { createViewingEvent, cancelViewingEvent, getAvailableSlots } = require('../services/calendar');
-const { saveAppointment, getAppointments, updateAppointment, getProperty } = require('../services/db');
+const { saveAppointment, getAppointments, updateAppointment, getProperty, checkAppointmentConflict } = require('../services/db');
 const { sendWhatsApp, templates } = require('../services/twilio');
 
 /**
@@ -29,7 +29,21 @@ router.post('/book', async (req, res) => {
         const apptDate = date;
         const apptTime = time || '10:00 AM';
 
-        // 1. Check Agent Availability
+        // 1. DB-level conflict detection (double-booking prevention)
+        const conflict = await checkAppointmentConflict(property.property_id || property_id, apptDate, apptTime).catch(() => null);
+        if (conflict) {
+            return res.status(409).json({
+                error: `This time slot is already booked.`,
+                conflict: {
+                    date: conflict.date,
+                    time: conflict.time,
+                    booked_by: conflict.lead_name,
+                    status: conflict.status,
+                },
+            });
+        }
+
+        // 2. Check Google Calendar availability
         const slots = await getAvailableSlots(apptDate).catch(() => []);
         const isAvailable = slots.length === 0 || slots.find(s => s.time === apptTime && s.available);
         

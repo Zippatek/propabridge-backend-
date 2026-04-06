@@ -204,8 +204,7 @@ router.post('/tour', async (req, res) => {
             return res.status(400).json({ error: 'property_id, name, and phone are required' });
         }
 
-        // Delegate to scheduler service logic directly to avoid internal HTTP calls
-        const { getProperty, saveAppointment } = require('../services/db');
+        const { getProperty, saveAppointment, checkAppointmentConflict } = require('../services/db');
         const { createViewingEvent, getAvailableSlots } = require('../services/calendar');
         const { sendWhatsApp, templates } = require('../services/twilio');
 
@@ -215,7 +214,20 @@ router.post('/tour', async (req, res) => {
         const apptDate = date || new Date(Date.now() + 86400000).toISOString().split('T')[0];
         const apptTime = time || '10:00 AM';
 
-        // Check availability
+        // Check DB-level conflict first
+        const conflict = await checkAppointmentConflict(property.property_id, apptDate, apptTime).catch(() => null);
+        if (conflict) {
+            return res.status(409).json({
+                error: `This time slot is already booked.`,
+                conflict: {
+                    date: conflict.date,
+                    time: conflict.time,
+                    status: conflict.status,
+                },
+            });
+        }
+
+        // Check Google Calendar availability
         const slots = await getAvailableSlots(apptDate).catch(() => []);
         const isAvailable = slots.length === 0 || slots.find(s => s.time === apptTime && s.available);
 

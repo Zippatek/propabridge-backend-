@@ -81,9 +81,15 @@ CREATE TABLE IF NOT EXISTS chat_sessions (
     lead_data JSONB,
     properties_shown JSONB DEFAULT '[]',
     appointment_id INTEGER,
+    session_summary TEXT,                        -- Auto-generated Gemini summary (populated every N turns)
+    expires_at TIMESTAMP,                        -- Optional hard expiry (future use)
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     last_active TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+-- Migration: add columns if table already exists (idempotent)
+ALTER TABLE chat_sessions ADD COLUMN IF NOT EXISTS session_summary TEXT;
+ALTER TABLE chat_sessions ADD COLUMN IF NOT EXISTS expires_at TIMESTAMP;
 
 -- Chat History Table (individual messages per session)
 CREATE TABLE IF NOT EXISTS chat_history (

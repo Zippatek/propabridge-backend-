@@ -7,6 +7,7 @@ const hpp = require('hpp');
 require('dotenv').config();
 
 const { errorHandler } = require('./middleware/error');
+const { pruneExpiredSessions } = require('./services/db');
 const healthRoutes = require('./routes/health');
 
 const swaggerUi = require('swagger-ui-express');
@@ -100,4 +101,15 @@ app.use(errorHandler);
 
 server.listen(PORT, () => {
   console.log(`API Gateway with WebSockets running on port ${PORT}`);
+
+  // Hourly session pruning — removes sessions inactive beyond SESSION_TTL_HOURS (default: 72h)
+  const PRUNE_INTERVAL_MS = 60 * 60 * 1000; // every 1 hour
+  setInterval(async () => {
+    try {
+      await pruneExpiredSessions();
+    } catch (e) {
+      console.error('[Scheduler] Session pruning failed:', e.message);
+    }
+  }, PRUNE_INTERVAL_MS);
+  console.log(`[Scheduler] Session TTL pruning active (every 1h, TTL: ${process.env.SESSION_TTL_HOURS || 72}h)`);
 });
