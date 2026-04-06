@@ -7,6 +7,7 @@ const router = require('express').Router();
 const { saveLead, saveSubscription, getSession, addMessageToSession } = require('../services/db');
 const { pool } = require('../config/database');
 const { v4: uuidv4 } = require('uuid');
+const { generatePropertyId, getCityCode } = require('../utils/propertyId');
 
 /**
  * @swagger
@@ -101,7 +102,15 @@ router.post('/property-submit', async (req, res) => {
             return res.status(400).json({ error: 'Property title and contact email are required' });
         }
 
-        const propertyId = `prop_${uuidv4().slice(0, 8)}`;
+        // Generate structured property ID: PB-[CityCode]-[Num]
+        // Falls back to UUID-based ID if city is unknown/missing
+        let propertyId;
+        const cityCode = getCityCode(data.city || data.location || '');
+        if (cityCode) {
+            propertyId = await generatePropertyId(cityCode);
+        } else {
+            propertyId = `PB-UNK-${uuidv4().slice(0, 8).toUpperCase()}`;
+        }
         const leadId = `lead_${uuidv4().slice(0, 8)}`;
 
         // 1. Capture as a lead first
