@@ -56,6 +56,7 @@ app.use((req, res, next) => {
 // Routes
 app.use('/health', healthRoutes);
 
+app.use('/auth', require('./routes/auth'));
 app.use('/ai', require('./routes/ai'));
 app.use('/leads', require('./routes/leads'));
 app.use('/api', require('./routes/api'));
