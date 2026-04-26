@@ -15,6 +15,10 @@ const YAML = require('yamljs');
 const path = require('path');
 
 const app = express();
+
+// Trust Cloud Run / GCP load balancer proxy — required for express-rate-limit
+// and accurate IP detection behind Google's front-end infrastructure.
+app.set('trust proxy', 1);
 const PORT = process.env.PORT || 3000;
 
 // Swagger UI Documentation
