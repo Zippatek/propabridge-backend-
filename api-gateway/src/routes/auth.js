@@ -40,7 +40,7 @@ router.post('/register', async (req, res) => {
         const lastName = rest.join(' ') || '';
 
         const passwordHash = await bcrypt.hash(password, 12);
-        const userId = `user_${uuidv4().replace(/-/g, '').slice(0, 16)}`;
+        const userId = uuidv4();
 
         const result = await pool.query(
             `INSERT INTO users (id, first_name, last_name, email, phone, password_hash, role, kyc_status, created_at, updated_at)
