@@ -22,8 +22,12 @@ app.set('trust proxy', true);
 const PORT = process.env.PORT || 3000;
 
 // Swagger UI Documentation
-const swaggerDocument = YAML.load(path.join(__dirname, '../../propabridge-openapi.yaml'));
-app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(swaggerDocument));
+try {
+  const swaggerDocument = YAML.load(path.join(__dirname, '../../propabridge-openapi.yaml'));
+  app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(swaggerDocument));
+} catch (e) {
+  console.warn('⚠️ Swagger documentation not found or failed to load. /api-docs will be unavailable.');
+}
 
 // Security Middleware
 app.use(helmet({ contentSecurityPolicy: false }));
