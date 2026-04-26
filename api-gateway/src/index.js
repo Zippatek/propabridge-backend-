@@ -18,7 +18,7 @@ const app = express();
 
 // Trust Cloud Run / GCP load balancer proxy — required for express-rate-limit
 // and accurate IP detection behind Google's front-end infrastructure.
-app.set('trust proxy', 1);
+app.set('trust proxy', true);
 const PORT = process.env.PORT || 3000;
 
 // Swagger UI Documentation
@@ -47,7 +47,8 @@ app.use((req, res, next) => {
 // Rate Limiting
 const limiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 100 // limit each IP to 100 requests per windowMs
+  max: 100, // limit each IP to 100 requests per windowMs
+  validate: { xForwardedForHeader: false, default: true } // Avoid errors on Cloud Run
 });
 app.use(limiter);
 
