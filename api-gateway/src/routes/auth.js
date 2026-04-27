@@ -43,10 +43,10 @@ router.post('/register', async (req, res) => {
         const userId = uuidv4();
 
         const result = await pool.query(
-            `INSERT INTO users (id, first_name, last_name, email, phone, password_hash, role, kyc_status, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, 'buyer', 'pending', NOW(), NOW())
+            `INSERT INTO users (id, firebase_uid, first_name, last_name, email, phone, password_hash, role, kyc_status, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, 'buyer', 'pending', NOW(), NOW())
              RETURNING id, first_name, last_name, email, role`,
-            [userId, firstName, lastName, email.toLowerCase(), phone || null, passwordHash]
+            [userId, userId, firstName, lastName, email.toLowerCase(), phone || null, passwordHash]
         );
 
         const user = result.rows[0];
