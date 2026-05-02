@@ -2,16 +2,35 @@ const express = require('express');
 const router = express.Router();
 const { pool } = require('../config/database');
 
-// Simple mock middleware to strictly allow only admins for now
-const verifyAdminRole = async (req, res, next) => {
-    // In a production scenario, we'd replace this with a JWT or session check.
-    // For this restructure, we assume the admin front-end passes a valid header.
+// Admin auth — token read from ADMIN_BACKEND_TOKEN env var.
+// Falls back to 'supersecret-admin-token' so the service still works locally without a .env.
+const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
+
+const verifyAdminRole = (req, res, next) => {
     const adminToken = req.headers['x-admin-token'];
-    if (adminToken !== 'supersecret-admin-token') {
+    if (!adminToken || adminToken !== ADMIN_TOKEN) {
         return res.status(403).json({ success: false, message: 'Forbidden. Admin role required.' });
     }
     next();
 };
+
+// Route: GET /admin/users
+// Description: List all registered users (used by the admin dashboard Users page)
+router.get('/users', verifyAdminRole, async (req, res) => {
+    try {
+        const limit = parseInt(req.query.limit) || 100;
+        const query = `
+            SELECT id, first_name, last_name, email, phone, role, kyc_status, created_at
+            FROM users
+            ORDER BY created_at DESC
+            LIMIT $1
+        `;
+        const result = await pool.query(query, [limit]);
+        res.json({ success: true, count: result.rowCount, data: result.rows });
+    } catch (error) {
+        res.status(500).json({ success: false, error: error.message });
+    }
+});
 
 // Route: GET /admin/kyc/pending
 // Description: Fetches all users currently sitting in the manual review queue
@@ -34,13 +53,15 @@ router.get('/kyc/pending', verifyAdminRole, async (req, res) => {
 // Description: Manually approve or reject a pending KYC document
 router.post('/users/:userId/kyc/review', verifyAdminRole, async (req, res) => {
     const { userId } = req.params;
-    const { action, notes } = req.body; // action: 'approve' or 'reject'
+    // Accept both 'decision' (dashboard) and legacy 'action' field
+    const decision = req.body.decision || req.body.action;
+    const notes = req.body.reason || req.body.notes;
 
-    if (!action || !['approve', 'reject'].includes(action)) {
-        return res.status(400).json({ success: false, message: "Action must be 'approve' or 'reject'" });
+    if (!decision || !['approved', 'rejected', 'approve', 'reject'].includes(decision)) {
+        return res.status(400).json({ success: false, message: "decision must be 'approved' or 'rejected'" });
     }
 
-    const newStatus = action === 'approve' ? 'verified' : 'rejected';
+    const newStatus = (decision === 'approved' || decision === 'approve') ? 'verified' : 'rejected';
 
     try {
         const updateResult = await pool.query(`

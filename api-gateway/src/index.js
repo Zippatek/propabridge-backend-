@@ -16,11 +16,19 @@ const YAML = require('yamljs');
 const path = require('path');
 
 const app = express();
+
+// Trust Cloud Run / GCP load balancer proxy — required for express-rate-limit
+// and accurate IP detection behind Google's front-end infrastructure.
+app.set('trust proxy', true);
 const PORT = process.env.PORT || 3000;
 
 // Swagger UI Documentation
-const swaggerDocument = YAML.load(path.join(__dirname, '../../propabridge-openapi.yaml'));
-app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(swaggerDocument));
+try {
+  const swaggerDocument = YAML.load(path.join(__dirname, '../../propabridge-openapi.yaml'));
+  app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(swaggerDocument));
+} catch (e) {
+  console.warn('⚠️ Swagger documentation not found or failed to load. /api-docs will be unavailable.');
+}
 
 // Security Middleware
 app.use(helmet({ contentSecurityPolicy: false }));
@@ -44,7 +52,8 @@ app.use((req, res, next) => {
 // Rate Limiting
 const limiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 100 // limit each IP to 100 requests per windowMs
+  max: 100, // limit each IP to 100 requests per windowMs
+  validate: { xForwardedForHeader: false, default: true } // Avoid errors on Cloud Run
 });
 app.use(limiter);
 
@@ -62,6 +71,7 @@ app.use((req, res, next) => {
 // Routes
 app.use('/health', healthRoutes);
 
+app.use('/auth', require('./routes/auth'));
 app.use('/ai', require('./routes/ai'));
 app.use('/leads', require('./routes/leads'));
 app.use('/api', require('./routes/api'));
