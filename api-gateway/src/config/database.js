@@ -60,5 +60,15 @@ const testConnection = async () => {
     }
 };
 
-module.exports = { pool, testConnection, isMock };
+const closePool = async () => {
+    if (isMock || !pool) return;
+    try {
+        await pool.end();
+        console.log('PostgreSQL pool has ended.');
+    } catch (err) {
+        console.error('Error closing PostgreSQL pool:', err.stack);
+    }
+};
+
+module.exports = { pool, testConnection, isMock, closePool };
 

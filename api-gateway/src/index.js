@@ -9,6 +9,7 @@ require('dotenv').config();
 const { errorHandler } = require('./middleware/error');
 const { pruneExpiredSessions } = require('./services/db');
 const healthRoutes = require('./routes/health');
+const logger = require('./utils/logger');
 
 const swaggerUi = require('swagger-ui-express');
 const YAML = require('yamljs');
@@ -49,7 +50,12 @@ app.use(limiter);
 
 // Request Logger
 app.use((req, res, next) => {
-  console.log(`[${new Date().toISOString()}] ${req.method} ${req.path}`);
+  logger.info(`${req.method} ${req.path}`, {
+    method: req.method,
+    path: req.path,
+    ip: req.ip,
+    userAgent: req.get('user-agent')
+  });
   next();
 });
 
@@ -100,7 +106,7 @@ initSocket(server);
 app.use(errorHandler);
 
 server.listen(PORT, () => {
-  console.log(`API Gateway with WebSockets running on port ${PORT}`);
+  logger.info(`API Gateway with WebSockets running on port ${PORT}`, { port: PORT });
 
   // Hourly session pruning — removes sessions inactive beyond SESSION_TTL_HOURS (default: 72h)
   const PRUNE_INTERVAL_MS = 60 * 60 * 1000; // every 1 hour
@@ -108,8 +114,34 @@ server.listen(PORT, () => {
     try {
       await pruneExpiredSessions();
     } catch (e) {
-      console.error('[Scheduler] Session pruning failed:', e.message);
+      logger.error(`[Scheduler] Session pruning failed: ${e.message}`, { error: e.stack });
     }
   }, PRUNE_INTERVAL_MS);
-  console.log(`[Scheduler] Session TTL pruning active (every 1h, TTL: ${process.env.SESSION_TTL_HOURS || 72}h)`);
+  logger.info(`[Scheduler] Session TTL pruning active (every 1h, TTL: ${process.env.SESSION_TTL_HOURS || 72}h)`);
 });
+
+// Graceful Shutdown
+const gracefulShutdown = async (signal) => {
+  logger.warn(`${signal} received. Starting graceful shutdown...`);
+  
+  // Close HTTP server
+  server.close(() => {
+    logger.info('HTTP server closed.');
+    
+    // Close Database pool
+    const { closePool } = require('./config/database');
+    closePool().then(() => {
+      logger.info('Graceful shutdown complete.');
+      process.exit(0);
+    });
+  });
+
+  // Force shutdown after 10 seconds if graceful shutdown fails
+  setTimeout(() => {
+    logger.error('Could not close connections in time, forcefully shutting down');
+    process.exit(1);
+  }, 10000);
+};
+
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
