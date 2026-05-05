@@ -21,7 +21,11 @@
 
 const router = require('express').Router();
 const bcrypt = require('bcryptjs');
+const multer = require('multer');
+const rateLimit = require('express-rate-limit');
+const { v4: uuidv4 } = require('uuid');
 const { pool } = require('../config/database');
+const { storage } = require('../config/firebase');
 const {
     createSession,
     revokeSession,
@@ -369,6 +373,67 @@ router.get('/listings/:id/verification', verifyAgencyToken, async (req, res) => 
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Image upload (agency-scoped)
+// ─────────────────────────────────────────────────────────────────────────────
+// One file per request, max 8MB. Stored in Firebase Cloud Storage under
+// listings/{agency_id}/{uuid}.{ext}. Returns a 10-year signed URL — listing
+// images need stable, durable URLs (the consumer site renders them by URL).
+//
+// Why this and not the global /upload route: that one assumes a Firebase
+// auth user (req.user.uid). Agencies log in with our own session token, not
+// Firebase, so they need their own upload endpoint with the right auth.
+
+const imageUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 8 * 1024 * 1024 },
+    fileFilter: (_req, file, cb) => {
+        if (!/^image\/(jpeg|png|webp|gif)$/.test(file.mimetype)) {
+            return cb(new Error('Only JPEG, PNG, WebP, or GIF images are allowed.'));
+        }
+        cb(null, true);
+    },
+});
+
+const uploadLimiter = rateLimit({
+    windowMs: 60 * 1000, // 1 minute
+    max: 10, // 10 uploads per minute per IP
+    validate: { xForwardedForHeader: false, default: true },
+    message: { error: 'Too many uploads. Please wait a minute.' },
+});
+
+router.post('/uploads/listing-image', verifyAgencyToken, uploadLimiter, (req, res, next) => {
+    imageUpload.single('file')(req, res, async (err) => {
+        if (err) return res.status(400).json({ error: err.message });
+        if (!req.file) return res.status(400).json({ error: 'No file uploaded.' });
+        if (!storage) return res.status(503).json({ error: 'Image upload temporarily unavailable.' });
+
+        try {
+            const ext = (req.file.originalname.split('.').pop() || 'jpg').toLowerCase();
+            const fileName = `listings/${req.agency.agency_id}/${uuidv4()}.${ext}`;
+            const bucket = storage.bucket();
+            const file = bucket.file(fileName);
+
+            await file.save(req.file.buffer, {
+                metadata: { contentType: req.file.mimetype },
+                resumable: false,
+            });
+
+            // Long-lived signed URL. We use 10 years rather than making the
+            // file public, so we keep the option to revoke access later.
+            const [url] = await file.getSignedUrl({
+                action: 'read',
+                expires: Date.now() + 10 * 365 * 24 * 60 * 60 * 1000,
+            });
+
+            res.status(201).json({ url, path: fileName });
+        } catch (e) {
+            console.error('[agency upload]', e.message);
+            res.status(500).json({ error: 'Upload failed' });
+        }
+    });
 });
 
 router.delete('/listings/:id', verifyAgencyToken, async (req, res) => {
