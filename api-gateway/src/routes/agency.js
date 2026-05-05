@@ -585,28 +585,48 @@ router.get('/commissions', verifyAgencyToken, async (req, res) => {
 
 router.post('/admin/agencies', verifyAdminRole, async (req, res) => {
     try {
-        const { name, email, password, commission_rate, phone, address } = req.body || {};
-        if (!name || !email || !password) {
-            return res.status(400).json({ error: 'name, email, password required' });
+        const { name, email, password, commission_rate, phone, address, invite } = req.body || {};
+        if (!name || !email) {
+            return res.status(400).json({ error: 'name and email are required' });
         }
-        if (password.length < 8) {
-            return res.status(400).json({ error: 'Password must be ≥ 8 characters' });
-        }
-        const passwordHash = await bcrypt.hash(password, 12);
         const rate = commission_rate != null ? Number(commission_rate) : 0.05;
         if (rate < 0 || rate > 1) {
             return res.status(400).json({ error: 'commission_rate must be between 0 and 1' });
         }
 
+        let passwordHash = null;
+        let status = 'active';
+        let inviteToken = null;
+        let inviteExpires = null;
+
+        if (invite) {
+            // Invite mode: generate a magic-link token, agency sets password later
+            const crypto = require('crypto');
+            inviteToken = crypto.randomBytes(24).toString('hex');
+            inviteExpires = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000); // 7 days
+            status = 'invited';
+        } else {
+            // Direct mode: admin sets a temp password
+            if (!password) {
+                return res.status(400).json({ error: 'password is required (or use invite=true)' });
+            }
+            if (password.length < 8) {
+                return res.status(400).json({ error: 'Password must be ≥ 8 characters' });
+            }
+            passwordHash = await bcrypt.hash(password, 12);
+        }
+
         const { rows } = await pool.query(
-            `INSERT INTO agencies (name, email, password_hash, commission_rate, phone, address, onboarded_by)
-             VALUES ($1, LOWER($2), $3, $4, $5, $6, $7)
+            `INSERT INTO agencies (name, email, password_hash, commission_rate, phone, address, onboarded_by, status, invite_token, invite_expires_at)
+             VALUES ($1, LOWER($2), $3, $4, $5, $6, $7, $8, $9, $10)
              RETURNING id, name, email, status, commission_rate, created_at`,
             [name, email, passwordHash, rate, phone || null, address || null,
-             req.headers['x-onboarded-by'] || 'admin']
+             req.headers['x-onboarded-by'] || 'admin', status, inviteToken, inviteExpires]
         );
         const a = rows[0];
-        res.status(201).json({ ...a, commission_rate: Number(a.commission_rate) });
+        const resp = { ...a, commission_rate: Number(a.commission_rate) };
+        if (inviteToken) resp.invite_token = inviteToken;
+        res.status(201).json(resp);
     } catch (err) {
         if (err.code === '23505') {
             return res.status(409).json({ error: 'Agency with this email already exists' });
@@ -615,10 +635,61 @@ router.post('/admin/agencies', verifyAdminRole, async (req, res) => {
     }
 });
 
+// Agency accepts an invite: sets password and activates account
+router.post('/accept-invite', async (req, res) => {
+    const { token, password } = req.body || {};
+    if (!token || !password) {
+        return res.status(400).json({ error: 'token and password are required' });
+    }
+    if (password.length < 8) {
+        return res.status(400).json({ error: 'Password must be ≥ 8 characters' });
+    }
+    try {
+        const { rows } = await pool.query(
+            `SELECT id, name, email, status FROM agencies
+             WHERE invite_token = $1 AND invite_expires_at > NOW()`,
+            [token]
+        );
+        if (rows.length === 0) {
+            return res.status(401).json({ error: 'Invalid or expired invite token' });
+        }
+        const agency = rows[0];
+        if (agency.status !== 'invited') {
+            return res.status(400).json({ error: 'Agency account is already activated' });
+        }
+
+        const passwordHash = await bcrypt.hash(password, 12);
+        const { rows: updated } = await pool.query(
+            `UPDATE agencies SET password_hash = $1, status = 'active',
+                    invite_token = NULL, invite_expires_at = NULL, updated_at = NOW()
+             WHERE id = $2
+             RETURNING id, name, email, status, commission_rate`,
+            [passwordHash, agency.id]
+        );
+        const a = updated[0];
+
+        // Auto-login: create a session
+        const { token: sessionToken } = await createSession(a.id, req.headers['user-agent']);
+        res.json({
+            ok: true,
+            token: sessionToken,
+            agency: {
+                id: a.id,
+                name: a.name,
+                email: a.email,
+                commission_rate: Number(a.commission_rate),
+            },
+        });
+    } catch (err) {
+        console.error('[AcceptInvite]', err.message);
+        res.status(500).json({ error: err.message });
+    }
+});
+
 router.get('/admin/agencies', verifyAdminRole, async (req, res) => {
     try {
         const { rows } = await pool.query(
-            `SELECT a.id, a.name, a.email, a.phone, a.status, a.commission_rate,
+            `SELECT a.id, a.name, a.email, a.phone, a.address, a.status, a.commission_rate,
                     a.created_at,
                     (SELECT COUNT(*) FROM listings WHERE agency_id = a.id) AS listings_count,
                     (SELECT COUNT(*) FROM commissions WHERE agency_id = a.id AND status = 'paid') AS closings_count
