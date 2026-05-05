@@ -83,8 +83,9 @@ router.post('/auth/login', async (req, res) => {
             },
         });
     } catch (err) {
-        console.error('[Agency Login]', err.message);
-        res.status(500).json({ error: 'Login failed' });
+        console.error('[Agency Login]', err);
+        const msg = process.env.NODE_ENV === 'production' ? 'Login failed' : (err.message || 'Login failed');
+        res.status(500).json({ error: msg });
     }
 });
 
