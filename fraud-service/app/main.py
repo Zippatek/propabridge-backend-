@@ -7,6 +7,7 @@ from typing import List, Dict, Any, Optional
 from app.services.ocr_service import ocr_service
 from app.utils.text_parser import text_parser
 from app.services.fraud_detector import fraud_detector
+from app.services import geospatial as geospatial_svc
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
@@ -85,6 +86,25 @@ async def evaluate_listing(request: FraudCheckRequest, http_request: Request):
         return evaluation
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+class GeospatialRequest(BaseModel):
+    plot_polygon: Dict[str, Any]                # GeoJSON Polygon (WGS84)
+    declared_built_up_sqm: Optional[float] = None
+    construction_status: Optional[str] = None
+
+
+@app.post("/geospatial/cross-check", dependencies=[Depends(verify_api_key)])
+@limiter.limit("60/minute")
+async def geospatial_cross_check(request: GeospatialRequest, http_request: Request):
+    """Run U-Net + Sentinel-2 cross-check for one plot. Returns 'unavailable'
+    when the model isn't deployed — never fabricates footprints."""
+    result = geospatial_svc.run(
+        plot_polygon_geojson=request.plot_polygon,
+        declared_built_up_sqm=request.declared_built_up_sqm,
+        construction_status=request.construction_status,
+    )
+    return result.to_dict()
+
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=8000)

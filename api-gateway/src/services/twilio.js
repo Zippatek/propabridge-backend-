@@ -50,7 +50,7 @@ async function sendWhatsApp(phone, message) {
 
     return await twilioClient.messages.create({
         body: message,
-        from: process.env.TWILIO_WHATSAPP_NUMBER || 'whatsapp:+14155238886',
+        from: process.env.TWILIO_WHATSAPP_FROM || 'whatsapp:+2348055551300',
         to: `whatsapp:${to}`,
     });
 }

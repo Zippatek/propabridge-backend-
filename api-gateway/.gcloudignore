@@ -1,0 +1,29 @@
+.gcloudignore
+.git
+.gitignore
+
+# Node
+node_modules/
+npm-debug.log
+
+# Local artefacts (none of these are needed in the build context)
+*.log
+.env
+.env.local
+*.json.bak
+contact_result.json
+listings_result.json
+status.json
+subscribe.json
+subscribe_result.json
+tour_result.json
+listings_dump.json
+test.txt
+test_conn.js
+fetch_listings.js
+verify_db.js
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
