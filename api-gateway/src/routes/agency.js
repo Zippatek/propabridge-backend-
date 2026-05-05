@@ -1,0 +1,754 @@
+/**
+ * PROPABRIDGE — Agency Portal Routes
+ *
+ * Cookie-token auth: dashboard hits POST /agency/auth/login, gets back a
+ * session token, then forwards it as `x-agency-token` on subsequent calls.
+ *
+ *   POST /agency/auth/login
+ *   POST /agency/auth/logout
+ *   GET  /agency/profile
+ *   PATCH /agency/profile
+ *   GET  /agency/overview
+ *   GET  /agency/listings  / POST / PATCH /:id / DELETE /:id
+ *   GET  /agency/leads     / PATCH /:id/status
+ *   GET  /agency/inspections / PATCH /:id
+ *   GET  /agency/commissions
+ *
+ * Admin-only (uses x-admin-token):
+ *   POST /agency/admin/agencies      — onboard a new partner agency
+ *   GET  /agency/admin/agencies      — list all agencies
+ */
+
+const router = require('express').Router();
+const bcrypt = require('bcryptjs');
+const { pool } = require('../config/database');
+const {
+    createSession,
+    revokeSession,
+    verifyAgencyToken,
+} = require('../services/agency-auth');
+const verification = require('../services/verification');
+
+const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
+
+const verifyAdminRole = (req, res, next) => {
+    if (req.headers['x-admin-token'] !== ADMIN_TOKEN) {
+        return res.status(403).json({ error: 'Admin token required' });
+    }
+    next();
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Auth
+// ─────────────────────────────────────────────────────────────────────────────
+
+router.post('/auth/login', async (req, res) => {
+    try {
+        const { email, password } = req.body || {};
+        if (!email || !password) {
+            return res.status(400).json({ error: 'email and password are required' });
+        }
+
+        const result = await pool.query(
+            `SELECT id, name, email, password_hash, status, commission_rate
+             FROM agencies WHERE LOWER(email) = LOWER($1) LIMIT 1`,
+            [email]
+        );
+        if (result.rows.length === 0) {
+            return res.status(401).json({ error: 'Invalid email or password' });
+        }
+        const agency = result.rows[0];
+        if (agency.status !== 'active') {
+            return res.status(403).json({ error: `Account is ${agency.status}` });
+        }
+
+        const valid = await bcrypt.compare(password, agency.password_hash);
+        if (!valid) {
+            return res.status(401).json({ error: 'Invalid email or password' });
+        }
+
+        const { token } = await createSession(agency.id, req.headers['user-agent']);
+        res.json({
+            ok: true,
+            token,
+            agency: {
+                id: agency.id,
+                name: agency.name,
+                email: agency.email,
+                commission_rate: Number(agency.commission_rate),
+            },
+        });
+    } catch (err) {
+        console.error('[Agency Login]', err.message);
+        res.status(500).json({ error: 'Login failed' });
+    }
+});
+
+router.post('/auth/logout', verifyAgencyToken, async (req, res) => {
+    try {
+        await revokeSession(req.headers['x-agency-token']);
+        res.json({ ok: true });
+    } catch (err) {
+        console.error('[Agency Logout]', err.message);
+        res.status(500).json({ error: 'Logout failed' });
+    }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Profile
+// ─────────────────────────────────────────────────────────────────────────────
+
+router.get('/profile', verifyAgencyToken, async (req, res) => {
+    try {
+        const { rows } = await pool.query(
+            `SELECT id, name, email, phone, address, logo_url,
+                    commission_rate, payout_account_name, payout_account_number,
+                    payout_bank, status, created_at
+             FROM agencies WHERE id = $1`,
+            [req.agency.agency_id]
+        );
+        if (rows.length === 0) return res.status(404).json({ error: 'Agency not found' });
+        const a = rows[0];
+        res.json({ ...a, commission_rate: Number(a.commission_rate) });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.patch('/profile', verifyAgencyToken, async (req, res) => {
+    // Allow editing of profile fields. Commission rate is admin-only — silently
+    // dropped here so the dashboard can send the full object back without
+    // privilege escalation.
+    const allowed = [
+        'name',
+        'phone',
+        'address',
+        'logo_url',
+        'payout_account_name',
+        'payout_account_number',
+        'payout_bank',
+    ];
+    const sets = [];
+    const values = [];
+    let idx = 1;
+    for (const key of allowed) {
+        if (req.body[key] !== undefined) {
+            sets.push(`${key} = $${idx++}`);
+            values.push(req.body[key]);
+        }
+    }
+    if (sets.length === 0) {
+        return res.status(400).json({ error: 'No fields to update' });
+    }
+    sets.push(`updated_at = NOW()`);
+    values.push(req.agency.agency_id);
+
+    try {
+        const { rows } = await pool.query(
+            `UPDATE agencies SET ${sets.join(', ')} WHERE id = $${idx} RETURNING *`,
+            values
+        );
+        const a = rows[0];
+        res.json({ ...a, commission_rate: Number(a.commission_rate) });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Overview KPIs
+// ─────────────────────────────────────────────────────────────────────────────
+
+router.get('/overview', verifyAgencyToken, async (req, res) => {
+    const aid = req.agency.agency_id;
+    try {
+        const since = `'7 days'::interval`;
+        const queries = [
+            pool.query(`SELECT COUNT(*) FROM listings WHERE agency_id = $1 AND COALESCE(status,'active') = 'active'`, [aid]),
+            pool.query(`SELECT COUNT(*) FROM listings WHERE agency_id = $1 AND status = 'pending'`, [aid]),
+            pool.query(`SELECT COUNT(*) FROM leads WHERE agency_id = $1`, [aid]),
+            pool.query(`SELECT COUNT(*) FROM leads WHERE agency_id = $1 AND status = 'new' AND created_at >= NOW() - ${since}`, [aid]),
+            pool.query(
+                `SELECT COUNT(*) FROM appointments WHERE agency_id = $1
+                 AND status IN ('pending','confirmed')
+                 AND TO_TIMESTAMP(date || ' ' || COALESCE(time,'00:00'), 'YYYY-MM-DD HH24:MI') >= NOW()`,
+                [aid]
+            ).catch(() =>
+                pool.query(
+                    `SELECT COUNT(*) FROM appointments WHERE agency_id = $1 AND status IN ('pending','confirmed')`,
+                    [aid]
+                )
+            ),
+            pool.query(`SELECT COUNT(*) FROM appointments WHERE agency_id = $1 AND status = 'completed'`, [aid]),
+            pool.query(
+                `SELECT COALESCE(SUM(commission_ngn),0) AS s FROM commissions
+                 WHERE agency_id = $1 AND status IN ('pending','in_escrow')`,
+                [aid]
+            ),
+            pool.query(
+                `SELECT COALESCE(SUM(commission_ngn),0) AS s FROM commissions
+                 WHERE agency_id = $1 AND status = 'paid'
+                 AND EXTRACT(YEAR FROM COALESCE(paid_at, closing_date)) = EXTRACT(YEAR FROM NOW())`,
+                [aid]
+            ),
+        ];
+        const [
+            listingsActive, listingsPending,
+            leadsTotal, leadsNew,
+            apptsUpcoming, apptsCompleted,
+            commPending, commPaid,
+        ] = await Promise.all(queries);
+
+        res.json({
+            listings_active:        Number(listingsActive.rows[0].count),
+            listings_pending:       Number(listingsPending.rows[0].count),
+            leads_total:            Number(leadsTotal.rows[0].count),
+            leads_new:              Number(leadsNew.rows[0].count),
+            inspections_upcoming:   Number(apptsUpcoming.rows[0].count),
+            inspections_completed:  Number(apptsCompleted.rows[0].count),
+            commission_pending_ngn: Number(commPending.rows[0].s),
+            commission_paid_ngn:    Number(commPaid.rows[0].s),
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Listings (scoped to authed agency)
+// ─────────────────────────────────────────────────────────────────────────────
+
+router.get('/listings', verifyAgencyToken, async (req, res) => {
+    try {
+        const { status } = req.query;
+        const limit = Math.min(parseInt(req.query.limit) || 100, 500);
+        const params = [req.agency.agency_id, limit];
+        let where = `WHERE agency_id = $1`;
+        if (status) {
+            params.splice(1, 0, status);
+            where += ` AND status = $2`;
+        }
+        const limitIdx = params.length;
+        const { rows } = await pool.query(
+            `SELECT l.id, l.property_id, l.title, l.status, l.transaction_type AS type, l.price,
+                    l.city, l.neighbourhood AS neighborhood, l.bedrooms, l.bathrooms,
+                    l.images, l.verification_status, l.featured,
+                    l.views, l.favorites AS leads, l.created_at,
+                    (SELECT COUNT(*) FROM verification_findings vf
+                       JOIN listing_verifications lv ON lv.id = vf.verification_id
+                      WHERE lv.listing_id = l.id AND vf.state = 'open' AND vf.severity = 'block') AS open_blocks
+             FROM listings l ${where}
+             ORDER BY l.created_at DESC
+             LIMIT $${limitIdx}`,
+            params
+        );
+        res.json({ items: rows });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.post('/listings', verifyAgencyToken, async (req, res) => {
+    const b = req.body || {};
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+
+        // 1. The listing row — all submissions land in 'submitted' state.
+        //    They are invisible to the concierge until a reviewer signs them off.
+        const { rows: listingRows } = await client.query(
+            `INSERT INTO listings (
+                agency_id, title, transaction_type, price, location, neighbourhood, city,
+                bedrooms, bathrooms, description, images, amenities,
+                status, verification_status, created_at
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'pending','submitted',NOW())
+             RETURNING *`,
+            [
+                req.agency.agency_id,
+                b.title || null,
+                b.type || b.transaction_type || null,
+                b.asking_price_ngn != null ? String(b.asking_price_ngn) : (b.price || null),
+                b.address_line || b.location || null,
+                b.neighborhood || b.neighbourhood || null,
+                b.city || null,
+                b.bedrooms != null ? String(b.bedrooms) : null,
+                b.bathrooms != null ? String(b.bathrooms) : null,
+                b.description || null,
+                JSON.stringify(b.images || []),
+                JSON.stringify(b.amenities || []),
+            ]
+        );
+        const listing = listingRows[0];
+
+        // 2. The verification record + anomaly checks.
+        const { verification: ver, findings } = await verification.createSubmission(client, {
+            listingId: listing.id,
+            agencyId: req.agency.agency_id,
+            userId: req.agency.user_id || null,
+            body: b,
+        });
+
+        await client.query('COMMIT');
+        res.status(201).json({ listing, verification: ver, findings });
+    } catch (err) {
+        await client.query('ROLLBACK');
+        res.status(500).json({ error: err.message });
+    } finally {
+        client.release();
+    }
+});
+
+router.patch('/listings/:id', verifyAgencyToken, async (req, res) => {
+    const allowed = [
+        'title', 'price', 'location', 'description', 'status',
+        'bedrooms', 'bathrooms', 'images', 'amenities',
+    ];
+    const sets = [];
+    const values = [];
+    let idx = 1;
+    for (const key of allowed) {
+        if (req.body[key] !== undefined) {
+            sets.push(`${key} = $${idx++}`);
+            values.push(
+                key === 'images' || key === 'amenities'
+                    ? JSON.stringify(req.body[key])
+                    : req.body[key]
+            );
+        }
+    }
+    if (sets.length === 0) return res.status(400).json({ error: 'No fields to update' });
+    sets.push(`updated_at = NOW()`);
+    values.push(req.params.id, req.agency.agency_id);
+
+    try {
+        const { rows } = await pool.query(
+            `UPDATE listings SET ${sets.join(', ')}
+             WHERE id::text = $${idx++} AND agency_id = $${idx}
+             RETURNING *`,
+            values
+        );
+        if (rows.length === 0) return res.status(404).json({ error: 'Listing not found' });
+        res.json(rows[0]);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// One-listing verification detail. Agency can see the status, the open
+// findings, and the full verification record they submitted. We deliberately
+// only return findings the agency can act on (severity 'flag' or 'block') —
+// 'info' findings are reviewer-internal.
+router.get('/listings/:id/verification', verifyAgencyToken, async (req, res) => {
+    try {
+        const { rows: lrows } = await pool.query(
+            `SELECT id, title, verification_status FROM listings
+             WHERE id::text = $1 AND agency_id = $2`,
+            [req.params.id, req.agency.agency_id]
+        );
+        if (lrows.length === 0) return res.status(404).json({ error: 'Listing not found' });
+
+        const { rows: vrows } = await pool.query(
+            `SELECT * FROM listing_verifications WHERE listing_id::text = $1`,
+            [req.params.id]
+        );
+        const verification = vrows[0] || null;
+
+        let findings = [];
+        if (verification) {
+            const { rows: frows } = await pool.query(
+                `SELECT id, section, code, severity, message, payload, state, created_at
+                 FROM verification_findings
+                 WHERE verification_id = $1 AND severity IN ('flag','block')
+                 ORDER BY severity DESC, created_at DESC`,
+                [verification.id]
+            );
+            findings = frows;
+        }
+
+        res.json({ listing: lrows[0], verification, findings });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.delete('/listings/:id', verifyAgencyToken, async (req, res) => {
+    try {
+        const { rowCount } = await pool.query(
+            `DELETE FROM listings WHERE id::text = $1 AND agency_id = $2`,
+            [req.params.id, req.agency.agency_id]
+        );
+        if (rowCount === 0) return res.status(404).json({ error: 'Listing not found' });
+        res.json({ ok: true });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Leads (scoped — only leads matched to this agency's listings)
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Agency sees its own MoUs (read-only — admin owns the lifecycle).
+router.get('/mous', verifyAgencyToken, async (req, res) => {
+    try {
+        const { rows } = await pool.query(
+            `SELECT id, counterparty_legal_name, commission_pct, attribution_window_months,
+                    payout_proportional, indemnity_clause, effective_date, expiry_date,
+                    status, document_url, counter_signed_at
+             FROM mou_records WHERE agency_id = $1
+             ORDER BY effective_date DESC`,
+            [req.agency.agency_id]
+        );
+        res.json({ items: rows });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.get('/leads', verifyAgencyToken, async (req, res) => {
+    try {
+        const { status } = req.query;
+        const limit = Math.min(parseInt(req.query.limit) || 100, 500);
+        const params = [req.agency.agency_id, limit];
+        let where = `WHERE l.agency_id = $1`;
+        if (status) {
+            params.splice(1, 0, status);
+            where += ` AND l.status = $2`;
+        }
+        const limitIdx = params.length;
+        const { rows } = await pool.query(
+            `SELECT l.id, l.name, l.phone, l.email, l.intent, l.budget,
+                    l.score, l.status, l.session_id, l.created_at,
+                    l.property_interest,
+                    li.title AS property_title, li.property_id
+             FROM leads l
+             LEFT JOIN listings li ON li.agency_id = l.agency_id
+                AND (li.property_id = ANY(SELECT jsonb_array_elements_text(COALESCE(l.property_interest,'[]'::jsonb))))
+             ${where}
+             ORDER BY l.score DESC NULLS LAST, l.created_at DESC
+             LIMIT $${limitIdx}`,
+            params
+        );
+        res.json({ items: rows });
+    } catch (err) {
+        // Fallback if the JSONB join fails (e.g. property_interest is malformed)
+        try {
+            const { rows } = await pool.query(
+                `SELECT id, name, phone, email, intent, budget, score, status,
+                        session_id, created_at
+                 FROM leads WHERE agency_id = $1
+                 ORDER BY score DESC NULLS LAST, created_at DESC
+                 LIMIT $2`,
+                [req.agency.agency_id, 500]
+            );
+            return res.json({ items: rows });
+        } catch (e2) {
+            res.status(500).json({ error: e2.message });
+        }
+    }
+});
+
+router.patch('/leads/:id/status', verifyAgencyToken, async (req, res) => {
+    const { status } = req.body || {};
+    const valid = ['new', 'contacted', 'viewing_scheduled', 'converted', 'dead'];
+    if (!valid.includes(status)) {
+        return res.status(400).json({ error: `status must be one of: ${valid.join(', ')}` });
+    }
+    try {
+        const { rowCount } = await pool.query(
+            `UPDATE leads SET status = $1, updated_at = NOW()
+             WHERE id = $2 AND agency_id = $3`,
+            [status, req.params.id, req.agency.agency_id]
+        );
+        if (rowCount === 0) return res.status(404).json({ error: 'Lead not found' });
+        res.json({ ok: true, status });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Inspections (scoped)
+// ─────────────────────────────────────────────────────────────────────────────
+
+router.get('/inspections', verifyAgencyToken, async (req, res) => {
+    try {
+        const limit = Math.min(parseInt(req.query.limit) || 100, 500);
+        const { rows } = await pool.query(
+            `SELECT id, lead_name AS buyer_name, lead_phone AS buyer_phone,
+                    lead_email AS buyer_email, property_id, property_title,
+                    property_address, date, time, status, agent_name, agent_phone,
+                    created_at,
+                    -- Compose a real timestamp the dashboard can sort on
+                    CASE
+                        WHEN date IS NOT NULL THEN
+                            TO_TIMESTAMP(date || ' ' || COALESCE(time,'00:00'),
+                                         'YYYY-MM-DD HH24:MI')
+                    END AS scheduled_for
+             FROM appointments
+             WHERE agency_id = $1
+             ORDER BY created_at DESC
+             LIMIT $2`,
+            [req.agency.agency_id, limit]
+        );
+        res.json({ items: rows });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.patch('/inspections/:id', verifyAgencyToken, async (req, res) => {
+    const allowed = ['status', 'date', 'time', 'agent_name', 'agent_phone'];
+    const validStatus = ['pending', 'confirmed', 'completed', 'cancelled', 'no_show'];
+
+    const sets = [];
+    const values = [];
+    let idx = 1;
+    for (const key of allowed) {
+        if (req.body[key] !== undefined) {
+            if (key === 'status' && !validStatus.includes(req.body[key])) {
+                return res.status(400).json({ error: `Invalid status: ${req.body[key]}` });
+            }
+            sets.push(`${key} = $${idx++}`);
+            values.push(req.body[key]);
+        }
+    }
+    if (sets.length === 0) return res.status(400).json({ error: 'No fields to update' });
+    sets.push(`updated_at = NOW()`);
+    values.push(req.params.id, req.agency.agency_id);
+
+    try {
+        const { rows } = await pool.query(
+            `UPDATE appointments SET ${sets.join(', ')}
+             WHERE id::text = $${idx++} AND agency_id = $${idx}
+             RETURNING *`,
+            values
+        );
+        if (rows.length === 0) return res.status(404).json({ error: 'Inspection not found' });
+        res.json(rows[0]);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Commissions
+// ─────────────────────────────────────────────────────────────────────────────
+
+router.get('/commissions', verifyAgencyToken, async (req, res) => {
+    try {
+        const { rows: items } = await pool.query(
+            `SELECT id, property_id, property_title, buyer_name,
+                    sale_price_ngn, commission_rate, commission_ngn,
+                    status, closing_date, paid_at, payout_reference,
+                    created_at
+             FROM commissions
+             WHERE agency_id = $1
+             ORDER BY closing_date DESC NULLS LAST, created_at DESC
+             LIMIT 500`,
+            [req.agency.agency_id]
+        );
+
+        const { rows: summaryRows } = await pool.query(
+            `SELECT
+                COALESCE(SUM(CASE WHEN status = 'paid' THEN commission_ngn END),0) AS paid,
+                COALESCE(SUM(CASE WHEN status = 'in_escrow' THEN commission_ngn END),0) AS in_escrow,
+                COALESCE(SUM(CASE WHEN status = 'pending' THEN commission_ngn END),0) AS pending,
+                COUNT(*) FILTER (WHERE status IN ('paid','in_escrow','pending')) AS closings
+             FROM commissions WHERE agency_id = $1`,
+            [req.agency.agency_id]
+        );
+        const s = summaryRows[0];
+
+        res.json({
+            items: items.map((c) => ({
+                ...c,
+                sale_price_ngn:  Number(c.sale_price_ngn),
+                commission_rate: Number(c.commission_rate),
+                commission_ngn:  Number(c.commission_ngn),
+            })),
+            summary: {
+                total_paid_ngn:      Number(s.paid),
+                total_in_escrow_ngn: Number(s.in_escrow),
+                total_pending_ngn:   Number(s.pending),
+                closings_count:      Number(s.closings),
+            },
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Admin-only: onboarding + management
+// ─────────────────────────────────────────────────────────────────────────────
+
+router.post('/admin/agencies', verifyAdminRole, async (req, res) => {
+    try {
+        const { name, email, password, commission_rate, phone, address } = req.body || {};
+        if (!name || !email || !password) {
+            return res.status(400).json({ error: 'name, email, password required' });
+        }
+        if (password.length < 8) {
+            return res.status(400).json({ error: 'Password must be ≥ 8 characters' });
+        }
+        const passwordHash = await bcrypt.hash(password, 12);
+        const rate = commission_rate != null ? Number(commission_rate) : 0.05;
+        if (rate < 0 || rate > 1) {
+            return res.status(400).json({ error: 'commission_rate must be between 0 and 1' });
+        }
+
+        const { rows } = await pool.query(
+            `INSERT INTO agencies (name, email, password_hash, commission_rate, phone, address, onboarded_by)
+             VALUES ($1, LOWER($2), $3, $4, $5, $6, $7)
+             RETURNING id, name, email, status, commission_rate, created_at`,
+            [name, email, passwordHash, rate, phone || null, address || null,
+             req.headers['x-onboarded-by'] || 'admin']
+        );
+        const a = rows[0];
+        res.status(201).json({ ...a, commission_rate: Number(a.commission_rate) });
+    } catch (err) {
+        if (err.code === '23505') {
+            return res.status(409).json({ error: 'Agency with this email already exists' });
+        }
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.get('/admin/agencies', verifyAdminRole, async (req, res) => {
+    try {
+        const { rows } = await pool.query(
+            `SELECT a.id, a.name, a.email, a.phone, a.status, a.commission_rate,
+                    a.created_at,
+                    (SELECT COUNT(*) FROM listings WHERE agency_id = a.id) AS listings_count,
+                    (SELECT COUNT(*) FROM commissions WHERE agency_id = a.id AND status = 'paid') AS closings_count
+             FROM agencies a
+             ORDER BY a.created_at DESC`
+        );
+        res.json({
+            items: rows.map((a) => ({
+                ...a,
+                commission_rate: Number(a.commission_rate),
+                listings_count:  Number(a.listings_count),
+                closings_count:  Number(a.closings_count),
+            })),
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.patch('/admin/agencies/:id', verifyAdminRole, async (req, res) => {
+    const allowed = ['name', 'status', 'commission_rate', 'notes', 'phone', 'address'];
+    const sets = [];
+    const values = [];
+    let idx = 1;
+    for (const key of allowed) {
+        if (req.body[key] !== undefined) {
+            if (key === 'status' && !['active', 'paused', 'suspended'].includes(req.body[key])) {
+                return res.status(400).json({ error: `Invalid status: ${req.body[key]}` });
+            }
+            if (key === 'commission_rate') {
+                const rate = Number(req.body[key]);
+                if (Number.isNaN(rate) || rate < 0 || rate > 1) {
+                    return res.status(400).json({ error: 'commission_rate must be between 0 and 1' });
+                }
+            }
+            sets.push(`${key} = $${idx++}`);
+            values.push(req.body[key]);
+        }
+    }
+    if (sets.length === 0) return res.status(400).json({ error: 'No fields to update' });
+    sets.push(`updated_at = NOW()`);
+    values.push(req.params.id);
+
+    try {
+        const { rows } = await pool.query(
+            `UPDATE agencies SET ${sets.join(', ')} WHERE id::text = $${idx} RETURNING *`,
+            values
+        );
+        if (rows.length === 0) return res.status(404).json({ error: 'Agency not found' });
+        const a = rows[0];
+        delete a.password_hash;
+        res.json({ ...a, commission_rate: Number(a.commission_rate) });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.post('/admin/commissions', verifyAdminRole, async (req, res) => {
+    try {
+        const {
+            agency_id, lead_id, property_id, property_title, buyer_name,
+            sale_price_ngn, commission_rate, status = 'pending',
+            closing_date, notes,
+        } = req.body || {};
+        if (!agency_id || sale_price_ngn == null || commission_rate == null) {
+            return res.status(400).json({
+                error: 'agency_id, sale_price_ngn and commission_rate are required',
+            });
+        }
+        const sale = Number(sale_price_ngn);
+        const rate = Number(commission_rate);
+        const commission = Math.round(sale * rate);
+
+        const { rows } = await pool.query(
+            `INSERT INTO commissions (
+                agency_id, lead_id, property_id, property_title, buyer_name,
+                sale_price_ngn, commission_rate, commission_ngn, status,
+                closing_date, notes
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+             RETURNING *`,
+            [
+                agency_id, lead_id || null, property_id || null,
+                property_title || null, buyer_name || null,
+                sale, rate, commission, status,
+                closing_date || null, notes || null,
+            ]
+        );
+        const c = rows[0];
+        res.status(201).json({
+            ...c,
+            sale_price_ngn:  Number(c.sale_price_ngn),
+            commission_rate: Number(c.commission_rate),
+            commission_ngn:  Number(c.commission_ngn),
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.patch('/admin/commissions/:id', verifyAdminRole, async (req, res) => {
+    const allowed = ['status', 'closing_date', 'paid_at', 'payout_reference', 'notes'];
+    const sets = [];
+    const values = [];
+    let idx = 1;
+    for (const key of allowed) {
+        if (req.body[key] !== undefined) {
+            sets.push(`${key} = $${idx++}`);
+            values.push(req.body[key]);
+        }
+    }
+    if (sets.length === 0) return res.status(400).json({ error: 'No fields to update' });
+    sets.push(`updated_at = NOW()`);
+    values.push(req.params.id);
+
+    try {
+        const { rows } = await pool.query(
+            `UPDATE commissions SET ${sets.join(', ')} WHERE id::text = $${idx} RETURNING *`,
+            values
+        );
+        if (rows.length === 0) return res.status(404).json({ error: 'Commission not found' });
+        const c = rows[0];
+        res.json({
+            ...c,
+            sale_price_ngn:  Number(c.sale_price_ngn),
+            commission_rate: Number(c.commission_rate),
+            commission_ngn:  Number(c.commission_ngn),
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+module.exports = router;

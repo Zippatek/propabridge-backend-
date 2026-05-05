@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const { pool } = require('../config/database');
+const verification = require('../services/verification');
 
 // Admin auth — token read from ADMIN_BACKEND_TOKEN env var.
 // Falls back to 'supersecret-admin-token' so the service still works locally without a .env.
@@ -130,6 +131,302 @@ router.patch('/fraud-alerts/:alertId', verifyAdminRole, async (req, res) => {
         });
     } catch (error) {
         res.status(500).json({ success: false, error: error.message });
+    }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Verification queue
+// ─────────────────────────────────────────────────────────────────────────────
+// One inbox. Each row is a listing waiting for a decision. The reviewer sees
+// the count of open blocks at a glance — that is the only number that matters
+// before opening a row.
+
+router.get('/verifications', verifyAdminRole, async (req, res) => {
+    try {
+        const status = req.query.status || 'submitted,in_review,needs_info';
+        const statuses = status.split(',').map((s) => s.trim()).filter(Boolean);
+        const limit = Math.min(parseInt(req.query.limit) || 100, 500);
+
+        const { rows } = await pool.query(
+            `SELECT
+                l.id              AS listing_id,
+                l.title,
+                l.city,
+                l.verification_status,
+                l.created_at,
+                a.name            AS agency_name,
+                lv.id             AS verification_id,
+                lv.cadastral_zone,
+                lv.plot_number,
+                lv.title_file_no,
+                lv.asking_price_ngn,
+                COUNT(vf.id) FILTER (WHERE vf.state = 'open' AND vf.severity = 'block') AS open_blocks,
+                COUNT(vf.id) FILTER (WHERE vf.state = 'open' AND vf.severity = 'flag')  AS open_flags
+             FROM listings l
+             LEFT JOIN agencies a ON a.id = l.agency_id
+             LEFT JOIN listing_verifications lv ON lv.listing_id = l.id
+             LEFT JOIN verification_findings vf ON vf.verification_id = lv.id
+             WHERE l.verification_status = ANY($1::varchar[])
+             GROUP BY l.id, a.name, lv.id
+             ORDER BY l.created_at DESC
+             LIMIT $2`,
+            [statuses, limit]
+        );
+        res.json({ items: rows });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// Full detail for one listing — verification record, all findings, all docs.
+router.get('/verifications/:listingId', verifyAdminRole, async (req, res) => {
+    try {
+        const { rows: lrows } = await pool.query(
+            `SELECT l.*, a.name AS agency_name
+             FROM listings l LEFT JOIN agencies a ON a.id = l.agency_id
+             WHERE l.id::text = $1`,
+            [req.params.listingId]
+        );
+        if (lrows.length === 0) return res.status(404).json({ error: 'Listing not found' });
+
+        const { rows: vrows } = await pool.query(
+            `SELECT * FROM listing_verifications WHERE listing_id::text = $1`,
+            [req.params.listingId]
+        );
+        const verification = vrows[0] || null;
+
+        let findings = [];
+        let documents = [];
+        if (verification) {
+            const fr = await pool.query(
+                `SELECT * FROM verification_findings WHERE verification_id = $1
+                 ORDER BY severity DESC, created_at DESC`,
+                [verification.id]
+            );
+            findings = fr.rows;
+            const dr = await pool.query(
+                `SELECT * FROM verification_documents WHERE verification_id = $1
+                 ORDER BY section, created_at`,
+                [verification.id]
+            );
+            documents = dr.rows;
+        }
+
+        res.json({ listing: lrows[0], verification, findings, documents });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// Run the §10 geospatial cross-check (U-Net + Sentinel-2). Returns the model
+// output and writes findings. If the model isn't deployed, returns
+// {status:'unavailable'} — by design, never fabricated.
+router.post('/verifications/:listingId/geospatial-recheck', verifyAdminRole, async (req, res) => {
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        const { rows } = await client.query(
+            `SELECT id FROM listing_verifications WHERE listing_id::text = $1`,
+            [req.params.listingId]
+        );
+        if (rows.length === 0) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ error: 'Verification not found' });
+        }
+        const result = await verification.runGeospatialCheck(client, rows[0].id);
+        await client.query('COMMIT');
+        res.json(result);
+    } catch (err) {
+        await client.query('ROLLBACK');
+        res.status(500).json({ error: err.message });
+    } finally {
+        client.release();
+    }
+});
+
+// Re-run anomaly checks for a listing (e.g. after the agency edits fields).
+router.post('/verifications/:listingId/recheck', verifyAdminRole, async (req, res) => {
+    try {
+        const { rows: vrows } = await pool.query(
+            `SELECT id FROM listing_verifications WHERE listing_id::text = $1`,
+            [req.params.listingId]
+        );
+        if (vrows.length === 0) return res.status(404).json({ error: 'Verification not found' });
+
+        const findings = await verification.runAnomalyChecks(pool, vrows[0].id);
+        res.json({ findings });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// Resolve a single finding. Reviewer says either 'resolved' (the issue was
+// fixed) or 'waived' (we accept the risk; mandatory note).
+router.patch('/findings/:findingId', verifyAdminRole, async (req, res) => {
+    const { state, note } = req.body || {};
+    if (!['resolved', 'waived', 'acknowledged'].includes(state)) {
+        return res.status(400).json({ error: "state must be one of 'resolved','waived','acknowledged'" });
+    }
+    if (state === 'waived' && !note) {
+        return res.status(400).json({ error: 'A note is required when waiving a finding.' });
+    }
+    try {
+        const { rows } = await pool.query(
+            `UPDATE verification_findings
+             SET state = $1, resolution_note = $2, resolved_at = NOW()
+             WHERE id = $3
+             RETURNING *`,
+            [state, note || null, req.params.findingId]
+        );
+        if (rows.length === 0) return res.status(404).json({ error: 'Finding not found' });
+        res.json(rows[0]);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// The decision endpoint. The single function that flips a listing from
+// 'submitted' to 'verified' (or 'rejected'). Refuses to verify while any
+// 'block' finding is still open — the rule lives here, not in the UI.
+router.post('/verifications/:listingId/decision', verifyAdminRole, async (req, res) => {
+    const { decision, reason, reviewer_user_id } = req.body || {};
+    if (!['verified', 'rejected', 'needs_info'].includes(decision)) {
+        return res.status(400).json({ error: "decision must be 'verified','rejected', or 'needs_info'" });
+    }
+
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+
+        const { rows: vrows } = await client.query(
+            `SELECT id FROM listing_verifications WHERE listing_id::text = $1`,
+            [req.params.listingId]
+        );
+        if (vrows.length === 0) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ error: 'Verification not found' });
+        }
+        const verificationId = vrows[0].id;
+
+        if (decision === 'verified') {
+            const { rows: blocks } = await client.query(
+                `SELECT id, code, message FROM verification_findings
+                 WHERE verification_id = $1 AND state = 'open' AND severity = 'block'`,
+                [verificationId]
+            );
+            if (blocks.length > 0) {
+                await client.query('ROLLBACK');
+                return res.status(409).json({
+                    error: 'Cannot verify — open block-severity findings remain. Resolve or waive them first.',
+                    open_blocks: blocks,
+                });
+            }
+            await client.query(
+                `UPDATE listing_verifications
+                 SET verified_by_user_id = $1, verified_at = NOW(), updated_at = NOW()
+                 WHERE id = $2`,
+                [reviewer_user_id || null, verificationId]
+            );
+        } else if (decision === 'rejected') {
+            await client.query(
+                `UPDATE listing_verifications SET rejection_reason = $1, updated_at = NOW()
+                 WHERE id = $2`,
+                [reason || null, verificationId]
+            );
+        }
+
+        const { rows: lrows } = await client.query(
+            `UPDATE listings SET verification_status = $1, updated_at = NOW()
+             WHERE id::text = $2
+             RETURNING id, title, verification_status`,
+            [decision, req.params.listingId]
+        );
+
+        await client.query('COMMIT');
+        res.json({ listing: lrows[0] });
+    } catch (err) {
+        await client.query('ROLLBACK');
+        res.status(500).json({ error: err.message });
+    } finally {
+        client.release();
+    }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// MoU records (admin-side)
+// ─────────────────────────────────────────────────────────────────────────────
+
+router.get('/mous', verifyAdminRole, async (req, res) => {
+    try {
+        const { rows } = await pool.query(
+            `SELECT m.*, a.name AS agency_name
+             FROM mou_records m JOIN agencies a ON a.id = m.agency_id
+             ORDER BY m.created_at DESC`
+        );
+        res.json({ items: rows });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.post('/mous', verifyAdminRole, async (req, res) => {
+    const b = req.body || {};
+    if (!b.agency_id || !b.counterparty_legal_name || !b.effective_date) {
+        return res.status(400).json({ error: 'agency_id, counterparty_legal_name, and effective_date are required.' });
+    }
+    try {
+        const { rows } = await pool.query(
+            `INSERT INTO mou_records (
+                agency_id, counterparty_legal_name, counterparty_cac_rc_number,
+                commission_pct, attribution_window_months, payout_proportional,
+                indemnity_clause, effective_date, expiry_date, status,
+                document_url, counter_signed_at, notes
+             ) VALUES ($1,$2,$3,
+                       COALESCE($4,5.0), COALESCE($5,12), COALESCE($6,TRUE),
+                       COALESCE($7,TRUE), $8, $9, COALESCE($10,'draft'),
+                       $11, $12, $13)
+             RETURNING *`,
+            [
+                b.agency_id, b.counterparty_legal_name, b.counterparty_cac_rc_number || null,
+                b.commission_pct, b.attribution_window_months, b.payout_proportional,
+                b.indemnity_clause, b.effective_date, b.expiry_date || null, b.status,
+                b.document_url || null, b.counter_signed_at || null, b.notes || null,
+            ]
+        );
+        res.status(201).json(rows[0]);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.patch('/mous/:id', verifyAdminRole, async (req, res) => {
+    const allowed = [
+        'counterparty_legal_name', 'counterparty_cac_rc_number',
+        'commission_pct', 'attribution_window_months', 'payout_proportional',
+        'indemnity_clause', 'expiry_date', 'status',
+        'document_url', 'counter_signed_at', 'notes',
+    ];
+    const sets = [];
+    const values = [];
+    let i = 1;
+    for (const k of allowed) {
+        if (req.body[k] !== undefined) {
+            sets.push(`${k} = $${i++}`);
+            values.push(req.body[k]);
+        }
+    }
+    if (sets.length === 0) return res.status(400).json({ error: 'No fields to update' });
+    sets.push('updated_at = NOW()');
+    values.push(req.params.id);
+    try {
+        const { rows } = await pool.query(
+            `UPDATE mou_records SET ${sets.join(', ')} WHERE id = $${i} RETURNING *`,
+            values
+        );
+        if (rows.length === 0) return res.status(404).json({ error: 'MoU not found' });
+        res.json(rows[0]);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
     }
 });
 
