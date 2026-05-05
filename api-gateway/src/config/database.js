@@ -4,22 +4,11 @@ require('dotenv').config();
 let pool;
 let isMock = false;
 
-/**
- * Propabridge PostgreSQL connection — property-db-instance (Cloud SQL)
- *
- * Connection strategy (in priority order):
- *   1. INSTANCE_UNIX_SOCKET — Cloud Run native connection via Cloud SQL Auth proxy
- *      socket path: /cloudsql/PROJECT:REGION:INSTANCE
- *   2. DB_HOST (non-localhost) — public IP with SSL for staging/local dev
- *   3. Mock DB — fallback when no credentials provided at all
- */
-
 const hasCredentials = process.env.DB_USER && process.env.DB_NAME && process.env.DB_PASS;
 const unixSocket = (process.env.INSTANCE_UNIX_SOCKET || '').trim();
 const dbHost = (process.env.DB_HOST || '').trim();
 
 if (hasCredentials && unixSocket) {
-    // Cloud Run → Cloud SQL via Unix socket (preferred in production)
     pool = new Pool({
         user: process.env.DB_USER,
         password: process.env.DB_PASS || process.env.DB_PASSWORD,
@@ -28,8 +17,8 @@ if (hasCredentials && unixSocket) {
         port: 5432,
     });
     console.log('✅ Database connecting via Cloud SQL Unix socket');
+
 } else if (hasCredentials && dbHost && !['localhost', '127.0.0.1', ''].includes(dbHost)) {
-    // Local dev or external IP with SSL
     pool = new Pool({
         host: dbHost,
         port: parseInt(process.env.DB_PORT) || 5432,
@@ -40,6 +29,17 @@ if (hasCredentials && unixSocket) {
         connectionTimeoutMillis: 10_000,
     });
     console.log(`✅ Database connecting via ${dbHost} (SSL)`);
+
+} else if (hasCredentials) {
+    pool = new Pool({
+        host: dbHost || 'localhost',
+        port: parseInt(process.env.DB_PORT) || 5432,
+        user: process.env.DB_USER,
+        password: process.env.DB_PASS || process.env.DB_PASSWORD,
+        database: process.env.DB_NAME,
+    });
+    console.log('✅ Database connecting locally (no SSL)');
+
 } else {
     console.warn('⚠️  Database credentials missing — using in-memory mock database.');
     isMock = true;
@@ -48,10 +48,7 @@ if (hasCredentials && unixSocket) {
         query: (text, params) => {
             console.log(`[Mock DB] ${text.substring(0, 80)}`);
             if (text.toLowerCase().startsWith('select')) {
-                return Promise.resolve({
-                    rows: [],
-                    rowCount: 0,
-                });
+                return Promise.resolve({ rows: [], rowCount: 0 });
             }
             return Promise.resolve({ rows: [{ id: 'mock-id' }], rowCount: 1 });
         },
