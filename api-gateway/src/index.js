@@ -84,6 +84,9 @@ app.use('/admin', require('./routes/admin'));
 app.use('/listings', require('./routes/listings'));
 app.use('/upload', require('./routes/upload'));
 app.use('/agency', require('./routes/agency'));
+app.use('/blogs', require('./routes/blogs'));
+app.use('/neighborhoods', require('./routes/neighborhoods'));
+app.use('/newsletter', require('./routes/newsletter'));
 
 
 // Serve static frontend for testing
