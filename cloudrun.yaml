@@ -6,23 +6,57 @@ metadata:
     cloud.googleapis.com/location: us-central1
 spec:
   template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "0"
+        autoscaling.knative.dev/maxScale: "5"
+        run.googleapis.com/startup-cpu-boost: "true"
+        run.googleapis.com/cloudsql-instances: "studio-6084005125-75144:europe-west1:property-db-instance,studio-6084005125-75144:us-central1:propabridge-database"
     spec:
+      containerConcurrency: 80
+      timeoutSeconds: 300
+      serviceAccountName: 480235407496-compute@developer.gserviceaccount.com
       containers:
-      - image: gcr.io/PROJECT_ID/propabridge-api-gateway
+      - image: us-central1-docker.pkg.dev/studio-6084005125-75144/cloud-run-source-deploy/propabridge-api-gateway
         ports:
-        - containerPort: 8080
+        - containerPort: 3000
+          name: http1
         resources:
           limits:
             cpu: "1"
-            memory: "1Gi"
+            memory: "512Mi"
         env:
         - name: NODE_ENV
           value: production
-        # Add other environment variables here or via GCP Secret Manager
-      containerConcurrency: 80
-      timeoutSeconds: 300
-      serviceAccountName: propabridge-backend-sa
-    metadata:
-      annotations:
-        autoscaling.knative.dev/minScale: "1" # Recommended for stability/cold starts
-        autoscaling.knative.dev/maxScale: "10"
+        - name: ADMIN_BACKEND_TOKEN
+          value: supersecret-admin-token
+        - name: DB_USER
+          value: propabridge_user
+        - name: DB_PASS
+          value: REPLACE_WITH_SECRET
+        - name: DB_NAME
+          value: propabridge_db
+        - name: DB_HOST
+          value: "34.172.235.60"
+        - name: INSTANCE_UNIX_SOCKET
+          value: /cloudsql/studio-6084005125-75144:us-central1:propabridge-database
+        - name: GEMINI_API_KEY
+          value: REPLACE_WITH_SECRET
+        - name: TWILIO_ACCOUNT_SID
+          value: REPLACE_WITH_SECRET
+        - name: TWILIO_AUTH_TOKEN
+          value: REPLACE_WITH_SECRET
+        - name: TWILIO_WHATSAPP_FROM
+          value: whatsapp:+2348055551300
+        - name: GOOGLE_CALENDAR_ID
+          value: primary
+        - name: GOOGLE_CALENDAR_CLIENT_ID
+          value: 480235407496-clsma3ccnpi0ki2djs72muuuhqdo44el.apps.googleusercontent.com
+        - name: GOOGLE_CALENDAR_CLIENT_SECRET
+          value: REPLACE_WITH_SECRET
+        startupProbe:
+          failureThreshold: 1
+          periodSeconds: 240
+          tcpSocket:
+            port: 3000
+          timeoutSeconds: 240
