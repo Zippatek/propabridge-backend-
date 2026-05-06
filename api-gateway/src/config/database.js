@@ -4,7 +4,10 @@ require('dotenv').config();
 let pool;
 let isMock = false;
 
-const hasCredentials = process.env.DB_USER && process.env.DB_NAME && process.env.DB_PASS;
+const hasCredentials =
+    process.env.DB_USER &&
+    process.env.DB_NAME &&
+    (process.env.DB_PASS || process.env.DB_PASSWORD);
 const unixSocket = (process.env.INSTANCE_UNIX_SOCKET || '').trim();
 const dbHost = (process.env.DB_HOST || '').trim();
 
@@ -90,6 +93,7 @@ if (hasCredentials && unixSocket) {
             query: (text, params) => pool.query(text, params),
             release: () => {},
         }),
+        end: () => Promise.resolve(),
         on: () => {},
     };
 }

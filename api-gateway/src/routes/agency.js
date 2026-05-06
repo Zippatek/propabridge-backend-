@@ -178,7 +178,23 @@ router.patch('/profile', verifyAgencyToken, async (req, res) => {
 
 router.get('/overview', verifyAgencyToken, async (req, res) => {
     const aid = req.agency.agency_id;
-    try {
+    const isRetryableDbError = (err) => {
+        if (!err) return false;
+        const code = String(err.code || '');
+        const message = String(err.message || '').toLowerCase();
+        return (
+            code === 'ECONNRESET' ||
+            code === 'EPIPE' ||
+            code === 'ETIMEDOUT' ||
+            code === '57P01' ||
+            code === '57P02' ||
+            message.includes('read econreset') ||
+            message.includes('connection terminated unexpectedly') ||
+            message.includes('terminating connection due to administrator command')
+        );
+    };
+
+    const runOverviewQueries = async () => {
         const since = `'7 days'::interval`;
         const queries = [
             pool.query(`SELECT COUNT(*) FROM properties WHERE agency_id = $1 AND COALESCE(status,'active') = 'active'`, [aid]),
@@ -209,12 +225,26 @@ router.get('/overview', verifyAgencyToken, async (req, res) => {
                 [aid]
             ),
         ];
+
+        return Promise.all(queries);
+    };
+
+    try {
+        let results;
+        try {
+            results = await runOverviewQueries();
+        } catch (err) {
+            if (!isRetryableDbError(err)) throw err;
+            // Transient Cloud SQL proxy/socket reset: retry once on a fresh pooled connection.
+            results = await runOverviewQueries();
+        }
+
         const [
             listingsActive, listingsPending,
             leadsTotal, leadsNew,
             apptsUpcoming, apptsCompleted,
             commPending, commPaid,
-        ] = await Promise.all(queries);
+        ] = results;
 
         res.json({
             listings_active:        Number(listingsActive.rows[0].count),

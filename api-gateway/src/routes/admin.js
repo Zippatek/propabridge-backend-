@@ -135,6 +135,110 @@ router.patch('/fraud-alerts/:alertId', verifyAdminRole, async (req, res) => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Listings management (read from the real listings table)
+// ─────────────────────────────────────────────────────────────────────────────
+
+// GET /admin/listings — paginated list with optional search
+router.get('/listings', verifyAdminRole, async (req, res) => {
+    try {
+        const limit  = Math.min(parseInt(req.query.limit)  || 50, 200);
+        const offset = parseInt(req.query.offset) || 0;
+        const q      = req.query.q ? `%${req.query.q}%` : null;
+        const status = req.query.status || null; // verified | submitted | rejected | draft
+
+        const conditions = [];
+        const params     = [];
+        let   idx        = 1;
+
+        if (q) {
+            conditions.push(`(l.title ILIKE $${idx} OR l.city ILIKE $${idx})`);
+            params.push(q); idx++;
+        }
+        if (status) {
+            conditions.push(`l.verification_status = $${idx}`);
+            params.push(status); idx++;
+        }
+
+        const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+        params.push(limit, offset);
+
+        const { rows } = await pool.query(
+            `SELECT
+                l.id,
+                l.title,
+                l.slug,
+                l.city,
+                l.listing_type,
+                l.property_type,
+                l.bedrooms,
+                l.bathrooms,
+                l.size_sqm,
+                l.price,
+                l.previous_price,
+                l.cover_image_url,
+                l.featured,
+                l.verification_status,
+                l.year_built,
+                l.created_at,
+                l.updated_at,
+                a.name AS agency_name,
+                a.id   AS agency_id
+             FROM listings l
+             LEFT JOIN agencies a ON a.id = l.agency_id
+             ${where}
+             ORDER BY l.created_at DESC
+             LIMIT $${idx} OFFSET $${idx + 1}`,
+            params
+        );
+
+        const { rows: countRows } = await pool.query(
+            `SELECT COUNT(*) FROM listings l ${where}`,
+            params.slice(0, -2)
+        );
+
+        res.json({ items: rows, total: parseInt(countRows[0].count) });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// PATCH /admin/listings/:id — edit editable fields
+router.patch('/listings/:id', verifyAdminRole, async (req, res) => {
+    const allowed = [
+        'title', 'price', 'listing_type', 'property_type',
+        'featured', 'verification_status', 'city',
+        'bedrooms', 'bathrooms', 'size_sqm', 'slug',
+    ];
+    const sets   = [];
+    const values = [];
+    let   i      = 1;
+
+    for (const k of allowed) {
+        if (req.body[k] !== undefined) {
+            sets.push(`${k} = $${i++}`);
+            values.push(req.body[k]);
+        }
+    }
+    if (sets.length === 0) return res.status(400).json({ error: 'No fields to update' });
+    sets.push('updated_at = NOW()');
+    values.push(req.params.id);
+
+    try {
+        const { rows } = await pool.query(
+            `UPDATE listings SET ${sets.join(', ')}
+             WHERE id::text = $${i}
+             RETURNING id, title, price, listing_type, property_type,
+                       featured, verification_status, updated_at`,
+            values
+        );
+        if (rows.length === 0) return res.status(404).json({ error: 'Listing not found' });
+        res.json(rows[0]);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Verification queue
 // ─────────────────────────────────────────────────────────────────────────────
 // One inbox. Each row is a listing waiting for a decision. The reviewer sees
