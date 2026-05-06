@@ -210,10 +210,18 @@ function mapPropertyRow(row) {
         ? row.details.price_label 
         : formatNaira(row.price);
 
-    // Use external_property_id if available, else short version of id
+    // Get city code for ID prefix
+    const city = (row.city || "Abuja").toLowerCase();
+    let cityCode = "ABJ";
+    if (city.includes("kaduna")) cityCode = "KAD";
+    else if (city.includes("lagos")) cityCode = "LOS";
+    else if (city.includes("kano")) cityCode = "KAN";
+    else if (city.includes("port harcourt")) cityCode = "PHC";
+
+    // Use external_property_id if available, else generate consistent ID
     const property_id = (row.details && row.details.external_property_id) 
         ? row.details.external_property_id 
-        : `PB-ABJ-${String(row.id).slice(-4)}`;
+        : `PB-${cityCode}-${String(row.id).padStart(4, '0')}`;
 
     return {
         id: row.id,
@@ -240,7 +248,7 @@ function mapPropertyRow(row) {
         description: row.overview || row.description,
         images: row.images || [],
         amenities: row.amenities || [],
-        views: 0
+        views: row.views || 0
     };
 }
 
