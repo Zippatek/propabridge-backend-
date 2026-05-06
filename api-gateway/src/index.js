@@ -18,9 +18,10 @@ const path = require('path');
 
 const app = express();
 
-// Trust Cloud Run / GCP load balancer proxy — required for express-rate-limit
-// and accurate IP detection behind Google's front-end infrastructure.
-app.set('trust proxy', true);
+// Trust ONE hop of proxy (Cloud Run's frontend). 'true' would let any
+// caller spoof X-Forwarded-For and bypass the rate limiter. A specific
+// numeric value (1 = first hop only) is the safe form on Cloud Run.
+app.set('trust proxy', 1);
 const PORT = process.env.PORT || 3000;
 
 // Swagger UI Documentation
