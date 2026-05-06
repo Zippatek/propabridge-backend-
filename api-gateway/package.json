@@ -33,7 +33,7 @@
     "pg-mem": "^3.0.14",
     "socket.io": "^4.8.3",
     "swagger-ui-express": "^5.0.1",
-    "uuid": "^13.0.0",
+    "uuid": "^9.0.1",
     "xss-clean": "^0.1.4",
     "yamljs": "^0.3.0"
   }

@@ -46,7 +46,19 @@ const verifyAdminRole = (req, res, next) => {
 // Auth
 // ─────────────────────────────────────────────────────────────────────────────
 
-router.post('/auth/login', async (req, res) => {
+// Brute-force protection on login. 5 attempts / 15 min per IP. Failures
+// past the limit return 429 — the user-visible message mirrors the bad-
+// password message so a bot can't tell whether it's locked or just wrong.
+const loginLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 5,
+    skipSuccessfulRequests: true,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Invalid email or password' },
+});
+
+router.post('/auth/login', loginLimiter, async (req, res) => {
     try {
         const { email, password } = req.body || {};
         if (!email || !password) {
@@ -303,39 +315,140 @@ router.post('/listings', verifyAgencyToken, async (req, res) => {
     }
 });
 
+// PATCH /listings/:id — Edit a listing.
+//
+// The fraud surface: an agency could verify a clean listing then swap its
+// title, price, or photos to advertise something else under a "Verified"
+// badge. We block that two ways:
+//
+//   1. "Material" field changes (price, sqm, title, address, plot, seller)
+//      reset verification_status to 'submitted' and re-run anomaly checks.
+//      The agency sees the listing leave the queue immediately.
+//   2. Cosmetic-only changes (description, images, amenities) leave
+//      verification_status alone — typo fixes shouldn't force re-review.
+//
+// "Verified" is a thing the listing did, not a thing it has. Editing
+// material content invalidates it.
+
+const COSMETIC_FIELDS = new Set(['description', 'images', 'amenities', 'status']);
+const LISTING_FIELDS = [
+    'title', 'price', 'location', 'description', 'status',
+    'bedrooms', 'bathrooms', 'images', 'amenities',
+];
+const VERIFICATION_FIELDS = [
+    'address_line', 'city', 'lga_or_area_council', 'cadastral_zone', 'plot_number',
+    'title_type', 'title_file_no', 'title_holder_name', 'title_issued_date',
+    'title_issuing_authority',
+    'property_type', 'bedrooms', 'bathrooms', 'declared_plot_size_sqm',
+    'built_up_area_sqm', 'construction_status',
+    'asking_price_ngn', 'currency', 'payment_plan',
+    'selling_entity_type', 'selling_entity_legal_name', 'cac_rc_number',
+    'power_supply', 'water_supply', 'sewage', 'road_access',
+    'is_estate_unit', 'estate_name',
+];
+
 router.patch('/listings/:id', verifyAgencyToken, async (req, res) => {
-    const allowed = [
-        'title', 'price', 'location', 'description', 'status',
-        'bedrooms', 'bathrooms', 'images', 'amenities',
-    ];
-    const sets = [];
-    const values = [];
-    let idx = 1;
-    for (const key of allowed) {
-        if (req.body[key] !== undefined) {
-            sets.push(`${key} = $${idx++}`);
-            values.push(
-                key === 'images' || key === 'amenities'
-                    ? JSON.stringify(req.body[key])
-                    : req.body[key]
+    const b = req.body || {};
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+
+        // Confirm the agency owns this listing.
+        const ownerCheck = await client.query(
+            `SELECT id, verification_status FROM listings
+             WHERE id::text = $1 AND agency_id = $2`,
+            [req.params.id, req.agency.agency_id]
+        );
+        if (ownerCheck.rows.length === 0) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ error: 'Listing not found' });
+        }
+        const wasVerified = ownerCheck.rows[0].verification_status === 'verified';
+
+        // 1. Update the listings row (cosmetic + listing-side fields).
+        const sets = [];
+        const values = [];
+        let idx = 1;
+        for (const key of LISTING_FIELDS) {
+            if (b[key] !== undefined) {
+                sets.push(`${key} = $${idx++}`);
+                values.push(
+                    key === 'images' || key === 'amenities'
+                        ? JSON.stringify(b[key])
+                        : b[key]
+                );
+            }
+        }
+
+        // 2. Detect "material" changes — anything not in COSMETIC_FIELDS plus
+        //    any verification-spec field — and reset to 'submitted'.
+        const touchedListingMaterial = Object.keys(b).some(
+            (k) => LISTING_FIELDS.includes(k) && !COSMETIC_FIELDS.has(k)
+        );
+        const touchedVerificationFields = VERIFICATION_FIELDS.some(
+            (k) => b[k] !== undefined
+        );
+        const isMaterialEdit = touchedListingMaterial || touchedVerificationFields;
+
+        if (isMaterialEdit) {
+            sets.push(`verification_status = 'submitted'`);
+        }
+
+        if (sets.length > 0) {
+            sets.push('updated_at = NOW()');
+            values.push(req.params.id, req.agency.agency_id);
+            await client.query(
+                `UPDATE listings SET ${sets.join(', ')}
+                 WHERE id::text = $${idx++} AND agency_id = $${idx}`,
+                values
             );
         }
-    }
-    if (sets.length === 0) return res.status(400).json({ error: 'No fields to update' });
-    sets.push(`updated_at = NOW()`);
-    values.push(req.params.id, req.agency.agency_id);
 
-    try {
-        const { rows } = await pool.query(
-            `UPDATE listings SET ${sets.join(', ')}
-             WHERE id::text = $${idx++} AND agency_id = $${idx}
-             RETURNING *`,
-            values
+        // 3. Update the verification record + re-run anomaly checks if any
+        //    verification-spec field changed.
+        let findings = [];
+        if (touchedVerificationFields) {
+            const { rows: vrows } = await client.query(
+                `SELECT id FROM listing_verifications WHERE listing_id::text = $1`,
+                [req.params.id]
+            );
+            if (vrows.length > 0) {
+                const vid = vrows[0].id;
+                const vsets = [];
+                const vvals = [];
+                let vi = 1;
+                for (const key of VERIFICATION_FIELDS) {
+                    if (b[key] !== undefined) {
+                        vsets.push(`${key} = $${vi++}`);
+                        vvals.push(b[key]);
+                    }
+                }
+                vsets.push('updated_at = NOW()');
+                vvals.push(vid);
+                await client.query(
+                    `UPDATE listing_verifications SET ${vsets.join(', ')} WHERE id = $${vi}`,
+                    vvals
+                );
+                findings = await verification.runAnomalyChecks(client, vid);
+            }
+        }
+
+        await client.query('COMMIT');
+
+        const { rows: out } = await pool.query(
+            `SELECT * FROM listings WHERE id::text = $1`,
+            [req.params.id]
         );
-        if (rows.length === 0) return res.status(404).json({ error: 'Listing not found' });
-        res.json(rows[0]);
+        res.json({
+            listing: out[0],
+            findings,
+            verification_reset: isMaterialEdit && wasVerified,
+        });
     } catch (err) {
+        await client.query('ROLLBACK');
         res.status(500).json({ error: err.message });
+    } finally {
+        client.release();
     }
 });
 
