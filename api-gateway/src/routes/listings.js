@@ -23,7 +23,7 @@ router.get('/', async (req, res) => {
             min_price,
             max_price,
             featured: featured === 'true' || featured === '1',
-            limit: parseInt(limit) || 15,
+            limit: parseInt(limit) || 50,
         };
         const listings = await getProperties(filters);
         res.json({ success: true, count: listings.length, data: listings });
@@ -43,15 +43,16 @@ router.get('/search', async (req, res) => {
         if (!q) return res.status(400).json({ error: 'Query parameter q is required' });
 
         // 1. Try Vertex AI Matching Engine (Semantic Search)
-        const semanticResults = await vertex.semanticSearch(q, { limit: parseInt(limit) || 15 });
+        const semanticResults = await vertex.semanticSearch(q, { limit: parseInt(limit) || 50 });
         
         if (semanticResults && semanticResults.length > 0) {
-            // If Vertex AI returns property IDs, fetch them from DB
-            const listings = await pool.query(
-                'SELECT * FROM listings WHERE property_id = ANY($1)',
-                [semanticResults.map(r => r.id)]
-            );
-            return res.json({ success: true, method: 'vertex_ai', count: listings.rows.length, data: listings.rows });
+            // If Vertex AI returns property IDs, fetch them from DB (properties table)
+            const listings = [];
+            for (const resId of semanticResults.map(r => r.id)) {
+                const prop = await getProperty(resId);
+                if (prop) listings.push(prop);
+            }
+            return res.json({ success: true, method: 'vertex_ai', count: listings.length, data: listings });
         }
 
         // 2. Fallback: Parse query with Gemini and search DB
@@ -61,7 +62,7 @@ router.get('/search', async (req, res) => {
             bedrooms: filters.bedrooms,
             type: filters.type,
             category: filters.property_type,
-            limit: parseInt(limit) || 6,
+            limit: parseInt(limit) || 12,
         });
         res.json({ success: true, method: 'gemini_fallback', query: q, filters, count: listings.length, data: listings });
     } catch (err) {
@@ -78,7 +79,10 @@ router.get('/:id', async (req, res) => {
     try {
         const listing = await getProperty(req.params.id);
         if (!listing) return res.status(404).json({ error: 'Listing not found' });
-        await pool.query('UPDATE listings SET views = views + 1 WHERE property_id = $1 OR id::text = $1', [req.params.id]).catch(() => { });
+        
+        // Update views in properties table
+        await pool.query('UPDATE properties SET views = views + 1 WHERE details->>\'external_property_id\' = $1 OR id::text = $1', [req.params.id]).catch(() => { });
+        
         res.json({ success: true, data: listing });
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -128,26 +132,24 @@ router.post('/', async (req, res) => {
         const FRAUD_THRESHOLD = 60.0;
         const finalStatus = fraud_score >= FRAUD_THRESHOLD ? 'pending_review' : 'approved';
 
-        // 4. Insert the new listing
-        await client.query('BEGIN');
-
-        const listingQuery = `
-            INSERT INTO listings 
-            (title, description, price, property_type, bedrooms, bathrooms, location, neighbourhood, city, owner_id, status, fraud_score, fraud_flags, created_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())
-            RETURNING id, title, status, fraud_score
-        `;
-
-        // Handling nested schemas like 'location' as JSONB
-        const locationJson = JSON.stringify(listingPayload.location || {});
-        const flagsJson = JSON.stringify(flags || []);
-
-        const insertResult = await client.query(listingQuery, [
-            title, description, price, property_type, bedrooms, bathrooms,
-            locationJson, neighbourhood || null, city || null, dbUserId, finalStatus, fraud_score, flagsJson
-        ]);
-
-        const newListing = insertResult.rows[0];
+        // 4. Insert the new property
+        const newProperty = await createProperty({
+            title,
+            description,
+            price,
+            property_type,
+            bedrooms,
+            bathrooms,
+            neighborhood: listingPayload.neighbourhood || null,
+            city: listingPayload.city || null,
+            address: listingPayload.location?.address || null,
+            owner_id: dbUserId,
+            status: finalStatus,
+            fraud_score,
+            fraud_flags: flags,
+            images: listingPayload.images || [],
+            amenities: listingPayload.amenities || []
+        });
 
         // 5. If High Risk, generate an Admin Fraud Alert and emit real-time WebSocket Alert!
         if (finalStatus === 'pending_review') {
@@ -158,12 +160,12 @@ router.post('/', async (req, res) => {
                 RETURNING id, fraud_score, detected_at
             `;
             const alertResult = await client.query(alertQuery, [
-                newListing.id, title, fraud_score, flagsJson
+                newProperty.id, title, fraud_score, JSON.stringify(flags || [])
             ]);
 
             const alertData = {
                 alert_id: alertResult.rows[0].id,
-                listing_id: newListing.id,
+                listing_id: newProperty.id,
                 listing_title: title,
                 fraud_score: fraud_score,
                 flags: flags,
@@ -179,7 +181,7 @@ router.post('/', async (req, res) => {
         res.status(201).json({
             success: true,
             message: finalStatus === 'approved' ? 'Listing created successfully' : 'Listing flagged for admin review',
-            listing: newListing,
+            listing: newProperty,
             risk_level: risk_level
         });
 

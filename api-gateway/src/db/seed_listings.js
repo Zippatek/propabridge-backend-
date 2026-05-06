@@ -27,6 +27,7 @@ const listingsData = [
         agent: "Propabridge",
         verified: true,
         featured: true,
+        images: ["https://images.unsplash.com/photo-1512917774080-9991f1c4c750?auto=format&fit=crop&w=800&q=80"],
         description: "A fully finished terrace and semi-detached development in the heart of Karsana North. Each unit features a generous open-plan ground floor, ensuite bedrooms on the upper level, a dedicated BQ for staff or guests, an outdoor kitchen, and a private generator pad. PB-ABJ-1001"
     },
     {
@@ -50,6 +51,7 @@ const listingsData = [
         transaction_type: "For Sale",
         agent: "Propabridge",
         verified: true,
+        images: ["https://images.unsplash.com/photo-1512918766671-ad6507962077?auto=format&fit=crop&w=800&q=80"],
         description: "A 4-bedroom semi-detached duplex in Promenade Estate VI. Offered semi-finished, giving buyers the opportunity to define their own interior finishes. The layout is practical and well-proportioned. Lokogoma is emerging fast. PB-ABJ-1002"
     },
     {
@@ -72,6 +74,7 @@ const listingsData = [
         transaction_type: "For Sale",
         agent: "Propabridge",
         verified: true,
+        images: ["https://images.unsplash.com/photo-1512918766671-ad6507962077?auto=format&fit=crop&w=800&q=80"],
         description: "This is the 3-storey variant of the Promenade Estate semi-detached — more space, more floors, more flexibility. A ground-floor bedroom means you can accommodate elderly family, guests, or a private home office. PB-ABJ-1003"
     },
     {
@@ -92,6 +95,7 @@ const listingsData = [
         transaction_type: "Commercial — For Sale",
         agent: "Propabridge",
         verified: true,
+        images: ["https://images.unsplash.com/photo-1486406146926-c627a92ad1ab?auto=format&fit=crop&w=800&q=80"],
         description: "The Promenade Mall is a striking courtyard retail development in the heart of Lokogoma. Units start at 12 sqm from ₦16.8M. Ground floor units offer maximum footfall. Upper floor units suit services, food vendors, and office use. PB-ABJ-1004"
     },
     {
@@ -113,6 +117,7 @@ const listingsData = [
         agent: "Propabridge",
         verified: true,
         featured: true,
+        images: ["https://images.unsplash.com/photo-1486406146926-c627a92ad1ab?auto=format&fit=crop&w=800&q=80"],
         description: "Kubwa Mall is not just a shopping centre — it is the commercial infrastructure an entire city corridor has been waiting for. Sitting on 6.7 hectares along Kubwa Express Road, this multi-zone development brings a 600-bay carpark, duplex retail units, warehouse space, a bazaar, and two plaza blocks. PB-ABJ-1005"
     },
     {
@@ -137,6 +142,7 @@ const listingsData = [
         agent: "Propabridge",
         verified: true,
         featured: true,
+        images: ["https://images.unsplash.com/photo-1500382017468-9049fed747ef?auto=format&fit=crop&w=800&q=80"],
         description: "This is a rare resale opportunity in Efab Metropolis — a well-fenced 5-bedroom detached house on 500 sqm with every bedroom ensuite, a steam shower and bathtub in the master suite, a 2-room BQ, and a self-contained gatehouse. PB-ABJ-1006"
     },
     {
@@ -158,6 +164,7 @@ const listingsData = [
         agent: "Propabridge",
         verified: true,
         featured: true,
+        images: ["https://images.unsplash.com/photo-1512918766671-ad6507962077?auto=format&fit=crop&w=800&q=80"],
         description: "The Citrine at Capri Island is a 4-bedroom townhouse in one of Dape Districts most carefully planned estates. At 236 sqm net floor area, it gives you the space to design the home you actually want. Semi-finished delivery means you choose the tiles, the kitchen, the fittings. PB-ABJ-1007"
     },
     {
@@ -179,6 +186,7 @@ const listingsData = [
         agent: "Propabridge",
         verified: true,
         featured: true,
+        images: ["https://images.unsplash.com/photo-1500382017468-9049fed747ef?auto=format&fit=crop&w=800&q=80"],
         description: "The Aquamarine at Capri Island is a 5-bedroom villa sitting at 318 sqm — the statement home in one of Dape Districts finest gated estates. Delivered semi-finished, you define the interior. PB-ABJ-1008"
     },
     {
@@ -202,6 +210,7 @@ const listingsData = [
         agent: "Propabridge",
         verified: true,
         featured: true,
+        images: ["https://images.unsplash.com/photo-1512917774080-9991f1c4c750?auto=format&fit=crop&w=800&q=80"],
         description: "A corner-piece gives you what mid-row units never can — two open sides, more light, more space, and more flexibility with your outdoor areas. This 4-bedroom, 3-floor corner terrace near the National Assembly Quarters is one of the best-positioned units in Lifecamp. PB-ABJ-1009"
     },
     {
@@ -225,6 +234,7 @@ const listingsData = [
         agent: "Propabridge",
         verified: true,
         featured: true,
+        images: ["https://images.unsplash.com/photo-1512918766671-ad6507962077?auto=format&fit=crop&w=800&q=80"],
         description: "400 sqm. Fully detached. 4 bedrooms. 5 bathrooms. Green spaces. Recreational facilities. The Promenade Mall a short walk away. This is not the average duplex — it is one of the most generously sized standalone homes currently available in Lokogoma. PB-ABJ-1010"
     },
     {
@@ -251,6 +261,7 @@ const listingsData = [
         agent: "Propabridge",
         verified: true,
         featured: true,
+        images: ["https://images.unsplash.com/photo-1522708323590-d24dbb6b0267?auto=format&fit=crop&w=800&q=80"],
         description: "A finished 3-bedroom apartment in Fountain View Residences — 200 sqm, ground floor, fitted kitchen, fitted wardrobes. Move in, furnish, and you're done. The estate handles everything outside your front door. PB-ABJ-1011"
     },
     {
@@ -276,6 +287,7 @@ const listingsData = [
         transaction_type: "For Sale",
         agent: "Propabridge",
         verified: true,
+        images: ["https://images.unsplash.com/photo-1522708323590-d24dbb6b0267?auto=format&fit=crop&w=800&q=80"],
         description: "A finished 3-bedroom apartment in Fountain View Residences — 200 sqm, first floor, fitted kitchen, fitted wardrobes. Move in, furnish, and you're done. PB-ABJ-1012"
     },
     {
@@ -301,6 +313,7 @@ const listingsData = [
         transaction_type: "For Sale",
         agent: "Propabridge",
         verified: true,
+        images: ["https://images.unsplash.com/photo-1522708323590-d24dbb6b0267?auto=format&fit=crop&w=800&q=80"],
         description: "A finished 3-bedroom apartment in Fountain View Residences — 200 sqm, second floor, fitted kitchen, fitted wardrobes. PB-ABJ-1013"
     },
     {
@@ -326,6 +339,7 @@ const listingsData = [
         transaction_type: "For Sale",
         agent: "Propabridge",
         verified: true,
+        images: ["https://images.unsplash.com/photo-1522708323590-d24dbb6b0267?auto=format&fit=crop&w=800&q=80"],
         description: "A finished 3-bedroom apartment in Fountain View Residences — 200 sqm, fourth floor, fitted kitchen, fitted wardrobes. PB-ABJ-1014"
     },
     {
@@ -351,6 +365,7 @@ const listingsData = [
         agent: "Propabridge",
         verified: true,
         featured: true,
+        images: ["https://images.unsplash.com/photo-1512917774080-9991f1c4c750?auto=format&fit=crop&w=800&q=80"],
         description: "A 4-bedroom terrace in Fountain View Residences — 290 sqm of clean, modern living in a fully serviced gated estate. This is a house, not an apartment. Your own entrance. PB-ABJ-1015"
     }
 ];
@@ -398,15 +413,15 @@ const seedDatabase = async () => {
                 INSERT INTO listings (
                     title, slug, property_id, development, category, status, price, 
                     location, neighbourhood, city, bedrooms, bathrooms, size_sqm, floors, 
-                    finishing, transaction_type, agent, verified, featured, description, owner_id
+                    finishing, transaction_type, agent, verified, featured, description, owner_id, images
                 ) VALUES (
-                    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21
+                    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22
                 )
             `;
             const params = [
                 data.title, data.slug, data.property_id, data.development, data.category, data.status, data.price,
                 data.location, data.neighbourhood, data.city, data.bedrooms, data.bathrooms, data.size_sqm, data.floors,
-                data.finishing, data.transaction_type, data.agent, data.verified || false, data.featured || false, data.description, userId
+                data.finishing, data.transaction_type, data.agent, data.verified || false, data.featured || false, data.description, userId, JSON.stringify(data.images || [])
             ];
 
             await client.query(query, params);

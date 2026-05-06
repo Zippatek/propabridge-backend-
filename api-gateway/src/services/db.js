@@ -2,6 +2,8 @@
  * PROPABRIDGE — PostgreSQL Database Service
  * Replaces Firestore — all data stored in PostgreSQL (Google Cloud SQL)
  * Handles: sessions, chat history, leads, appointments, properties
+ * 
+ * NOTE: Transitioned from 'listings' table to 'properties' table (Framer Source)
  */
 
 const { pool } = require('../config/database');
@@ -177,88 +179,234 @@ async function updateLead(leadId, updates) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// PROPERTIES (read from listings table)
+// PROPERTIES (Transitional: read from 'properties' table)
 // ─────────────────────────────────────────────────────────────────────────────
+
+/** Helper to format price for frontend */
+function formatNaira(amount) {
+    if (!amount) return "Price TBC";
+    try {
+        const n = typeof amount === 'number' ? amount : parseFloat(amount.replace(/[^\d.-]/g, ''));
+        return `₦${n.toLocaleString('en-NG')}`;
+    } catch (e) {
+        return amount;
+    }
+}
+
+/** Map db row from 'properties' table to frontend-compatible 'listing' object */
+function mapPropertyRow(row) {
+    if (!row) return null;
+    
+    // Normalize transaction type
+    let transaction_type = "For Sale";
+    if (row.listing_type === 'rent') transaction_type = "For Rent";
+    
+    // Normalize category
+    let category = (row.property_type || "Property").charAt(0).toUpperCase() + (row.property_type || "").slice(1);
+    if (category === "Shop") category = "Commercial Shop";
+    
+    // Use price_label from details if present, else format numeric price
+    const priceLabel = (row.details && row.details.price_label) 
+        ? row.details.price_label 
+        : formatNaira(row.price);
+
+    // Use external_property_id if available, else short version of id
+    const property_id = (row.details && row.details.external_property_id) 
+        ? row.details.external_property_id 
+        : `PB-ABJ-${String(row.id).slice(-4)}`;
+
+    return {
+        id: row.id,
+        property_id: property_id,
+        title: row.title,
+        slug: row.slug,
+        category: category,
+        type: category,
+        price: row.price,
+        priceLabel: priceLabel,
+        areaLabel: row.details?.area_label || null,
+        bedrooms: row.bedrooms,
+        bathrooms: row.bathrooms,
+        size_sqm: row.size_sqm,
+        landArea: row.lot_size || row.details?.lot_size || null,
+        location: row.address,
+        neighbourhood: row.neighborhood || row.area,
+        city: row.city,
+        finishing: "Fully Finished", // Default
+        transaction_type: transaction_type,
+        agent: row.agent?.name || "Propabridge",
+        verified: row.verification_status === 'verified',
+        featured: row.featured || false,
+        description: row.overview || row.description,
+        images: row.images || [],
+        amenities: row.amenities || [],
+        views: 0
+    };
+}
 
 async function getProperties(filters = {}) {
     const conditions = [];
     const values = [];
     let idx = 1;
 
-    // Only filter by verified if explicitly requested
+    // Filter by verification status
     if (filters.verifiedOnly === true) {
-        conditions.push(`verified = true`);
+        conditions.push(`verification_status = 'verified'`);
     }
 
     if (filters.transaction_type || filters.type) {
-        const typeStr = filters.transaction_type || filters.type;
-        conditions.push(`LOWER(transaction_type) LIKE $${idx++}`);
-        values.push(`%${typeStr.toLowerCase()}%`);
+        const typeStr = (filters.transaction_type || filters.type).toLowerCase();
+        const dbType = typeStr.includes('rent') ? 'rent' : 'sale';
+        conditions.push(`listing_type = $${idx++}`);
+        values.push(dbType);
     }
     if (filters.status) {
         conditions.push(`LOWER(status) = $${idx++}`);
         values.push(filters.status.toLowerCase());
     }
     if (filters.bedrooms) {
-        conditions.push(`bedrooms = $${idx++}`);
-        values.push(filters.bedrooms.toString());
+        conditions.push(`bedrooms LIKE $${idx++}`);
+        values.push(`%${filters.bedrooms}%`);
     }
     if (filters.bathrooms) {
-        conditions.push(`bathrooms = $${idx++}`);
-        values.push(filters.bathrooms.toString());
+        conditions.push(`bathrooms LIKE $${idx++}`);
+        values.push(`%${filters.bathrooms}%`);
     }
     if (filters.min_price) {
-        // Assuming price is stored as VARCHAR, but we try to cast or handle it
-        // For now, simple numeric comparison if possible, or string-based
-        conditions.push(`CAST(REPLACE(REPLACE(price, '₦', ''), ',', '') AS NUMERIC) >= $${idx++}`);
+        conditions.push(`CAST(REPLACE(REPLACE(price::text, '₦', ''), ',', '') AS NUMERIC) >= $${idx++}`);
         values.push(filters.min_price);
     }
     if (filters.max_price) {
-        conditions.push(`CAST(REPLACE(REPLACE(price, '₦', ''), ',', '') AS NUMERIC) <= $${idx++}`);
+        conditions.push(`CAST(REPLACE(REPLACE(price::text, '₦', ''), ',', '') AS NUMERIC) <= $${idx++}`);
         values.push(filters.max_price);
     }
     if (filters.neighbourhood) {
         const term = `%${filters.neighbourhood.toLowerCase()}%`;
-        conditions.push(`(LOWER(neighbourhood) LIKE $${idx++} OR LOWER(location) LIKE $${idx - 1})`);
+        conditions.push(`(LOWER(neighborhood) LIKE $${idx++} OR LOWER(address) LIKE $${idx - 1} OR LOWER(area) LIKE $${idx - 1})`);
         values.push(term);
     }
 
     if (filters.category || filters.property_type) {
-        const catStr = filters.category || filters.property_type;
-        conditions.push(`LOWER(category) LIKE $${idx++}`);
-        values.push(`%${catStr.toLowerCase()}%`);
+        const catStr = (filters.category || filters.property_type).toUpperCase();
+        
+        if (catStr === 'ALL') {
+            // No filter
+        } else if (catStr === 'LAND') {
+            conditions.push(`(LOWER(property_type) = 'land' OR title ~* '\\m(land|plot)\\M')`);
+        } else if (catStr === 'RETAIL SHOP') {
+            conditions.push(`(LOWER(property_type) = 'shop' OR LOWER(title) LIKE '%shop%' OR LOWER(title) LIKE '%retail%' OR LOWER(title) LIKE '%market%')`);
+        } else if (catStr === 'VILLA') {
+            conditions.push(`(LOWER(property_type) = 'villa' OR LOWER(title) LIKE '%villa%')`);
+        } else if (catStr === 'APARTMENT') {
+            conditions.push(`(LOWER(property_type) = 'flat' OR LOWER(title) LIKE '%apartment%' OR LOWER(title) LIKE '%flat%')`);
+        } else if (catStr === 'COMMERCIAL') {
+            conditions.push(`(LOWER(property_type) IN ('shop', 'office') OR LOWER(title) LIKE '%commercial%' OR LOWER(title) LIKE '%mall%' OR LOWER(title) LIKE '%market%' OR LOWER(title) LIKE '%plaza%')`);
+        } else if (catStr === 'LUXURY HOMES') {
+            conditions.push(`(LOWER(title) LIKE '%luxury%' OR LOWER(title) LIKE '%premium%' OR LOWER(title) LIKE '%exquisite%' OR LOWER(title) LIKE '%mansion%' OR LOWER(title) LIKE '%smart villa%')`);
+        } else if (catStr === 'SINGLE FAMILY HOME') {
+            conditions.push(`(LOWER(property_type) IN ('detached', 'semi-detached', 'duplex', 'villa') OR LOWER(title) LIKE '%detached%' OR LOWER(title) LIKE '%duplex%')`);
+        } else if (catStr === 'OFFICE SPACE') {
+            conditions.push(`(LOWER(title) LIKE '%office%')`);
+        } else {
+            // Generic fallback
+            conditions.push(`(LOWER(property_type) LIKE $${idx++} OR LOWER(title) LIKE $${idx - 1})`);
+            values.push(`%${catStr.toLowerCase()}%`);
+        }
     }
     if (filters.featured) {
         conditions.push(`featured = true`);
     }
     if (filters.property_id) {
-        conditions.push(`property_id = $${idx++}`);
+        conditions.push(`(details->>'external_property_id' = $${idx++} OR id::text = $${idx - 1})`);
         values.push(filters.property_id);
     }
 
-
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    const limit = filters.limit || 15;
+    const limit = filters.limit || 50;
+    
+    // We use COALESCE and CASE in the raw SQL if we wanted to, but mapping in JS is cleaner for complex logic
     const query = `
-    SELECT id, property_id, title, slug, category, price, bedrooms, bathrooms,
-           size_sqm, location, neighbourhood, city, finishing, transaction_type,
-           agent, verified, featured, description, images, amenities, views
-    FROM listings
-    ${whereClause}
-    ORDER BY featured DESC, created_at DESC
-    LIMIT ${limit}
-  `;
+        SELECT * FROM properties
+        ${whereClause}
+        ORDER BY featured DESC, updated_at DESC
+        LIMIT ${limit}
+    `;
 
     const result = await pool.query(query, values);
-    return result.rows;
+    return result.rows.map(mapPropertyRow);
 }
 
 async function getProperty(propertyId) {
     const result = await pool.query(
-        `SELECT * FROM listings WHERE property_id = $1 OR id::text = $1`,
+        `SELECT * FROM properties WHERE details->>'external_property_id' = $1 OR id::text = $1 OR slug = $1`,
         [propertyId]
     );
-    return result.rows[0] || null;
+    return mapPropertyRow(result.rows[0]);
+}
+
+async function createProperty(payload) {
+    const {
+        title, description, price, property_type, bedrooms, bathrooms,
+        neighborhood, city, address, owner_id, agency_id, status,
+        fraud_score, fraud_flags, images, amenities
+    } = payload;
+
+    const query = `
+        INSERT INTO properties 
+        (title, overview, price, property_type, bedrooms, bathrooms, neighborhood, city, address, owner_id, agency_id, status, fraud_score, fraud_flags, images, amenities, created_at, updated_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, NOW(), NOW())
+        RETURNING *
+    `;
+
+    const result = await pool.query(query, [
+        title, description, price, property_type, bedrooms, bathrooms,
+        neighborhood, city, address, owner_id, agency_id, status || 'active',
+        fraud_score || 0, JSON.stringify(fraud_flags || []),
+        JSON.stringify(images || []), JSON.stringify(amenities || [])
+    ]);
+
+    return mapPropertyRow(result.rows[0]);
+}
+
+async function updateProperty(propertyId, updates) {
+    const setClauses = ['updated_at = NOW()'];
+    const values = [];
+    let idx = 1;
+
+    const allowedFields = [
+        'title', 'overview', 'description', 'price', 'property_type', 'bedrooms', 'bathrooms',
+        'neighborhood', 'city', 'address', 'status', 'featured', 'fraud_score', 'fraud_flags',
+        'images', 'amenities', 'verification_status'
+    ];
+
+    for (const [key, val] of Object.entries(updates)) {
+        if (allowedFields.includes(key)) {
+            const dbKey = key === 'description' ? 'overview' : key;
+            setClauses.push(`${dbKey} = $${idx++}`);
+            values.push(Array.isArray(val) || typeof val === 'object' ? JSON.stringify(val) : val);
+        }
+    }
+
+    if (values.length === 0) return null;
+
+    values.push(propertyId);
+    const query = `
+        UPDATE properties 
+        SET ${setClauses.join(', ')} 
+        WHERE id::text = $${idx} OR details->>'external_property_id' = $${idx}
+        RETURNING *
+    `;
+
+    const result = await pool.query(query, values);
+    return mapPropertyRow(result.rows[0]);
+}
+
+async function deleteProperty(propertyId) {
+    const result = await pool.query(
+        `DELETE FROM properties WHERE id::text = $1 OR details->>'external_property_id' = $1 RETURNING id`,
+        [propertyId]
+    );
+    return result.rowCount > 0;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -323,13 +471,6 @@ async function updateAppointment(id, updates) {
 /**
  * Checks whether an appointment already exists for a given property/date/time.
  * Returns the conflicting appointment row if found, or null if the slot is free.
- *
- * Used in both /scheduler/book and /api/tour before saving a new appointment.
- *
- * @param {string} propertyId - The property_id (not UUID) to check
- * @param {string} date       - Date string e.g. '2026-04-10'
- * @param {string} time       - Time string e.g. '10:00 AM'
- * @returns {object|null} - Conflicting appointment row, or null if no conflict
  */
 async function checkAppointmentConflict(propertyId, date, time) {
     const result = await pool.query(
@@ -351,11 +492,6 @@ async function checkAppointmentConflict(propertyId, date, time) {
 
 /**
  * Persists an auto-generated Gemini summary string against a session.
- * Once stored, context.js will inject this summary into subsequent Gemini
- * prompts instead of sending the full raw history.
- *
- * @param {string} sessionId - The chat session ID
- * @param {string} summary   - Plain-text summary generated by Gemini
  */
 async function updateSessionSummary(sessionId, summary) {
     await pool.query(
@@ -369,12 +505,7 @@ async function updateSessionSummary(sessionId, summary) {
 
 /**
  * Deletes chat sessions (and their history via CASCADE) that have been
- * inactive beyond the TTL window. Designed to be called on a scheduled
- * interval (e.g. hourly) from index.js.
- *
- * Default TTL: 72 hours. Override via SESSION_TTL_HOURS env variable.
- *
- * @returns {number} - Count of sessions deleted
+ * inactive beyond the TTL window.
  */
 async function pruneExpiredSessions() {
     const ttlHours = parseInt(process.env.SESSION_TTL_HOURS, 10) || 72;
@@ -413,10 +544,9 @@ module.exports = {
     // Leads
     saveLead, getLeads, getLead, updateLead,
     // Properties
-    getProperties, getProperty,
+    getProperties, getProperty, createProperty, updateProperty, deleteProperty,
     // Appointments
     saveAppointment, getAppointments, updateAppointment, checkAppointmentConflict,
     // Subscriptions
     saveSubscription,
 };
-

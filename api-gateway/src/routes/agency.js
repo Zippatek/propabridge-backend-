@@ -181,8 +181,8 @@ router.get('/overview', verifyAgencyToken, async (req, res) => {
     try {
         const since = `'7 days'::interval`;
         const queries = [
-            pool.query(`SELECT COUNT(*) FROM listings WHERE agency_id = $1 AND COALESCE(status,'active') = 'active'`, [aid]),
-            pool.query(`SELECT COUNT(*) FROM listings WHERE agency_id = $1 AND status = 'pending'`, [aid]),
+            pool.query(`SELECT COUNT(*) FROM properties WHERE agency_id = $1 AND COALESCE(status,'active') = 'active'`, [aid]),
+            pool.query(`SELECT COUNT(*) FROM properties WHERE agency_id = $1 AND status = 'pending'`, [aid]),
             pool.query(`SELECT COUNT(*) FROM leads WHERE agency_id = $1`, [aid]),
             pool.query(`SELECT COUNT(*) FROM leads WHERE agency_id = $1 AND status = 'new' AND created_at >= NOW() - ${since}`, [aid]),
             pool.query(
@@ -247,14 +247,14 @@ router.get('/listings', verifyAgencyToken, async (req, res) => {
         }
         const limitIdx = params.length;
         const { rows } = await pool.query(
-            `SELECT l.id, l.property_id, l.title, l.status, l.transaction_type AS type, l.price,
-                    l.city, l.neighbourhood AS neighborhood, l.bedrooms, l.bathrooms,
+            `SELECT l.id, l.details->>'external_property_id' as property_id, l.title, l.status, l.listing_type AS type, l.price,
+                    l.city, l.neighborhood AS neighborhood, l.bedrooms, l.bathrooms,
                     l.images, l.verification_status, l.featured,
                     l.views, l.favorites AS leads, l.created_at,
                     (SELECT COUNT(*) FROM verification_findings vf
                        JOIN listing_verifications lv ON lv.id = vf.verification_id
                       WHERE lv.listing_id = l.id AND vf.state = 'open' AND vf.severity = 'block') AS open_blocks
-             FROM listings l ${where}
+             FROM properties l ${where}
              ORDER BY l.created_at DESC
              LIMIT $${limitIdx}`,
             params
@@ -274,11 +274,11 @@ router.post('/listings', verifyAgencyToken, async (req, res) => {
         // 1. The listing row — all submissions land in 'submitted' state.
         //    They are invisible to the concierge until a reviewer signs them off.
         const { rows: listingRows } = await client.query(
-            `INSERT INTO listings (
-                agency_id, title, transaction_type, price, location, neighbourhood, city,
-                bedrooms, bathrooms, description, images, amenities,
-                status, verification_status, created_at
-             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'pending','submitted',NOW())
+            `INSERT INTO properties (
+                agency_id, title, listing_type, price, address, neighborhood, city,
+                bedrooms, bathrooms, overview, images, amenities,
+                status, verification_status, created_at, updated_at
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'pending','submitted',NOW(),NOW())
              RETURNING *`,
             [
                 req.agency.agency_id,
@@ -398,7 +398,7 @@ router.patch('/listings/:id', verifyAgencyToken, async (req, res) => {
             sets.push('updated_at = NOW()');
             values.push(req.params.id, req.agency.agency_id);
             await client.query(
-                `UPDATE listings SET ${sets.join(', ')}
+                `UPDATE properties SET ${sets.join(', ')}
                  WHERE id::text = $${idx++} AND agency_id = $${idx}`,
                 values
             );
@@ -436,7 +436,7 @@ router.patch('/listings/:id', verifyAgencyToken, async (req, res) => {
         await client.query('COMMIT');
 
         const { rows: out } = await pool.query(
-            `SELECT * FROM listings WHERE id::text = $1`,
+            `SELECT * FROM properties WHERE id::text = $1`,
             [req.params.id]
         );
         res.json({
@@ -459,7 +459,7 @@ router.patch('/listings/:id', verifyAgencyToken, async (req, res) => {
 router.get('/listings/:id/verification', verifyAgencyToken, async (req, res) => {
     try {
         const { rows: lrows } = await pool.query(
-            `SELECT id, title, verification_status FROM listings
+            `SELECT id, title, verification_status FROM properties
              WHERE id::text = $1 AND agency_id = $2`,
             [req.params.id, req.agency.agency_id]
         );
@@ -562,7 +562,7 @@ router.post('/uploads/listing-image', verifyAgencyToken, uploadLimiter, (req, re
 router.delete('/listings/:id', verifyAgencyToken, async (req, res) => {
     try {
         const { rowCount } = await pool.query(
-            `DELETE FROM listings WHERE id::text = $1 AND agency_id = $2`,
+            `DELETE FROM properties WHERE id::text = $1 AND agency_id = $2`,
             [req.params.id, req.agency.agency_id]
         );
         if (rowCount === 0) return res.status(404).json({ error: 'Listing not found' });
@@ -608,10 +608,10 @@ router.get('/leads', verifyAgencyToken, async (req, res) => {
             `SELECT l.id, l.name, l.phone, l.email, l.intent, l.budget,
                     l.score, l.status, l.session_id, l.created_at,
                     l.property_interest,
-                    li.title AS property_title, li.property_id
+                    li.title AS property_title, li.details->>'external_property_id' as property_id
              FROM leads l
-             LEFT JOIN listings li ON li.agency_id = l.agency_id
-                AND (li.property_id = ANY(SELECT jsonb_array_elements_text(COALESCE(l.property_interest,'[]'::jsonb))))
+             LEFT JOIN properties li ON li.agency_id = l.agency_id
+                AND (li.details->>'external_property_id' = ANY(SELECT jsonb_array_elements_text(COALESCE(l.property_interest,'[]'::jsonb))))
              ${where}
              ORDER BY l.score DESC NULLS LAST, l.created_at DESC
              LIMIT $${limitIdx}`,
@@ -879,7 +879,7 @@ router.get('/admin/agencies', verifyAdminRole, async (req, res) => {
         const { rows } = await pool.query(
             `SELECT a.id, a.name, a.email, a.phone, a.address, a.status, a.commission_rate,
                     a.created_at,
-                    (SELECT COUNT(*) FROM listings WHERE agency_id = a.id) AS listings_count,
+                    (SELECT COUNT(*) FROM properties WHERE agency_id = a.id) AS listings_count,
                     (SELECT COUNT(*) FROM commissions WHERE agency_id = a.id AND status = 'paid') AS closings_count
              FROM agencies a
              ORDER BY a.created_at DESC`

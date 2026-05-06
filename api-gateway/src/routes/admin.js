@@ -162,7 +162,7 @@ router.get('/verifications', verifyAdminRole, async (req, res) => {
                 lv.asking_price_ngn,
                 COUNT(vf.id) FILTER (WHERE vf.state = 'open' AND vf.severity = 'block') AS open_blocks,
                 COUNT(vf.id) FILTER (WHERE vf.state = 'open' AND vf.severity = 'flag')  AS open_flags
-             FROM listings l
+             FROM properties l
              LEFT JOIN agencies a ON a.id = l.agency_id
              LEFT JOIN listing_verifications lv ON lv.listing_id = l.id
              LEFT JOIN verification_findings vf ON vf.verification_id = lv.id
@@ -183,11 +183,11 @@ router.get('/verifications/:listingId', verifyAdminRole, async (req, res) => {
     try {
         const { rows: lrows } = await pool.query(
             `SELECT l.*, a.name AS agency_name
-             FROM listings l LEFT JOIN agencies a ON a.id = l.agency_id
+             FROM properties l LEFT JOIN agencies a ON a.id = l.agency_id
              WHERE l.id::text = $1`,
             [req.params.listingId]
         );
-        if (lrows.length === 0) return res.status(404).json({ error: 'Listing not found' });
+        if (lrows.length === 0) return res.status(404).json({ error: 'Property not found' });
 
         const { rows: vrows } = await pool.query(
             `SELECT * FROM listing_verifications WHERE listing_id::text = $1`,
@@ -336,7 +336,7 @@ router.post('/verifications/:listingId/decision', verifyAdminRole, async (req, r
         }
 
         const { rows: lrows } = await client.query(
-            `UPDATE listings SET verification_status = $1, updated_at = NOW()
+            `UPDATE properties SET verification_status = $1, updated_at = NOW()
              WHERE id::text = $2
              RETURNING id, title, verification_status`,
             [decision, req.params.listingId]

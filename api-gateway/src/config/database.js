@@ -26,7 +26,7 @@ if (hasCredentials && unixSocket) {
         password: process.env.DB_PASS || process.env.DB_PASSWORD,
         database: process.env.DB_NAME,
         ssl: { rejectUnauthorized: false },
-        connectionTimeoutMillis: 10_000,
+        connectionTimeoutMillis: 20000,
     });
     console.log(`✅ Database connecting via ${dbHost} (SSL)`);
 
@@ -41,24 +41,53 @@ if (hasCredentials && unixSocket) {
     console.log('✅ Database connecting locally (no SSL)');
 
 } else {
-    console.warn('⚠️  Database credentials missing — using in-memory mock database.');
+    console.warn('⚠️  Database credentials missing or unreachable — using in-memory mock database.');
     isMock = true;
 
     pool = {
         query: (text, params) => {
             console.log(`[Mock DB] ${text.substring(0, 80)}`);
+            if (text.toLowerCase().includes('from listings')) {
+                // Return dummy listings for UI testing
+                return Promise.resolve({
+                    rows: [
+                        {
+                            id: 'mock-1',
+                            property_id: 'PB-LUX-001',
+                            title: 'Luxury Waterfront Villa',
+                            price: '₦250,000,000',
+                            location: 'Banana Island, Lagos',
+                            neighbourhood: 'Banana Island',
+                            bedrooms: '5',
+                            bathrooms: '6',
+                            images: ['https://images.unsplash.com/photo-1613490493576-7fde63acd811?auto=format&fit=crop&q=80&w=800'],
+                            featured: true,
+                            verified: true
+                        },
+                        {
+                            id: 'mock-2',
+                            property_id: 'PB-LUX-002',
+                            title: 'Modern Terrace Duplex',
+                            price: '₦120,000,000',
+                            location: 'Lekki Phase 1, Lagos',
+                            neighbourhood: 'Lekki Phase 1',
+                            bedrooms: '4',
+                            bathrooms: '4',
+                            images: ['https://images.unsplash.com/photo-1600596542815-ffad4c1539a9?auto=format&fit=crop&q=80&w=800'],
+                            featured: false,
+                            verified: true
+                        }
+                    ],
+                    rowCount: 2
+                });
+            }
             if (text.toLowerCase().startsWith('select')) {
                 return Promise.resolve({ rows: [], rowCount: 0 });
             }
             return Promise.resolve({ rows: [{ id: 'mock-id' }], rowCount: 1 });
         },
         connect: () => Promise.resolve({
-            query: (text, params) => {
-                if (text.toLowerCase().startsWith('select')) {
-                    return Promise.resolve({ rows: [], rowCount: 0 });
-                }
-                return Promise.resolve({ rows: [{ id: 'mock-id' }], rowCount: 1 });
-            },
+            query: (text, params) => pool.query(text, params),
             release: () => {},
         }),
         on: () => {},
@@ -78,7 +107,7 @@ const testConnection = async () => {
 };
 
 const closePool = async () => {
-    if (isMock || !pool) return;
+    if (isMock || !pool || typeof pool.end !== 'function') return;
     try {
         await pool.end();
         console.log('PostgreSQL pool has ended.');
