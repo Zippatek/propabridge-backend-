@@ -24,8 +24,8 @@ const bcrypt = require('bcryptjs');
 const multer = require('multer');
 const rateLimit = require('express-rate-limit');
 const { v4: uuidv4 } = require('uuid');
+const { Storage } = require('@google-cloud/storage');
 const { pool } = require('../config/database');
-const { storage } = require('../config/firebase');
 const {
     createSession,
     revokeSession,
@@ -490,15 +490,27 @@ router.get('/listings/:id/verification', verifyAgencyToken, async (req, res) => 
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Image upload (agency-scoped)
+// Image upload (agency-scoped) — Google Cloud Storage
 // ─────────────────────────────────────────────────────────────────────────────
-// One file per request, max 8MB. Stored in Firebase Cloud Storage under
-// listings/{agency_id}/{uuid}.{ext}. Returns a 10-year signed URL — listing
-// images need stable, durable URLs (the consumer site renders them by URL).
+// One file per request, max 8MB. Stored in the same GCS bucket the ADK
+// uses (propabridge-listings-us) under agency-listings/{agency_id}/{uuid}.{ext}
+// so the consumer site, ADK, and dashboard all serve images from one place.
 //
-// Why this and not the global /upload route: that one assumes a Firebase
-// auth user (req.user.uid). Agencies log in with our own session token, not
-// Firebase, so they need their own upload endpoint with the right auth.
+// Auth: GCS client uses Application Default Credentials. On Cloud Run that
+// is the service account attached to the service. Locally, run:
+//   gcloud auth application-default login
+// Or set GOOGLE_APPLICATION_CREDENTIALS to a service-account key path.
+//
+// URLs: files are made public on upload so the consumer site can render
+// them with a stable URL — no signed-URL expiry to worry about.
+
+const GCS_BUCKET = process.env.GCS_BUCKET || 'propabridge-listings-us';
+
+let gcsClient = null;
+function getGcsBucket() {
+    if (!gcsClient) gcsClient = new Storage();
+    return gcsClient.bucket(GCS_BUCKET);
+}
 
 const imageUpload = multer({
     storage: multer.memoryStorage(),
@@ -512,40 +524,37 @@ const imageUpload = multer({
 });
 
 const uploadLimiter = rateLimit({
-    windowMs: 60 * 1000, // 1 minute
-    max: 10, // 10 uploads per minute per IP
+    windowMs: 60 * 1000,
+    max: 10,
     validate: { xForwardedForHeader: false, default: true },
     message: { error: 'Too many uploads. Please wait a minute.' },
 });
 
-router.post('/uploads/listing-image', verifyAgencyToken, uploadLimiter, (req, res, next) => {
+router.post('/uploads/listing-image', verifyAgencyToken, uploadLimiter, (req, res) => {
     imageUpload.single('file')(req, res, async (err) => {
         if (err) return res.status(400).json({ error: err.message });
         if (!req.file) return res.status(400).json({ error: 'No file uploaded.' });
-        if (!storage) return res.status(503).json({ error: 'Image upload temporarily unavailable.' });
 
         try {
             const ext = (req.file.originalname.split('.').pop() || 'jpg').toLowerCase();
-            const fileName = `listings/${req.agency.agency_id}/${uuidv4()}.${ext}`;
-            const bucket = storage.bucket();
-            const file = bucket.file(fileName);
+            const objectName = `agency-listings/${req.agency.agency_id}/${uuidv4()}.${ext}`;
+            const bucket = getGcsBucket();
+            const file = bucket.file(objectName);
 
             await file.save(req.file.buffer, {
                 metadata: { contentType: req.file.mimetype },
                 resumable: false,
+                public: true,
             });
 
-            // Long-lived signed URL. We use 10 years rather than making the
-            // file public, so we keep the option to revoke access later.
-            const [url] = await file.getSignedUrl({
-                action: 'read',
-                expires: Date.now() + 10 * 365 * 24 * 60 * 60 * 1000,
-            });
-
-            res.status(201).json({ url, path: fileName });
+            // Stable public URL — no expiry. The bucket is treated as a
+            // publish-only store; deleting the object is the only revoke.
+            const url = `https://storage.googleapis.com/${GCS_BUCKET}/${objectName}`;
+            res.status(201).json({ url, path: objectName });
         } catch (e) {
             console.error('[agency upload]', e.message);
-            res.status(500).json({ error: 'Upload failed' });
+            const detail = process.env.NODE_ENV === 'production' ? 'Upload failed' : e.message;
+            res.status(500).json({ error: detail });
         }
     });
 });
