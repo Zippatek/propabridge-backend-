@@ -385,7 +385,7 @@ router.patch('/listings/:id', verifyAgencyToken, async (req, res) => {
 
         // Confirm the agency owns this listing.
         const ownerCheck = await client.query(
-            `SELECT id, verification_status FROM listings
+            `SELECT id, verification_status FROM properties
              WHERE id::text = $1 AND agency_id = $2`,
             [req.params.id, req.agency.agency_id]
         );

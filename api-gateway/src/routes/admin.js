@@ -164,7 +164,7 @@ router.get('/listings', verifyAdminRole, async (req, res) => {
 
         const { rows } = await pool.query(
             `SELECT
-                l.id,
+                l.id::text AS id,
                 l.title,
                 l.slug,
                 l.city,
@@ -183,7 +183,7 @@ router.get('/listings', verifyAdminRole, async (req, res) => {
                 l.updated_at,
                 a.name AS agency_name,
                 a.id   AS agency_id
-             FROM listings l
+             FROM properties l
              LEFT JOIN agencies a ON a.id = l.agency_id
              ${where}
              ORDER BY l.created_at DESC
@@ -192,7 +192,7 @@ router.get('/listings', verifyAdminRole, async (req, res) => {
         );
 
         const { rows: countRows } = await pool.query(
-            `SELECT COUNT(*) FROM listings l ${where}`,
+            `SELECT COUNT(*) FROM properties l ${where}`,
             params.slice(0, -2)
         );
 
@@ -225,9 +225,9 @@ router.patch('/listings/:id', verifyAdminRole, async (req, res) => {
 
     try {
         const { rows } = await pool.query(
-            `UPDATE listings SET ${sets.join(', ')}
+            `UPDATE properties SET ${sets.join(', ')}
              WHERE id::text = $${i}
-             RETURNING id, title, price, listing_type, property_type,
+             RETURNING id::text AS id, title, price, listing_type, property_type,
                        featured, verification_status, updated_at`,
             values
         );
@@ -531,6 +531,122 @@ router.patch('/mous/:id', verifyAdminRole, async (req, res) => {
         res.json(rows[0]);
     } catch (err) {
         res.status(500).json({ error: err.message });
+    }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// One-shot bucket image import
+// ─────────────────────────────────────────────────────────────────────────────
+// POST /admin/import-bucket-images
+//
+// Walks gs://propabridge-listings-us/{admin-listings,agency-listings}/** and:
+//   - if the URL is already referenced by a properties row (in images JSONB
+//     or cover_image_url), counts it as already_linked and ensures a
+//     property_images row exists.
+//   - otherwise reports it as orphaned (the bucket layout doesn't encode
+//     listing_id in the path, only agency_id, so per-listing attribution
+//     isn't possible from the path alone).
+//
+// Idempotent — safe to re-run.
+const { Storage } = require('@google-cloud/storage');
+
+router.post('/import-bucket-images', verifyAdminRole, async (req, res) => {
+    const bucketName = process.env.GCS_BUCKET || 'propabridge-listings-us';
+    const prefixes   = ['admin-listings/', 'agency-listings/'];
+    const PUBLIC     = `https://storage.googleapis.com/${bucketName}/`;
+
+    const stats = {
+        total_objects: 0,
+        already_linked: 0,
+        newly_inserted: 0,
+        skipped_duplicate_image_row: 0,
+        orphaned: 0,
+    };
+    const orphans     = [];
+    const sample_rows = [];
+
+    try {
+        const storage = new Storage();
+        const bucket  = storage.bucket(bucketName);
+
+        for (const prefix of prefixes) {
+            const [files] = await bucket.getFiles({ prefix });
+            for (const f of files) {
+                if (f.name.endsWith('/')) continue;
+                stats.total_objects += 1;
+                const url = `${PUBLIC}${f.name}`;
+
+                // Try to find a properties row that already references this URL.
+                // Match against images JSONB (array of strings or objects with
+                // .url) and cover_image_url. id::text keeps INTEGER + UUID
+                // deployments both happy.
+                const { rows: matches } = await pool.query(
+                    `SELECT id::text AS id, agency_id
+                     FROM properties
+                     WHERE cover_image_url = $1
+                        OR images::text LIKE '%' || $1 || '%'
+                     LIMIT 1`,
+                    [url]
+                );
+
+                if (matches.length === 0) {
+                    stats.orphaned += 1;
+                    if (orphans.length < 25) orphans.push(url);
+                    continue;
+                }
+
+                stats.already_linked += 1;
+                const listingId = matches[0].id;
+
+                // Make sure property_images has a row too. UNIQUE on (listing_id,url)
+                // would be ideal but isn't declared, so we check first.
+                const { rows: existing } = await pool.query(
+                    `SELECT 1 FROM property_images
+                     WHERE listing_id::text = $1 AND url = $2 LIMIT 1`,
+                    [listingId, url]
+                );
+                if (existing.length > 0) {
+                    stats.skipped_duplicate_image_row += 1;
+                    continue;
+                }
+
+                // Determine if this is the cover (first image for the listing).
+                const { rows: hasCover } = await pool.query(
+                    `SELECT 1 FROM property_images
+                     WHERE listing_id::text = $1 AND is_cover = TRUE LIMIT 1`,
+                    [listingId]
+                );
+                const { rows: countRows } = await pool.query(
+                    `SELECT COUNT(*)::int AS n FROM property_images WHERE listing_id::text = $1`,
+                    [listingId]
+                );
+
+                // property_images.listing_id is UUID. If properties.id is INTEGER
+                // we can't insert an integer into a UUID column — guard and skip.
+                let inserted = null;
+                try {
+                    const { rows: ins } = await pool.query(
+                        `INSERT INTO property_images (listing_id, url, sort_order, is_cover)
+                         VALUES ($1::uuid, $2, $3, $4)
+                         RETURNING id, listing_id, url, sort_order, is_cover`,
+                        [listingId, url, countRows[0].n, hasCover.length === 0]
+                    );
+                    inserted = ins[0];
+                    stats.newly_inserted += 1;
+                    if (sample_rows.length < 5) sample_rows.push(inserted);
+                } catch (e) {
+                    // Most likely 22P02 invalid input syntax for type uuid — the
+                    // matched row's id isn't a UUID. Count it as still-linked
+                    // (the URL is on the properties row already) and move on.
+                    stats.skipped_duplicate_image_row += 1;
+                }
+            }
+        }
+
+        res.json({ success: true, bucket: bucketName, stats, sample_rows, orphans });
+    } catch (err) {
+        console.error('[import-bucket-images]', err);
+        res.status(500).json({ success: false, error: err.message });
     }
 });
 
