@@ -267,9 +267,9 @@ router.get('/verifications', verifyAdminRole, async (req, res) => {
                 COUNT(vf.id) FILTER (WHERE vf.state = 'open' AND vf.severity = 'block') AS open_blocks,
                 COUNT(vf.id) FILTER (WHERE vf.state = 'open' AND vf.severity = 'flag')  AS open_flags
              FROM properties l
-             LEFT JOIN agencies a ON a.id = l.agency_id
+             LEFT JOIN agencies a ON a.id::text = l.agency_id::text
              LEFT JOIN listing_verifications lv ON lv.listing_id::text = l.id::text
-             LEFT JOIN verification_findings vf ON vf.verification_id = lv.id
+             LEFT JOIN verification_findings vf ON vf.verification_id::text = lv.id::text
              WHERE l.verification_status = ANY($1::varchar[])
              GROUP BY l.id, a.name, lv.id
              ORDER BY l.created_at DESC
