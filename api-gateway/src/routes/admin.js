@@ -79,7 +79,7 @@ router.post('/users/:userId/kyc/review', verifyAdminRole, async (req, res) => {
 
         res.json({
             success: true,
-            message: `User KYC ${action}d successfully.`,
+            message: `User KYC ${newStatus} successfully.`,
             user: updateResult.rows[0]
         });
     } catch (error) {

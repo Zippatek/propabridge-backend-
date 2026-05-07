@@ -715,6 +715,53 @@ router.get('/inspections', verifyAgencyToken, async (req, res) => {
     }
 });
 
+router.post('/inspections', verifyAgencyToken, async (req, res) => {
+    try {
+        const {
+            listing_id, property_id, property_title, property_address,
+            buyer_name, lead_name, buyer_phone, lead_phone, buyer_email, lead_email,
+            scheduled_at, date, time, agent_name, agent_phone, notes, status,
+        } = req.body || {};
+
+        const propertyId = property_id || listing_id;
+        const leadName = buyer_name || lead_name;
+        const leadPhone = buyer_phone || lead_phone || '';
+
+        let dateStr = date;
+        let timeStr = time;
+        if (scheduled_at && (!dateStr || !timeStr)) {
+            const d = new Date(scheduled_at);
+            if (!Number.isNaN(d.getTime())) {
+                dateStr = dateStr || d.toISOString().slice(0, 10);
+                timeStr = timeStr || d.toISOString().slice(11, 16);
+            }
+        }
+
+        if (!propertyId || !leadName || !dateStr) {
+            return res.status(400).json({ error: 'property_id (or listing_id), buyer_name, and date/scheduled_at are required' });
+        }
+
+        const { rows } = await pool.query(
+            `INSERT INTO appointments
+                (agency_id, property_id, property_title, property_address,
+                 lead_name, lead_phone, lead_email, date, time,
+                 agent_name, agent_phone, status, created_at, updated_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,COALESCE($12,'pending'),NOW(),NOW())
+             RETURNING *`,
+            [
+                req.agency.agency_id, propertyId, property_title || null, property_address || null,
+                leadName, leadPhone, buyer_email || lead_email || null,
+                dateStr, timeStr || '10:00',
+                agent_name || req.agency.name || null, agent_phone || null,
+                status || null,
+            ]
+        );
+        res.status(201).json(rows[0]);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
 router.patch('/inspections/:id', verifyAgencyToken, async (req, res) => {
     const allowed = ['status', 'date', 'time', 'agent_name', 'agent_phone'];
     const validStatus = ['pending', 'confirmed', 'completed', 'cancelled', 'no_show'];
