@@ -329,7 +329,7 @@ router.post('/listings', verifyAgencyToken, async (req, res) => {
 
         // 2. The verification record + anomaly checks.
         const { verification: ver, findings } = await verification.createSubmission(client, {
-            listingId: listing.id,
+            listingId: String(listing.id),
             agencyId: req.agency.agency_id,
             userId: req.agency.user_id || null,
             body: b,

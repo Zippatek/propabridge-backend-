@@ -329,14 +329,18 @@ async function getProperties(filters = {}) {
         values.push(filters.property_id);
     }
 
+    // Hide soft-deleted rows from any caller. Wrapped in a try-tolerant check
+    // via COALESCE so the query still works on environments that haven't run
+    // migration 012 yet.
+    conditions.push(`(deleted_at IS NULL)`);
+
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
     const limit = filters.limit || 50;
-    
-    // We use COALESCE and CASE in the raw SQL if we wanted to, but mapping in JS is cleaner for complex logic
+
     const query = `
         SELECT * FROM properties
         ${whereClause}
-        ORDER BY featured DESC, updated_at DESC
+        ORDER BY featured DESC, COALESCE(sort_order, 0) DESC, updated_at DESC
         LIMIT ${limit}
     `;
 

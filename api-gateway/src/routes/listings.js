@@ -349,4 +349,161 @@ router.post('/:id/images', express.json(), async (req, res) => {
     }
 });
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Admin: reorder, edit, delete, image management
+// ─────────────────────────────────────────────────────────────────────────────
+// All admin-gated. PATCH /listings/order MUST be declared before PATCH
+// /listings/:id so the literal route wins.
+
+const requireAdmin = (req, res, next) => {
+    if (req.headers['x-admin-token'] !== ADMIN_TOKEN) {
+        return res.status(401).json({ error: 'Unauthorized — admin token required' });
+    }
+    next();
+};
+
+// PATCH /listings/order — body: { ids: [uuid, ...] } (top-first ordering)
+router.patch('/order', express.json(), requireAdmin, async (req, res) => {
+    const ids = Array.isArray(req.body && req.body.ids) ? req.body.ids : [];
+    if (ids.length === 0) return res.status(400).json({ error: 'ids[] required' });
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        // Higher sort_order = appears first. So reverse-index gives the right order.
+        for (let i = 0; i < ids.length; i++) {
+            const sortOrder = ids.length - i;
+            await client.query(
+                `UPDATE properties SET sort_order = $1, updated_at = NOW() WHERE id::text = $2`,
+                [sortOrder, ids[i]]
+            );
+        }
+        await client.query('COMMIT');
+        res.json({ ok: true, count: ids.length });
+    } catch (err) {
+        await client.query('ROLLBACK');
+        res.status(500).json({ error: err.message });
+    } finally {
+        client.release();
+    }
+});
+
+// PATCH /listings/:id — admin edit. Accepts any of the structured fields
+// from the AddListingDrawer / EditDrawer. Whitelisted to keep arbitrary
+// columns out of reach.
+const ADMIN_PATCH_FIELDS = [
+    'title', 'slug', 'description', 'overview',
+    'price', 'previous_price', 'currency',
+    'listing_type', 'property_type', 'intent',
+    'bedrooms', 'bathrooms', 'size_sqm',
+    'city', 'neighborhood', 'address',
+    'featured', 'verification_status', 'status',
+    'cover_image_url',
+    'payment_plan', 'service_charge_ngn_per_year',
+    'propabridge_commission_pct', 'attribution_window_months',
+    'selling_entity_type', 'selling_entity_legal_name', 'cac_rc_number',
+    'power_supply', 'water_supply', 'sewage', 'road_access',
+    'is_estate_unit', 'estate_name', 'construction_status', 'condition',
+    'title_type', 'title_file_no', 'title_holder_name',
+    'title_issued_date', 'title_issuing_authority',
+    'cadastral_zone', 'plot_number', 'polygon_geojson',
+    'latitude', 'longitude',
+    'built_up_area_sqm', 'declared_plot_size_sqm',
+    'agency_id',
+];
+const ADMIN_PATCH_JSON_FIELDS = new Set(['amenities', 'images']);
+
+router.patch('/:id', express.json(), requireAdmin, async (req, res) => {
+    const b = req.body || {};
+    const sets = [];
+    const values = [];
+    let i = 1;
+
+    for (const k of ADMIN_PATCH_FIELDS) {
+        if (b[k] !== undefined) {
+            sets.push(`${k} = $${i++}`);
+            values.push(b[k]);
+        }
+    }
+    for (const k of ADMIN_PATCH_JSON_FIELDS) {
+        if (b[k] !== undefined) {
+            sets.push(`${k} = $${i++}::jsonb`);
+            values.push(JSON.stringify(b[k]));
+        }
+    }
+    if (sets.length === 0) return res.status(400).json({ error: 'No fields to update' });
+    sets.push('updated_at = NOW()');
+    values.push(req.params.id);
+
+    try {
+        const { rows } = await pool.query(
+            `UPDATE properties SET ${sets.join(', ')}
+             WHERE id::text = $${i}
+             RETURNING *`,
+            values
+        );
+        if (rows.length === 0) return res.status(404).json({ error: 'Listing not found' });
+        res.json(rows[0]);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// DELETE /listings/:id — soft-delete if deleted_at column exists, else hard.
+router.delete('/:id', requireAdmin, async (req, res) => {
+    try {
+        // Try soft-delete first.
+        const soft = await pool.query(
+            `UPDATE properties SET deleted_at = NOW(), updated_at = NOW()
+             WHERE id::text = $1 AND deleted_at IS NULL
+             RETURNING id`,
+            [req.params.id]
+        ).catch(() => null);
+
+        if (soft && soft.rowCount > 0) {
+            return res.json({ ok: true, mode: 'soft' });
+        }
+
+        // Fallback: hard delete (column missing, or already soft-deleted).
+        await pool.query(`DELETE FROM property_images WHERE listing_id::text = $1`, [req.params.id]).catch(() => {});
+        const hard = await pool.query(`DELETE FROM properties WHERE id::text = $1`, [req.params.id]);
+        if (hard.rowCount === 0) return res.status(404).json({ error: 'Listing not found' });
+        res.json({ ok: true, mode: 'hard' });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// PUT /listings/:id/images — replace the entire ordered image list.
+// Body: { images: [{ url, is_cover? }, ...] }  (order = display order)
+router.put('/:id/images', express.json(), requireAdmin, async (req, res) => {
+    const items = Array.isArray(req.body && req.body.images) ? req.body.images : [];
+    const norm = items
+        .map((it) => (typeof it === 'string' ? { url: it, is_cover: false } : it))
+        .filter((it) => it && typeof it.url === 'string' && it.url);
+    const coverIdx = norm.findIndex((it) => it.is_cover);
+    const cover = coverIdx >= 0 ? norm[coverIdx].url : (norm[0] && norm[0].url) || null;
+
+    try {
+        const { rowCount } = await pool.query(
+            `UPDATE properties
+             SET images = $1::jsonb, cover_image_url = $2, updated_at = NOW()
+             WHERE id::text = $3`,
+            [JSON.stringify(norm.map((it) => it.url)), cover, req.params.id]
+        );
+        if (rowCount === 0) return res.status(404).json({ error: 'Listing not found' });
+
+        await pool.query(`DELETE FROM property_images WHERE listing_id::text = $1`, [req.params.id]).catch(() => {});
+        if (norm.length > 0) {
+            const placeholders = norm.map((_, i) => `($1, $${i + 2}, ${i}, ${i === (coverIdx >= 0 ? coverIdx : 0)})`).join(',');
+            await pool.query(
+                `INSERT INTO property_images (listing_id, url, sort_order, is_cover) VALUES ${placeholders}`,
+                [req.params.id, ...norm.map((it) => it.url)]
+            ).catch((err) => console.error('[admin PUT /listings/:id/images] insert failed:', err.message));
+        }
+        res.json({ ok: true, images: norm.map((it) => it.url), cover_image_url: cover });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
 module.exports = router;
