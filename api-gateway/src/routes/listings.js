@@ -409,8 +409,10 @@ const ADMIN_PATCH_FIELDS = [
     'latitude', 'longitude',
     'built_up_area_sqm', 'declared_plot_size_sqm',
     'agency_id',
+    'summary',
 ];
 const ADMIN_PATCH_JSON_FIELDS = new Set(['amenities', 'images']);
+const ADMIN_PATCH_TEXT_ARRAY_FIELDS = new Set(['search_keywords']);
 
 router.patch('/:id', express.json(), requireAdmin, async (req, res) => {
     const b = req.body || {};
@@ -428,6 +430,12 @@ router.patch('/:id', express.json(), requireAdmin, async (req, res) => {
         if (b[k] !== undefined) {
             sets.push(`${k} = $${i++}::jsonb`);
             values.push(JSON.stringify(b[k]));
+        }
+    }
+    for (const k of ADMIN_PATCH_TEXT_ARRAY_FIELDS) {
+        if (b[k] !== undefined) {
+            sets.push(`${k} = $${i++}::text[]`);
+            values.push(Array.isArray(b[k]) ? b[k] : []);
         }
     }
     if (sets.length === 0) return res.status(400).json({ error: 'No fields to update' });

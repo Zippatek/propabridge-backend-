@@ -11,7 +11,7 @@
  *   GET  /agency/overview
  *   GET  /agency/listings  / POST / PATCH /:id / DELETE /:id
  *   GET  /agency/leads     / PATCH /:id/status
- *   GET  /agency/inspections / PATCH /:id
+ *   GET  /agency/inspections / GET /agency/appointments / PATCH /:id
  *   GET  /agency/commissions
  *
  * Admin-only (uses x-admin-token):
@@ -689,23 +689,48 @@ router.patch('/leads/:id/status', verifyAgencyToken, async (req, res) => {
 // Inspections (scoped)
 // ─────────────────────────────────────────────────────────────────────────────
 
+const APPOINTMENT_SELECT_FIELDS = `
+            ap.id, ap.listing_id, ap.lead_name AS buyer_name, ap.lead_phone AS buyer_phone,
+            ap.lead_email AS buyer_email, ap.property_id, ap.property_title,
+            ap.property_address, ap.date, ap.time, ap.scheduled_at, ap.status, ap.agent_name, ap.agent_phone,
+            ap.notes, ap.created_at, ap.updated_at,
+            CASE
+                WHEN ap.scheduled_at IS NOT NULL THEN ap.scheduled_at
+                WHEN ap.date IS NOT NULL THEN
+                    TO_TIMESTAMP(
+                        ap.date::text || ' ' || COALESCE(
+                            regexp_replace(COALESCE(NULLIF(trim(ap.time), ''), '10:00'), '\\s*(AM|PM)\\s*$', '', 'gi'),
+                            '10:00'
+                        ),
+                        'YYYY-MM-DD HH24:MI'
+                    )
+            END AS scheduled_for`;
+
 router.get('/inspections', verifyAgencyToken, async (req, res) => {
     try {
         const limit = Math.min(parseInt(req.query.limit) || 100, 500);
         const { rows } = await pool.query(
-            `SELECT id, lead_name AS buyer_name, lead_phone AS buyer_phone,
-                    lead_email AS buyer_email, property_id, property_title,
-                    property_address, date, time, status, agent_name, agent_phone,
-                    created_at,
-                    -- Compose a real timestamp the dashboard can sort on
-                    CASE
-                        WHEN date IS NOT NULL THEN
-                            TO_TIMESTAMP(date || ' ' || COALESCE(time,'00:00'),
-                                         'YYYY-MM-DD HH24:MI')
-                    END AS scheduled_for
-             FROM appointments
-             WHERE agency_id = $1
-             ORDER BY created_at DESC
+            `SELECT ${APPOINTMENT_SELECT_FIELDS}
+             FROM appointments ap
+             WHERE ap.agency_id = $1
+             ORDER BY ap.created_at DESC
+             LIMIT $2`,
+            [req.agency.agency_id, limit]
+        );
+        res.json({ items: rows });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.get('/appointments', verifyAgencyToken, async (req, res) => {
+    try {
+        const limit = Math.min(parseInt(req.query.limit) || 100, 500);
+        const { rows } = await pool.query(
+            `SELECT ${APPOINTMENT_SELECT_FIELDS}
+             FROM appointments ap
+             WHERE ap.agency_id = $1
+             ORDER BY ap.created_at DESC
              LIMIT $2`,
             [req.agency.agency_id, limit]
         );
@@ -724,6 +749,7 @@ router.post('/inspections', verifyAgencyToken, async (req, res) => {
         } = req.body || {};
 
         const propertyId = property_id || listing_id;
+        const listingId = listing_id || null;
         const leadName = buyer_name || lead_name;
         const leadPhone = buyer_phone || lead_phone || '';
 
@@ -741,29 +767,52 @@ router.post('/inspections', verifyAgencyToken, async (req, res) => {
             return res.status(400).json({ error: 'property_id (or listing_id), buyer_name, and date/scheduled_at are required' });
         }
 
+        let scheduledAt = null;
+        if (scheduled_at) {
+            const d = new Date(scheduled_at);
+            if (!Number.isNaN(d.getTime())) scheduledAt = d;
+        }
+        if (!scheduledAt && dateStr) {
+            const rawT = String(timeStr || '10:00').replace(/\s*(AM|PM)\s*$/i, '').trim();
+            const m = rawT.match(/^(\d{1,2}):(\d{2})/);
+            const hh = m ? Math.min(23, parseInt(m[1], 10)) : 10;
+            const mi = m ? Math.min(59, parseInt(m[2], 10)) : 0;
+            const d = new Date(`${dateStr}T${String(hh).padStart(2, '0')}:${String(mi).padStart(2, '0')}:00`);
+            if (!Number.isNaN(d.getTime())) scheduledAt = d;
+        }
+
         const { rows } = await pool.query(
             `INSERT INTO appointments
-                (agency_id, property_id, property_title, property_address,
-                 lead_name, lead_phone, lead_email, date, time,
+                (agency_id, listing_id, property_id, property_title, property_address,
+                 lead_name, lead_phone, lead_email, date, time, scheduled_at, notes,
                  agent_name, agent_phone, status, created_at, updated_at)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,COALESCE($12,'pending'),NOW(),NOW())
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,COALESCE($15,'pending'),NOW(),NOW())
              RETURNING *`,
             [
-                req.agency.agency_id, propertyId, property_title || null, property_address || null,
+                req.agency.agency_id, listingId, propertyId, property_title || null, property_address || null,
                 leadName, leadPhone, buyer_email || lead_email || null,
                 dateStr, timeStr || '10:00',
+                scheduledAt,
+                notes != null ? String(notes) : null,
                 agent_name || req.agency.name || null, agent_phone || null,
                 status || null,
             ]
         );
-        res.status(201).json(rows[0]);
+        const saved = rows[0];
+        console.log('[appointments] notification stub: inspection scheduled', {
+            id: saved.id,
+            scheduled_at: saved.scheduled_at,
+            agency_id: saved.agency_id,
+            property_id: saved.property_id,
+        });
+        res.status(201).json(saved);
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
 });
 
 router.patch('/inspections/:id', verifyAgencyToken, async (req, res) => {
-    const allowed = ['status', 'date', 'time', 'agent_name', 'agent_phone'];
+    const allowed = ['status', 'date', 'time', 'agent_name', 'agent_phone', 'notes', 'scheduled_at'];
     const validStatus = ['pending', 'confirmed', 'completed', 'cancelled', 'no_show'];
 
     const sets = [];
@@ -774,8 +823,20 @@ router.patch('/inspections/:id', verifyAgencyToken, async (req, res) => {
             if (key === 'status' && !validStatus.includes(req.body[key])) {
                 return res.status(400).json({ error: `Invalid status: ${req.body[key]}` });
             }
+            let val = req.body[key];
+            if (key === 'scheduled_at') {
+                if (val === null) {
+                    /* keep null */
+                } else {
+                    const d = new Date(val);
+                    if (Number.isNaN(d.getTime())) {
+                        return res.status(400).json({ error: 'Invalid scheduled_at' });
+                    }
+                    val = d;
+                }
+            }
             sets.push(`${key} = $${idx++}`);
-            values.push(req.body[key]);
+            values.push(val);
         }
     }
     if (sets.length === 0) return res.status(400).json({ error: 'No fields to update' });

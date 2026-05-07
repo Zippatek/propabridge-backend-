@@ -82,4 +82,22 @@ async function ensureAppointmentsUpdatedAtColumn() {
     }
 }
 
-module.exports = { runStartupMigrations, ensureAppointmentsUpdatedAtColumn };
+/** Recover prod drift: scheduling columns required by /agency/inspections and /admin/appointments. */
+async function ensureAppointmentSchedulingColumns() {
+    const client = await pool.connect();
+    try {
+        await client.query(`
+            ALTER TABLE IF EXISTS appointments ADD COLUMN IF NOT EXISTS scheduled_at TIMESTAMPTZ;
+            ALTER TABLE IF EXISTS appointments ADD COLUMN IF NOT EXISTS listing_id VARCHAR(255);
+            ALTER TABLE IF EXISTS appointments ADD COLUMN IF NOT EXISTS notes TEXT;
+        `);
+    } finally {
+        client.release();
+    }
+}
+
+module.exports = {
+    runStartupMigrations,
+    ensureAppointmentsUpdatedAtColumn,
+    ensureAppointmentSchedulingColumns,
+};

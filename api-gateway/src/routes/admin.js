@@ -44,7 +44,7 @@ router.get('/appointments', verifyAdminRole, async (req, res) => {
                         WHEN a.scheduled_at IS NOT NULL THEN a.scheduled_at
                         WHEN a.date IS NOT NULL THEN
                             TO_TIMESTAMP(
-                                a.date || ' ' || COALESCE(
+                                (a.date)::text || ' ' || COALESCE(
                                     regexp_replace(COALESCE(NULLIF(trim(a.time), ''), '10:00'), '\\s*(AM|PM)\\s*$', '', 'gi'),
                                     '10:00'
                                 ),
@@ -55,9 +55,9 @@ router.get('/appointments', verifyAdminRole, async (req, res) => {
              LEFT JOIN agencies ag ON ag.id = a.agency_id
              ORDER BY COALESCE(
                  a.scheduled_at,
-                 CASE WHEN a.date IS NOT NULL AND a.date ~ '^\\d{4}-\\d{2}-\\d{2}$' THEN
+                 CASE WHEN a.date IS NOT NULL AND (a.date)::text ~ '^\\d{4}-\\d{2}-\\d{2}$' THEN
                      TO_TIMESTAMP(
-                         a.date || ' ' || COALESCE(
+                         (a.date)::text || ' ' || COALESCE(
                              regexp_replace(COALESCE(NULLIF(trim(a.time), ''), '10:00'), '\\s*(AM|PM)\\s*$', '', 'gi'),
                              '10:00'
                          ),

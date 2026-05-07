@@ -81,6 +81,7 @@ app.use('/api', require('./routes/api'));
 app.use('/scheduler', require('./routes/scheduler'));
 app.use('/notifications', require('./routes/notifications'));
 app.use('/admin', require('./routes/admin'));
+app.use('/admin/property-audit', require('./routes/property-audit'));
 app.use('/listings', require('./routes/listings'));
 app.use('/upload', require('./routes/upload'));
 app.use('/agency', require('./routes/agency'));
@@ -127,7 +128,7 @@ server.listen(PORT, async () => {
 
   // Boot-time idempotent migrations (tracked in schema_migrations).
   try {
-    const { runStartupMigrations, ensureAppointmentsUpdatedAtColumn } = require('./db/auto-migrate');
+    const { runStartupMigrations, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns } = require('./db/auto-migrate');
     try {
       const r = await runStartupMigrations();
       if (r.applied > 0) {
@@ -139,6 +140,7 @@ server.listen(PORT, async () => {
       console.error('[Startup] Migration failed (non-fatal, continuing):', e.message);
     }
     await ensureAppointmentsUpdatedAtColumn();
+    await ensureAppointmentSchedulingColumns();
   } catch (e) {
     console.error('[Startup] appointments.updated_at safeguard failed:', e.message);
   }
