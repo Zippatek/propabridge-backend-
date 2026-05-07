@@ -28,8 +28,8 @@ class FraudDetectorService:
             # from a DIFFERENT owner to flag stolen listings or duplicates.
             cursor.execute("""
                 SELECT id, owner_id, title 
-                FROM listings 
-                WHERE (title ILIKE %s OR description ILIKE %s) 
+                FROM properties 
+                WHERE (title ILIKE %s OR COALESCE(overview, description, '') ILIKE %s) 
                 AND owner_id::text != %s
             """, (title, f"%{description[:30]}%", user_id))
             
@@ -42,7 +42,7 @@ class FraudDetectorService:
             # Flag if the user has uploaded more than 5 properties in the last 24 hours
             cursor.execute("""
                 SELECT COUNT(*) 
-                FROM listings 
+                FROM properties 
                 WHERE owner_id::text = %s AND created_at >= NOW() - INTERVAL '24 HOURS'
             """, (user_id,))
             
@@ -55,8 +55,8 @@ class FraudDetectorService:
             # Basic check against properties with the same property_type in the DB
             property_type = listing_data.get("property_type", "residential")
             cursor.execute("""
-                SELECT AVG(price) 
-                FROM listings 
+                SELECT AVG(price::numeric) 
+                FROM properties 
                 WHERE property_type = %s
             """, (property_type,))
             

@@ -82,6 +82,9 @@ app.use('/admin', require('./routes/admin'));
 app.use('/listings', require('./routes/listings'));
 app.use('/upload', require('./routes/upload'));
 app.use('/agency', require('./routes/agency'));
+app.use('/blogs', require('./routes/blogs'));
+app.use('/neighborhoods', require('./routes/neighborhoods'));
+app.use('/newsletter', require('./routes/newsletter'));
 
 
 // Serve static frontend for testing
@@ -122,15 +125,20 @@ server.listen(PORT, async () => {
 
   // Boot-time idempotent migrations (tracked in schema_migrations).
   try {
-    const { runStartupMigrations } = require('./db/auto-migrate');
-    const r = await runStartupMigrations();
-    if (r.applied > 0) {
-      console.log(`[Startup] Applied ${r.applied} migration(s), ${r.skipped} already applied.`);
-    } else {
-      console.log(`[Startup] All ${r.skipped} migration(s) already applied.`);
+    const { runStartupMigrations, ensureAppointmentsUpdatedAtColumn } = require('./db/auto-migrate');
+    try {
+      const r = await runStartupMigrations();
+      if (r.applied > 0) {
+        console.log(`[Startup] Applied ${r.applied} migration(s), ${r.skipped} already applied.`);
+      } else {
+        console.log(`[Startup] All ${r.skipped} migration(s) already applied.`);
+      }
+    } catch (e) {
+      console.error('[Startup] Migration failed (non-fatal, continuing):', e.message);
     }
+    await ensureAppointmentsUpdatedAtColumn();
   } catch (e) {
-    console.error('[Startup] Migration failed (non-fatal, continuing):', e.message);
+    console.error('[Startup] appointments.updated_at safeguard failed:', e.message);
   }
 
   // Hourly session pruning — removes sessions inactive beyond SESSION_TTL_HOURS (default: 72h)

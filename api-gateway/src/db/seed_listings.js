@@ -404,24 +404,34 @@ const seedDatabase = async () => {
         } catch (e) { } // Ignore if users table doesn't exist yet in mock
 
         console.log(`Using owner_id: ${userId}`);
-        console.log('Truncating existing listings explicitly...');
-        await client.query('TRUNCATE TABLE listings CASCADE;');
+        const seededIds = listingsData.map((d) => d.property_id);
+        await client.query('DELETE FROM properties WHERE property_id = ANY($1::text[])', [seededIds]);
 
         for (const data of listingsData) {
             console.log(`Inserting listing: [${data.property_id}] ${data.title}`);
+            const listingType = String(data.transaction_type || '').toLowerCase().includes('rent') ? 'rent' : 'sale';
             const query = `
-                INSERT INTO listings (
-                    title, slug, property_id, development, category, status, price, 
-                    location, neighbourhood, city, bedrooms, bathrooms, size_sqm, floors, 
-                    finishing, transaction_type, agent, verified, featured, description, owner_id, images
+                INSERT INTO properties (
+                    title, slug, property_id, listing_type, status, verification_status, price,
+                    location, neighbourhood, city, bedrooms, bathrooms, size_sqm, floors,
+                    finishing, property_type, overview, owner_id, images,
+                    verified, featured,
+                    created_at, updated_at
                 ) VALUES (
-                    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22
+                    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb, $20, $21,
+                    NOW(), NOW()
                 )
             `;
+            const verificationStatus = data.verified ? 'verified' : 'draft';
             const params = [
-                data.title, data.slug, data.property_id, data.development, data.category, data.status, data.price,
-                data.location, data.neighbourhood, data.city, data.bedrooms, data.bathrooms, data.size_sqm, data.floors,
-                data.finishing, data.transaction_type, data.agent, data.verified || false, data.featured || false, data.description, userId, JSON.stringify(data.images || [])
+                data.title, data.slug, data.property_id, listingType,
+                'active', verificationStatus, data.price,
+                data.location, data.neighbourhood, data.city, data.bedrooms, data.bathrooms,
+                data.size_sqm || null, data.floors || null,
+                data.finishing || null,
+                (data.category || 'property').toLowerCase().replace(/\s+/g, '_'),
+                data.description, userId, JSON.stringify(data.images || []),
+                data.verified || false, data.featured || false,
             ];
 
             await client.query(query, params);

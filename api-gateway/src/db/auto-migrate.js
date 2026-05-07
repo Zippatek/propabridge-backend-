@@ -66,4 +66,20 @@ async function runStartupMigrations() {
     }
 }
 
-module.exports = { runStartupMigrations };
+/**
+ * Runs every boot (not tracked in schema_migrations). Recovers prod drift where
+ * migration 017 was skipped or schema_migrations disagrees with actual columns.
+ */
+async function ensureAppointmentsUpdatedAtColumn() {
+    const client = await pool.connect();
+    try {
+        await client.query(`
+            ALTER TABLE IF EXISTS appointments
+            ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW()
+        `);
+    } finally {
+        client.release();
+    }
+}
+
+module.exports = { runStartupMigrations, ensureAppointmentsUpdatedAtColumn };

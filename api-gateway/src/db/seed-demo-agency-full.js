@@ -151,26 +151,27 @@ async function upsertDemoAgency() {
 
 async function upsertListings(agencyId) {
     for (const l of LISTINGS) {
+        const listingType = String(l.transaction_type || '').toLowerCase().includes('rent') ? 'rent' : 'sale';
         const existing = await pool.query(
-            `SELECT id FROM listings WHERE agency_id = $1 AND property_id = $2 LIMIT 1`,
+            `SELECT id FROM properties WHERE agency_id = $1 AND property_id = $2 LIMIT 1`,
             [agencyId, l.property_id]
         );
         if (existing.rows.length > 0) {
             await pool.query(
-                `UPDATE listings
-                 SET title = $1, transaction_type = $2, price = $3, city = $4, neighbourhood = $5,
+                `UPDATE properties
+                 SET title = $1, listing_type = $2, price = $3, city = $4, neighbourhood = $5,
                      bedrooms = $6, bathrooms = $7, status = $8, verification_status = $9,
                      images = $10::jsonb, views = $11, favorites = $12, updated_at = NOW()
                  WHERE id = $13`,
-                [l.title, l.transaction_type, l.price, l.city, l.neighbourhood, l.bedrooms, l.bathrooms, l.status, l.verification_status, JSON.stringify(l.images), l.views, l.favorites, existing.rows[0].id]
+                [l.title, listingType, l.price, l.city, l.neighbourhood, l.bedrooms, l.bathrooms, l.status, l.verification_status, JSON.stringify(l.images), l.views, l.favorites, existing.rows[0].id]
             );
         } else {
             await pool.query(
-                `INSERT INTO listings
-                 (id, agency_id, property_id, title, transaction_type, price, city, neighbourhood, bedrooms, bathrooms,
+                `INSERT INTO properties
+                 (agency_id, property_id, title, listing_type, price, city, neighbourhood, bedrooms, bathrooms,
                   status, verification_status, images, views, favorites, created_at, updated_at)
                  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,NOW() - ($16 * INTERVAL '1 day'),NOW())`,
-                [uuidv4(), agencyId, l.property_id, l.title, l.transaction_type, l.price, l.city, l.neighbourhood, l.bedrooms, l.bathrooms, l.status, l.verification_status, JSON.stringify(l.images), l.views, l.favorites, l.ageDays]
+                [agencyId, l.property_id, l.title, listingType, l.price, l.city, l.neighbourhood, l.bedrooms, l.bathrooms, l.status, l.verification_status, JSON.stringify(l.images), l.views, l.favorites, l.ageDays]
             );
         }
     }
@@ -259,7 +260,7 @@ async function upsertCommissions(agencyId) {
 
 async function printCounts(agencyId) {
     const [listings, leads, inspections, commissions] = await Promise.all([
-        pool.query('SELECT COUNT(*)::int AS count FROM listings WHERE agency_id = $1', [agencyId]),
+        pool.query('SELECT COUNT(*)::int AS count FROM properties WHERE agency_id = $1', [agencyId]),
         pool.query('SELECT COUNT(*)::int AS count FROM leads WHERE agency_id = $1', [agencyId]),
         pool.query('SELECT COUNT(*)::int AS count FROM appointments WHERE agency_id = $1', [agencyId]),
         pool.query('SELECT COUNT(*)::int AS count FROM commissions WHERE agency_id = $1', [agencyId]),

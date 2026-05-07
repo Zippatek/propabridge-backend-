@@ -17,7 +17,7 @@ const { sendWhatsApp, templates } = require('../services/twilio');
  */
 router.post('/book', async (req, res) => {
     try {
-        const { property_id, lead_name, lead_phone, lead_email, date, time, session_id } = req.body;
+        const { property_id, lead_name, lead_phone, lead_email, date, time, session_id } = req.body || {};
 
         if (!property_id || !lead_name || !lead_phone || !date) {
             return res.status(400).json({ error: 'property_id, lead_name, lead_phone, and date are required' });
@@ -158,7 +158,7 @@ router.get('/appointments', async (req, res) => {
  */
 router.post('/remind/:appointment_id', async (req, res) => {
     try {
-        const { type } = req.body;
+        const { type } = req.body || {};
         const appts = await getAppointments();
         const appt = appts.find(a => String(a.id) === req.params.appointment_id);
         if (!appt) return res.status(404).json({ error: 'Appointment not found' });

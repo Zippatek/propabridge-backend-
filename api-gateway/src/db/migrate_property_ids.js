@@ -1,7 +1,7 @@
 /**
  * PROPABRIDGE — One-Time Property ID Migration
  *
- * Migrates property_id values in the `listings` table from the old format:
+ * Migrates property_id values in the `properties` table from the old format:
  *   PB-NNNN-XX  (e.g. PB-0089-KN)
  * to the new format:
  *   PB-[CityCode]-[4-digit number starting at 1001]  (e.g. PB-ABJ-1001)
@@ -60,7 +60,7 @@ async function migratePropertyIds() {
         for (const mapping of ID_MAP) {
             // Check the old ID still exists
             const check = await client.query(
-                'SELECT property_id, description FROM listings WHERE property_id = $1',
+                'SELECT property_id, overview FROM properties WHERE property_id = $1',
                 [mapping.old]
             );
 
@@ -70,20 +70,20 @@ async function migratePropertyIds() {
                 continue;
             }
 
-            const { description } = check.rows[0];
+            const { overview } = check.rows[0];
 
-            // Replace old ID in description text if present
-            const updatedDescription = description
-                ? description.replace(mapping.old, mapping.new)
-                : description;
+            // Replace old ID in overview text if present
+            const updatedOverview = overview
+                ? overview.replace(mapping.old, mapping.new)
+                : overview;
 
             await client.query(
-                `UPDATE listings
-                 SET property_id  = $1,
-                     description  = $2,
-                     updated_at   = NOW()
+                `UPDATE properties
+                 SET property_id = $1,
+                     overview = $2,
+                     updated_at = NOW()
                  WHERE property_id = $3`,
-                [mapping.new, updatedDescription, mapping.old]
+                [mapping.new, updatedOverview, mapping.old]
             );
 
             console.log(`  ✅  ${mapping.old}  →  ${mapping.new}`);
