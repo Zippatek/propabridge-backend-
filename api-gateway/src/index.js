@@ -128,7 +128,7 @@ server.listen(PORT, async () => {
 
   // Boot-time idempotent migrations (tracked in schema_migrations).
   try {
-    const { runStartupMigrations, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns } = require('./db/auto-migrate');
+    const { runStartupMigrations, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns, ensurePropertyTextMetadataAndAuditTables } = require('./db/auto-migrate');
     try {
       const r = await runStartupMigrations();
       if (r.applied > 0) {
@@ -141,6 +141,7 @@ server.listen(PORT, async () => {
     }
     await ensureAppointmentsUpdatedAtColumn();
     await ensureAppointmentSchedulingColumns();
+    await ensurePropertyTextMetadataAndAuditTables();
   } catch (e) {
     console.error('[Startup] appointments.updated_at safeguard failed:', e.message);
   }

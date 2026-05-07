@@ -96,8 +96,43 @@ async function ensureAppointmentSchedulingColumns() {
     }
 }
 
+/**
+ * Recover prod drift for the AI rewrite + data-quality auditor. Migrations
+ * 019/020 may be skipped because an earlier migration aborts the tracked
+ * loop; these statements are additive and idempotent, safe on every boot.
+ */
+async function ensurePropertyTextMetadataAndAuditTables() {
+    const client = await pool.connect();
+    try {
+        await client.query(`
+            ALTER TABLE IF EXISTS properties
+                ADD COLUMN IF NOT EXISTS search_keywords TEXT[] DEFAULT '{}'::text[],
+                ADD COLUMN IF NOT EXISTS summary         TEXT;
+        `);
+        await client.query(`
+            CREATE INDEX IF NOT EXISTS idx_properties_search_keywords
+                ON properties USING GIN (search_keywords);
+        `);
+        await client.query(`
+            CREATE TABLE IF NOT EXISTS property_audits (
+                id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                property_id TEXT NOT NULL,
+                issues      JSONB NOT NULL DEFAULT '[]'::jsonb,
+                severity    TEXT,
+                created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+        `);
+        await client.query(`CREATE INDEX IF NOT EXISTS idx_property_audits_property_id ON property_audits (property_id);`);
+        await client.query(`CREATE INDEX IF NOT EXISTS idx_property_audits_created_at  ON property_audits (created_at DESC);`);
+        await client.query(`CREATE INDEX IF NOT EXISTS idx_property_audits_severity    ON property_audits (severity);`);
+    } finally {
+        client.release();
+    }
+}
+
 module.exports = {
     runStartupMigrations,
     ensureAppointmentsUpdatedAtColumn,
     ensureAppointmentSchedulingColumns,
+    ensurePropertyTextMetadataAndAuditTables,
 };
