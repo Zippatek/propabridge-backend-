@@ -4,6 +4,23 @@ const { Storage } = require('@google-cloud/storage');
 const { pool } = require('../config/database');
 const verification = require('../services/verification');
 
+/** Accepts property id (including PB- prefixed) or listing_verifications.id UUID in the URL. */
+async function resolveListingIdForVerificationParam(db, rawParam) {
+    const id = rawParam == null ? '' : String(rawParam).trim();
+    if (!id) return null;
+    const { rows: byProp } = await db.query(
+        `SELECT id::text AS id FROM properties WHERE id::text = $1`,
+        [id]
+    );
+    if (byProp.length > 0) return byProp[0].id;
+    const { rows: byVer } = await db.query(
+        `SELECT listing_id::text AS listing_id FROM listing_verifications WHERE id::text = $1`,
+        [id]
+    );
+    if (byVer.length > 0 && byVer[0].listing_id) return String(byVer[0].listing_id);
+    return null;
+}
+
 // Admin auth — token read from ADMIN_BACKEND_TOKEN env var.
 // Falls back to 'supersecret-admin-token' so the service still works locally without a .env.
 const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
@@ -286,38 +303,41 @@ router.get('/verifications', verifyAdminRole, async (req, res) => {
 // Full detail for one listing — verification record, all findings, all docs.
 router.get('/verifications/:listingId', verifyAdminRole, async (req, res) => {
     try {
+        const listingId = await resolveListingIdForVerificationParam(pool, req.params.listingId);
+        if (!listingId) return res.status(404).json({ error: 'Property not found' });
+
         const { rows: lrows } = await pool.query(
             `SELECT l.*, a.name AS agency_name
              FROM properties l LEFT JOIN agencies a ON a.id = l.agency_id
              WHERE l.id::text = $1`,
-            [req.params.listingId]
+            [listingId]
         );
         if (lrows.length === 0) return res.status(404).json({ error: 'Property not found' });
 
         const { rows: vrows } = await pool.query(
             `SELECT * FROM listing_verifications WHERE listing_id::text = $1`,
-            [req.params.listingId]
+            [listingId]
         );
-        const verification = vrows[0] || null;
+        const verificationRow = vrows[0] || null;
 
         let findings = [];
         let documents = [];
-        if (verification) {
+        if (verificationRow) {
             const fr = await pool.query(
                 `SELECT * FROM verification_findings WHERE verification_id = $1
                  ORDER BY severity DESC, created_at DESC`,
-                [verification.id]
+                [verificationRow.id]
             );
             findings = fr.rows;
             const dr = await pool.query(
                 `SELECT * FROM verification_documents WHERE verification_id = $1
                  ORDER BY section, created_at`,
-                [verification.id]
+                [verificationRow.id]
             );
             documents = dr.rows;
         }
 
-        res.json({ listing: lrows[0], verification, findings, documents });
+        res.json({ listing: lrows[0], verification: verificationRow, findings, documents });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -330,15 +350,17 @@ router.post('/verifications/:listingId/geospatial-recheck', verifyAdminRole, asy
     const client = await pool.connect();
     try {
         await client.query('BEGIN');
-        const { rows } = await client.query(
-            `SELECT id FROM listing_verifications WHERE listing_id::text = $1`,
-            [req.params.listingId]
-        );
-        if (rows.length === 0) {
+        const listingId = await resolveListingIdForVerificationParam(client, req.params.listingId);
+        if (!listingId) {
             await client.query('ROLLBACK');
-            return res.status(404).json({ error: 'Verification not found' });
+            return res.status(404).json({ error: 'Property not found' });
         }
-        const result = await verification.runGeospatialCheck(client, rows[0].id);
+        const verificationId = await verification.ensureVerificationRow(client, listingId);
+        if (!verificationId) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ error: 'Property not found' });
+        }
+        const result = await verification.runGeospatialCheck(client, verificationId);
         await client.query('COMMIT');
         res.json(result);
     } catch (err) {
@@ -352,13 +374,13 @@ router.post('/verifications/:listingId/geospatial-recheck', verifyAdminRole, asy
 // Re-run anomaly checks for a listing (e.g. after the agency edits fields).
 router.post('/verifications/:listingId/recheck', verifyAdminRole, async (req, res) => {
     try {
-        const { rows: vrows } = await pool.query(
-            `SELECT id FROM listing_verifications WHERE listing_id::text = $1`,
-            [req.params.listingId]
-        );
-        if (vrows.length === 0) return res.status(404).json({ error: 'Verification not found' });
+        const listingId = await resolveListingIdForVerificationParam(pool, req.params.listingId);
+        if (!listingId) return res.status(404).json({ error: 'Property not found' });
 
-        const findings = await verification.runAnomalyChecks(pool, vrows[0].id);
+        const verificationId = await verification.ensureVerificationRow(pool, listingId);
+        if (!verificationId) return res.status(404).json({ error: 'Property not found' });
+
+        const findings = await verification.runAnomalyChecks(pool, verificationId);
         res.json({ findings });
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -403,15 +425,17 @@ router.post('/verifications/:listingId/decision', verifyAdminRole, async (req, r
     try {
         await client.query('BEGIN');
 
-        const { rows: vrows } = await client.query(
-            `SELECT id FROM listing_verifications WHERE listing_id::text = $1`,
-            [req.params.listingId]
-        );
-        if (vrows.length === 0) {
+        const listingId = await resolveListingIdForVerificationParam(client, req.params.listingId);
+        if (!listingId) {
             await client.query('ROLLBACK');
-            return res.status(404).json({ error: 'Verification not found' });
+            return res.status(404).json({ error: 'Property not found' });
         }
-        const verificationId = vrows[0].id;
+
+        const verificationId = await verification.ensureVerificationRow(client, listingId);
+        if (!verificationId) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ error: 'Property not found' });
+        }
 
         if (decision === 'verified') {
             const { rows: blocks } = await client.query(
@@ -444,7 +468,7 @@ router.post('/verifications/:listingId/decision', verifyAdminRole, async (req, r
             `UPDATE properties SET verification_status = $1, updated_at = NOW()
              WHERE id::text = $2
              RETURNING id, title, verification_status`,
-            [decision, req.params.listingId]
+            [decision, listingId]
         );
 
         await client.query('COMMIT');

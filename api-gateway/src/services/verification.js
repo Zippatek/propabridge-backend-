@@ -349,4 +349,194 @@ async function runGeospatialCheck(client, verificationId) {
     return result;
 }
 
-module.exports = { createSubmission, runAnomalyChecks, runGeospatialCheck };
+function coalesceStr(...vals) {
+    for (const v of vals) {
+        if (v != null && String(v).trim() !== '') return String(v).trim();
+    }
+    return '';
+}
+
+function parsePriceNg(price) {
+    if (price == null) return null;
+    const n = Number(String(price).replace(/[^0-9.]/g, ''));
+    return Number.isFinite(n) ? n : null;
+}
+
+function parseIntMaybe(v) {
+    if (v == null || v === '') return null;
+    const n = parseInt(String(v), 10);
+    return Number.isFinite(n) ? n : null;
+}
+
+function normalizeIntent(intent) {
+    const allowed = new Set(['for_sale', 'for_rent', 'off_plan']);
+    if (!intent) return 'for_sale';
+    const k = String(intent).trim().toLowerCase().replace(/\s+/g, '_');
+    return allowed.has(k) ? k : 'for_sale';
+}
+
+const PROPERTY_TYPE_ALIASES = {
+    apartment: 'flat',
+    flat: 'flat',
+    'semi-detached': 'semi_detached',
+    semi_detached: 'semi_detached',
+    terrace: 'terrace',
+    detached: 'detached',
+    plot: 'plot',
+    commercial: 'commercial',
+    'mixed use': 'mixed_use',
+    mixed_use: 'mixed_use',
+};
+
+function normalizePropertyType(pt) {
+    if (!pt || typeof pt !== 'string') return undefined;
+    const k = pt.trim().toLowerCase().replace(/[\s-]+/g, '_');
+    return PROPERTY_TYPE_ALIASES[k] || PROPERTY_TYPE_ALIASES[pt.trim().toLowerCase()];
+}
+
+function normalizeTitleType(tt) {
+    if (!tt || typeof tt !== 'string') return undefined;
+    const allowed = new Set(['c_of_o', 'r_of_o', 'governors_consent', 'deed_of_assignment', 'customary', 'allocation_letter']);
+    const k = tt.trim().toLowerCase().replace(/[\s-]+/g, '_');
+    return allowed.has(k) ? k : undefined;
+}
+
+function normalizeConstructionStatus(cs) {
+    if (!cs || typeof cs !== 'string') return undefined;
+    const allowed = new Set(['bare_land', 'excavation', 'foundation', 'walling', 'roofing', 'finishing', 'completed']);
+    const k = cs.trim().toLowerCase().replace(/\s+/g, '_');
+    return allowed.has(k) ? k : undefined;
+}
+
+function normalizeSellingEntityType(t) {
+    if (!t || typeof t !== 'string') return undefined;
+    const allowed = new Set(['developer', 'agent', 'owner_direct', 'cooperative', 'subsidiary']);
+    const k = t.trim().toLowerCase().replace(/\s+/g, '_');
+    return allowed.has(k) ? k : undefined;
+}
+
+function normalizeCondition(c) {
+    if (!c || typeof c !== 'string') return undefined;
+    const allowed = new Set(['new', 'renovated', 'existing']);
+    const k = c.trim().toLowerCase();
+    return allowed.has(k) ? k : undefined;
+}
+
+function normalizeCurrency(cur) {
+    if (!cur || typeof cur !== 'string') return 'NGN';
+    const k = cur.trim().toUpperCase();
+    return k === 'USD' ? 'USD' : 'NGN';
+}
+
+function normalizePaymentPlan(pp) {
+    if (!pp || typeof pp !== 'string') return undefined;
+    const allowed = new Set(['outright', 'installment', 'mortgage', 'off_plan_milestones']);
+    const k = pp.trim().toLowerCase().replace(/\s+/g, '_');
+    return allowed.has(k) ? k : undefined;
+}
+
+function normalizeSupply(field, val) {
+    if (!val || typeof val !== 'string') return undefined;
+    const maps = {
+        power_supply: new Set(['grid', 'grid_inverter', 'solar', 'generator_only', 'none']),
+        water_supply: new Set(['mains', 'borehole', 'none']),
+        sewage: new Set(['mains', 'septic', 'soakaway']),
+        road_access: new Set(['tarred', 'graded', 'untarred', 'seasonal']),
+    };
+    const k = val.trim().toLowerCase().replace(/\s+/g, '_');
+    const allow = maps[field];
+    return allow && allow.has(k) ? k : undefined;
+}
+
+/** Best-effort body for pickFields when backfilling a verification row from `properties`. */
+function bootstrapVerificationFieldsFromProperty(p) {
+    const address_line = coalesceStr(p.address, p.location, p.title && `Listing ${p.title}`);
+    const city = coalesceStr(p.city, 'Unknown');
+    const body = {
+        address_line: address_line || 'Address on file',
+        city,
+        intent: normalizeIntent(p.intent),
+        submission_channel: 'portal',
+        asking_price_ngn: parsePriceNg(p.price),
+        currency: normalizeCurrency(p.currency),
+        payment_plan: normalizePaymentPlan(p.payment_plan),
+        property_type: normalizePropertyType(p.property_type),
+        bedrooms: parseIntMaybe(p.bedrooms),
+        bathrooms: parseIntMaybe(p.bathrooms),
+        toilets: parseIntMaybe(p.toilets),
+        floors: parseIntMaybe(p.floors),
+        declared_plot_size_sqm: p.declared_plot_size_sqm != null ? Number(p.declared_plot_size_sqm) : null,
+        built_up_area_sqm: p.built_up_area_sqm != null ? Number(p.built_up_area_sqm) : null,
+        cadastral_zone: p.cadastral_zone || undefined,
+        plot_number: p.plot_number || undefined,
+        lga_or_area_council: p.lga_or_area_council || undefined,
+        title_type: normalizeTitleType(p.title_type),
+        title_file_no: p.title_file_no || undefined,
+        title_holder_name: p.title_holder_name || undefined,
+        title_issued_date: p.title_issued_date || undefined,
+        title_issuing_authority: p.title_issuing_authority || undefined,
+        construction_status: normalizeConstructionStatus(p.construction_status),
+        condition: normalizeCondition(p.condition),
+        service_charge_ngn_per_year: p.service_charge_ngn_per_year != null ? Number(p.service_charge_ngn_per_year) : null,
+        propabridge_commission_pct: p.propabridge_commission_pct != null ? Number(p.propabridge_commission_pct) : undefined,
+        attribution_window_months:
+            p.attribution_window_months != null ? parseIntMaybe(p.attribution_window_months) : undefined,
+        selling_entity_type: normalizeSellingEntityType(p.selling_entity_type),
+        selling_entity_legal_name: p.selling_entity_legal_name || undefined,
+        cac_rc_number: p.cac_rc_number || undefined,
+        power_supply: normalizeSupply('power_supply', p.power_supply),
+        water_supply: normalizeSupply('water_supply', p.water_supply),
+        sewage: normalizeSupply('sewage', p.sewage),
+        road_access: normalizeSupply('road_access', p.road_access),
+        is_estate_unit: p.is_estate_unit === true || p.is_estate_unit === false ? p.is_estate_unit : undefined,
+        estate_name: p.estate_name || undefined,
+    };
+    return body;
+}
+
+/**
+ * Ensures a listing_verifications row exists for this property id (varchar/PB-prefixed ok).
+ * Used when legacy or repair flows left properties in-queue without a verification row.
+ */
+async function ensureVerificationRow(client, listingId) {
+    const lid = String(listingId).trim();
+    const { rows: existing } = await client.query(
+        `SELECT id FROM listing_verifications WHERE listing_id::text = $1`,
+        [lid]
+    );
+    if (existing.length > 0) return existing[0].id;
+
+    const { rows: props } = await client.query(
+        `SELECT * FROM properties WHERE id::text = $1`,
+        [lid]
+    );
+    if (props.length === 0) return null;
+
+    const p = props[0];
+    const body = bootstrapVerificationFieldsFromProperty(p);
+    const fields = pickFields(body);
+    fields.submitted_by_agency_id = p.agency_id || null;
+    if (!fields.submission_channel) fields.submission_channel = 'portal';
+    if (!fields.intent) fields.intent = 'for_sale';
+
+    try {
+        const row = await insertVerification(client, lid, fields);
+        return row.id;
+    } catch (e) {
+        if (e.code === '23505') {
+            const { rows: again } = await client.query(
+                `SELECT id FROM listing_verifications WHERE listing_id::text = $1`,
+                [lid]
+            );
+            if (again.length > 0) return again[0].id;
+        }
+        throw e;
+    }
+}
+
+module.exports = {
+    createSubmission,
+    runAnomalyChecks,
+    runGeospatialCheck,
+    ensureVerificationRow,
+};
