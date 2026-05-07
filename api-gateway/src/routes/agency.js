@@ -395,7 +395,7 @@ router.patch('/listings/:id', verifyAgencyToken, async (req, res) => {
         }
         const wasVerified = ownerCheck.rows[0].verification_status === 'verified';
 
-        // 1. Update the listings row (cosmetic + listing-side fields).
+        // 1. Update the properties row (cosmetic + listing-side fields).
         const sets = [];
         const values = [];
         let idx = 1;

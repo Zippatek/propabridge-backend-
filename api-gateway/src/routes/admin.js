@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const { Storage } = require('@google-cloud/storage');
 const { pool } = require('../config/database');
 const verification = require('../services/verification');
 
@@ -135,7 +136,7 @@ router.patch('/fraud-alerts/:alertId', verifyAdminRole, async (req, res) => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Listings management (read from the real listings table)
+// Listings management (canonical: `properties`)
 // ─────────────────────────────────────────────────────────────────────────────
 
 // GET /admin/listings — paginated list with optional search
@@ -535,6 +536,130 @@ router.patch('/mous/:id', verifyAdminRole, async (req, res) => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Orphan GCS objects under agency-listings/{agency_id}/…
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** @returns {Promise<boolean>} */
+async function bucketObjectUrlLinked(url) {
+    const { rows } = await pool.query(
+        `SELECT 1 FROM properties
+         WHERE cover_image_url = $1 OR images::text LIKE '%' || $1 || '%'
+         LIMIT 1`,
+        [url]
+    );
+    return rows.length > 0;
+}
+
+/** Normalize JSONB images column to URL strings */
+function imageUrlsFromRow(images) {
+    const arr = Array.isArray(images) ? images : [];
+    return arr.map((x) => (typeof x === 'string' ? x : x && x.url)).filter(Boolean);
+}
+
+// GET /admin/orphan-bucket-images — scan agency-listings/** not referenced on any property
+router.get('/orphan-bucket-images', verifyAdminRole, async (req, res) => {
+    const bucketName = process.env.GCS_BUCKET || 'propabridge-listings-us';
+    const prefix = 'agency-listings/';
+    const maxScan = Math.min(parseInt(req.query.max, 10) || 5000, 15000);
+
+    try {
+        const PUBLIC = `https://storage.googleapis.com/${bucketName}/`;
+        const storage = new Storage();
+        const bucket = storage.bucket(bucketName);
+        const [files] = await bucket.getFiles({ prefix });
+
+        const orphans = [];
+        let scanned = 0;
+        for (const f of files) {
+            if (f.name.endsWith('/')) continue;
+            const parts = f.name.split('/');
+            if (parts[0] !== 'agency-listings' || parts.length < 3) continue;
+            if (scanned >= maxScan) break;
+            scanned += 1;
+
+            const url = `${PUBLIC}${f.name}`;
+            const linked = await bucketObjectUrlLinked(url);
+            if (!linked) {
+                orphans.push({ url, path: f.name, agency_id: parts[1] });
+            }
+        }
+
+        res.json({ orphans, scanned, bucket: bucketName, max_scan: maxScan });
+    } catch (err) {
+        console.error('[orphan-bucket-images GET]', err);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+// POST /admin/orphan-bucket-images/attach — body: { path, propertyId }
+router.post('/orphan-bucket-images/attach', verifyAdminRole, express.json(), async (req, res) => {
+    const bucketName = process.env.GCS_BUCKET || 'propabridge-listings-us';
+    const PUBLIC = `https://storage.googleapis.com/${bucketName}/`;
+
+    const objectPath = req.body && req.body.path;
+    const propertyId = req.body && req.body.propertyId;
+    if (!objectPath || typeof objectPath !== 'string' || !propertyId) {
+        return res.status(400).json({ error: 'path and propertyId are required' });
+    }
+    if (!objectPath.startsWith('agency-listings/') || objectPath.includes('..')) {
+        return res.status(400).json({ error: 'Invalid path' });
+    }
+
+    const url = `${PUBLIC}${objectPath.replace(/^\/+/, '')}`;
+
+    try {
+        const { rows } = await pool.query(
+            `SELECT id::text AS id, images FROM properties
+             WHERE id::text = $1 OR property_id::text = $1
+             LIMIT 1`,
+            [String(propertyId)]
+        );
+        if (rows.length === 0) {
+            return res.status(404).json({ error: 'Property not found' });
+        }
+
+        const pid = rows[0].id;
+        const urls = imageUrlsFromRow(rows[0].images);
+        if (!urls.includes(url)) urls.push(url);
+
+        await pool.query(
+            `UPDATE properties
+             SET images = $1::jsonb,
+                 cover_image_url = COALESCE(cover_image_url, $2),
+                 updated_at = NOW()
+             WHERE id::text = $3`,
+            [JSON.stringify(urls), urls[0] || null, pid]
+        );
+
+        const { rows: existingPi } = await pool.query(
+            `SELECT 1 FROM property_images WHERE listing_id::text = $1 AND url = $2 LIMIT 1`,
+            [pid, url]
+        );
+        if (existingPi.length === 0) {
+            const { rows: hasCover } = await pool.query(
+                `SELECT 1 FROM property_images
+                 WHERE listing_id::text = $1 AND is_cover = TRUE LIMIT 1`,
+                [pid]
+            );
+            const { rows: countRows } = await pool.query(
+                `SELECT COUNT(*)::int AS n FROM property_images WHERE listing_id::text = $1`,
+                [pid]
+            );
+            await pool.query(
+                `INSERT INTO property_images (listing_id, url, sort_order, is_cover)
+                 VALUES ($1, $2, $3, $4)`,
+                [pid, url, countRows[0].n, hasCover.length === 0]
+            );
+        }
+
+        res.json({ ok: true, url, path: objectPath, propertyId: pid });
+    } catch (err) {
+        console.error('[orphan-bucket-images attach]', err);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
 // One-shot bucket image import
 // ─────────────────────────────────────────────────────────────────────────────
 // POST /admin/import-bucket-images
@@ -548,7 +673,6 @@ router.patch('/mous/:id', verifyAdminRole, async (req, res) => {
 //     isn't possible from the path alone).
 //
 // Idempotent — safe to re-run.
-const { Storage } = require('@google-cloud/storage');
 
 router.post('/import-bucket-images', verifyAdminRole, async (req, res) => {
     const bucketName = process.env.GCS_BUCKET || 'propabridge-listings-us';
@@ -627,7 +751,7 @@ router.post('/import-bucket-images', verifyAdminRole, async (req, res) => {
                 try {
                     const { rows: ins } = await pool.query(
                         `INSERT INTO property_images (listing_id, url, sort_order, is_cover)
-                         VALUES ($1::uuid, $2, $3, $4)
+                         VALUES ($1, $2, $3, $4)
                          RETURNING id, listing_id, url, sort_order, is_cover`,
                         [listingId, url, countRows[0].n, hasCover.length === 0]
                     );

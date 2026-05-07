@@ -1,6 +1,6 @@
 const { pool } = require('./src/config/database');
 
-pool.query('SELECT * FROM listings ORDER BY created_at ASC')
+pool.query('SELECT * FROM properties ORDER BY created_at ASC')
     .then(res => {
         const fs = require('fs');
         fs.writeFileSync('listings_dump.json', JSON.stringify(res.rows, null, 2));
