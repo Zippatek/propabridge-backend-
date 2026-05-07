@@ -50,8 +50,8 @@ if (hasCredentials && unixSocket) {
     pool = {
         query: (text, params) => {
             console.log(`[Mock DB] ${text.substring(0, 80)}`);
-            if (text.toLowerCase().includes('from listings')) {
-                // Return dummy listings for UI testing
+            if (text.toLowerCase().includes('from properties')) {
+                // Return dummy property rows for UI testing
                 return Promise.resolve({
                     rows: [
                         {
