@@ -1,8 +1,11 @@
+-- Enable PostGIS for geospatial queries
+CREATE EXTENSION IF NOT EXISTS postgis;
+
 -- Users Table
 CREATE TABLE IF NOT EXISTS users (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     firebase_uid VARCHAR UNIQUE NOT NULL,
-    email VARCHAR NOT NULL,
+    email VARCHAR UNIQUE NOT NULL,
     phone VARCHAR,
     role VARCHAR NOT NULL DEFAULT 'buyer' CHECK (role IN ('buyer', 'landlord', 'agent', 'admin')),
     first_name VARCHAR,
@@ -13,30 +16,55 @@ CREATE TABLE IF NOT EXISTS users (
     kyc_status VARCHAR CHECK (kyc_status IN ('pending', 'verified', 'rejected')),
     kyc_document JSONB,
     preferences JSONB,
+    status VARCHAR DEFAULT 'active' CHECK (status IN ('active', 'unsubscribed')),
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP
 );
 
 -- Listings Table
-CREATE TABLE IF NOT EXISTS listings (
+DROP TABLE IF EXISTS listings CASCADE;
+CREATE TABLE listings (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    title VARCHAR NOT NULL,
-    description TEXT NOT NULL,
-    price NUMERIC NOT NULL,
-    currency VARCHAR NOT NULL DEFAULT 'NGN' CHECK (currency IN ('NGN', 'USD')),
-    price_per_unit VARCHAR DEFAULT 'year' CHECK (price_per_unit IN ('year', 'month', 'day')),
-    property_type VARCHAR NOT NULL CHECK (property_type IN ('residential', 'apartment', 'commercial', 'land', 'office', 'warehouse')),
-    bedrooms INTEGER NOT NULL,
-    bathrooms INTEGER NOT NULL,
-    area NUMERIC,
-    location JSONB NOT NULL,
+    title VARCHAR,
+    slug VARCHAR,
+    property_id VARCHAR UNIQUE,
+    development VARCHAR,
+    category VARCHAR,
+    status VARCHAR,
+    price VARCHAR,
+    location VARCHAR,
+    neighbourhood VARCHAR,
+    city VARCHAR,
+    bedrooms VARCHAR,
+    bathrooms VARCHAR,
+    size_sqm VARCHAR,
+    plot_sqm VARCHAR,
+    parking VARCHAR,
+    floors VARCHAR,
+    year_built VARCHAR,
+    finishing VARCHAR,
+    bq VARCHAR,
+    balcony VARCHAR,
+    gatehouse VARCHAR,
+    layout VARCHAR,
+    estate_type VARCHAR,
+    estate_features VARCHAR,
+    power VARCHAR,
+    water VARCHAR,
+    payment VARCHAR,
+    zones VARCHAR,
+    total_built VARCHAR,
+    size_range VARCHAR,
+    unit_position VARCHAR,
+    transaction_type VARCHAR,
+    property_type VARCHAR,
+    agent VARCHAR,
+    verified BOOLEAN DEFAULT false,
+    featured BOOLEAN DEFAULT false,
+    description TEXT,
     images JSONB,
     amenities JSONB,
-    owner_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    owner_name VARCHAR,
-    owner_phone VARCHAR,
-    documents JSONB,
-    status VARCHAR NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'pending_review', 'approved', 'rejected', 'archived')),
+    owner_id UUID REFERENCES users(id) ON DELETE CASCADE,
     fraud_score NUMERIC,
     fraud_flags JSONB,
     views INTEGER DEFAULT 0,
@@ -46,25 +74,76 @@ CREATE TABLE IF NOT EXISTS listings (
     updated_at TIMESTAMP
 );
 
--- Leads Table
-CREATE TABLE IF NOT EXISTS leads (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    user_name VARCHAR,
-    user_email VARCHAR,
-    user_phone VARCHAR,
-    listing_id UUID NOT NULL REFERENCES listings(id) ON DELETE CASCADE,
-    listing_title VARCHAR,
-    listing_price NUMERIC,
-    source VARCHAR CHECK (source IN ('search','chatbot','direct','recommendation')),
-    intent VARCHAR CHECK (intent IN ('buy','rent','inquire')),
-    qualification_score NUMERIC,
-    status VARCHAR NOT NULL DEFAULT 'new' CHECK (status IN ('new','contacted','qualified','viewed','negotiating','closed','cold')),
-    assigned_agent_id UUID,
-    assigned_agent_name VARCHAR,
+-- Chat Sessions Table (AI agent conversation sessions)
+CREATE TABLE IF NOT EXISTS chat_sessions (
+    session_id VARCHAR PRIMARY KEY,
+    stage VARCHAR DEFAULT 'greeting',
+    message_count INTEGER DEFAULT 0,
+    lead_data JSONB,
+    properties_shown JSONB DEFAULT '[]',
+    appointment_id INTEGER,
+    session_summary TEXT,                        -- Auto-generated Gemini summary (populated every N turns)
+    expires_at TIMESTAMP,                        -- Optional hard expiry (future use)
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    last_active TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Migration: add columns if table already exists (idempotent)
+ALTER TABLE chat_sessions ADD COLUMN IF NOT EXISTS session_summary TEXT;
+ALTER TABLE chat_sessions ADD COLUMN IF NOT EXISTS expires_at TIMESTAMP;
+
+-- Chat History Table (individual messages per session)
+CREATE TABLE IF NOT EXISTS chat_history (
+    id SERIAL PRIMARY KEY,
+    session_id VARCHAR NOT NULL REFERENCES chat_sessions(session_id) ON DELETE CASCADE,
+    role VARCHAR NOT NULL CHECK (role IN ('user', 'model')),
+    content TEXT NOT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Leads Table (AI chat + web form leads — standalone, no user FK required)
+DROP TABLE IF EXISTS leads CASCADE;
+CREATE TABLE leads (
+    id VARCHAR PRIMARY KEY,
+    session_id VARCHAR,
+    name VARCHAR,
+    phone VARCHAR,
+    email VARCHAR,
+    budget VARCHAR,
+    intent VARCHAR DEFAULT 'unknown',
+    location_preference VARCHAR,
+    bedrooms VARCHAR,
+    urgency VARCHAR DEFAULT 'warm',
+    score INTEGER DEFAULT 0,
+    status VARCHAR DEFAULT 'new' CHECK (status IN ('new', 'contacted', 'viewing_scheduled', 'converted', 'dead')),
+    source VARCHAR DEFAULT 'chat',
+    property_interest JSONB DEFAULT '[]',
+    whatsapp_sent BOOLEAN DEFAULT false,
     notes TEXT,
-    interactions JSONB,
-    follow_up_scheduled TIMESTAMP,
+    last_whatsapp TIMESTAMP,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP
+);
+
+-- Appointments Table (property viewing bookings)
+CREATE TABLE IF NOT EXISTS appointments (
+    id SERIAL PRIMARY KEY,
+    lead_id VARCHAR,
+    lead_name VARCHAR NOT NULL,
+    lead_phone VARCHAR NOT NULL,
+    lead_email VARCHAR,
+    property_id VARCHAR,
+    property_title VARCHAR,
+    property_address VARCHAR,
+    date VARCHAR,
+    time VARCHAR,
+    agent_name VARCHAR,
+    agent_phone VARCHAR,
+    session_id VARCHAR,
+    calendar_event_id VARCHAR,
+    calendar_link VARCHAR,
+    status VARCHAR DEFAULT 'confirmed' CHECK (status IN ('pending', 'confirmed', 'completed', 'cancelled')),
+    reminders_sent JSONB DEFAULT '{}',
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP
 );
@@ -121,4 +200,13 @@ CREATE TABLE IF NOT EXISTS admin_fraud_alerts (
     notes TEXT,
     detected_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     resolved_at TIMESTAMP
+);
+
+-- Email Subscriptions Table
+CREATE TABLE IF NOT EXISTS subscriptions (
+    id SERIAL PRIMARY KEY,
+    email VARCHAR UNIQUE NOT NULL,
+    status VARCHAR DEFAULT 'active' CHECK (status IN ('active', 'unsubscribed')),
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP
 );

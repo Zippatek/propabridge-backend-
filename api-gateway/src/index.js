@@ -7,18 +7,27 @@ const hpp = require('hpp');
 require('dotenv').config();
 
 const { errorHandler } = require('./middleware/error');
+const { pruneExpiredSessions } = require('./services/db');
 const healthRoutes = require('./routes/health');
+
+const swaggerUi = require('swagger-ui-express');
+const YAML = require('yamljs');
+const path = require('path');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
+// Swagger UI Documentation
+const swaggerDocument = YAML.load(path.join(__dirname, '../../propabridge-openapi.yaml'));
+app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(swaggerDocument));
+
 // Security Middleware
-app.use(helmet());
+app.use(helmet({ contentSecurityPolicy: false }));
 app.use(cors());
 app.use(express.json());
 
-// Prevent XSS attacks
-app.use(xss());
+// Prevent XSS attacks (Temporarily disabled for Node 18+ compatibility with body-parser)
+// app.use(xss());
 
 // Prevent HTTP Param Pollution
 app.use(hpp());
@@ -38,17 +47,46 @@ const limiter = rateLimit({
 });
 app.use(limiter);
 
+// Request Logger
+app.use((req, res, next) => {
+  console.log(`[${new Date().toISOString()}] ${req.method} ${req.path}`);
+  next();
+});
+
 // Routes
 app.use('/health', healthRoutes);
-app.use('/test', require('./routes/test'));
-app.use('/auth', require('./routes/auth'));
+
+app.use('/ai', require('./routes/ai'));
+app.use('/leads', require('./routes/leads'));
+app.use('/api', require('./routes/api'));
+app.use('/scheduler', require('./routes/scheduler'));
+app.use('/notifications', require('./routes/notifications'));
 app.use('/admin', require('./routes/admin'));
 app.use('/listings', require('./routes/listings'));
 app.use('/upload', require('./routes/upload'));
 
-// Root endpoint
-app.get('/', (req, res) => {
-  res.json({ message: 'PropaBridge API Gateway is running' });
+
+// Serve static frontend for testing
+app.use(express.static(path.join(__dirname, '../public')));
+
+// API Status endpoint
+app.get('/api-status', (req, res) => {
+  res.json({
+    name: '🏠 Propabridge AI Agent API',
+    version: '2.0.0',
+    status: 'running',
+    ai: process.env.GEMINI_API_KEY ? 'Gemini connected' : 'Gemini key not set',
+    whatsapp: process.env.TWILIO_ACCOUNT_SID ? 'Twilio connected' : 'Twilio not configured',
+    endpoints: {
+      chat: 'POST /ai/chat',
+      session: 'GET /ai/session/:id',
+      listings: 'GET /listings',
+      leads: 'GET /leads',
+      scheduler: 'POST /scheduler/book',
+      notifications: 'POST /notifications/whatsapp',
+      docs: 'GET /api-docs',
+    },
+  });
 });
 
 const http = require('http');
@@ -63,4 +101,15 @@ app.use(errorHandler);
 
 server.listen(PORT, () => {
   console.log(`API Gateway with WebSockets running on port ${PORT}`);
+
+  // Hourly session pruning — removes sessions inactive beyond SESSION_TTL_HOURS (default: 72h)
+  const PRUNE_INTERVAL_MS = 60 * 60 * 1000; // every 1 hour
+  setInterval(async () => {
+    try {
+      await pruneExpiredSessions();
+    } catch (e) {
+      console.error('[Scheduler] Session pruning failed:', e.message);
+    }
+  }, PRUNE_INTERVAL_MS);
+  console.log(`[Scheduler] Session TTL pruning active (every 1h, TTL: ${process.env.SESSION_TTL_HOURS || 72}h)`);
 });

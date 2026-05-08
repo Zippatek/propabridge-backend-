@@ -1,5 +1,7 @@
-const { DataTypes } = require('sequelize');
-const { sequelize } = require('../config/database');
+const { Sequelize, DataTypes } = require('sequelize');
+
+// Create a local SQLite memory connection instead of importing the Mock DB
+const sequelize = new Sequelize('sqlite::memory:', { logging: false });
 
 const User = sequelize.define('User', {
     id: { type: DataTypes.UUID, defaultValue: DataTypes.UUIDV4, primaryKey: true },
@@ -10,10 +12,55 @@ const User = sequelize.define('User', {
 
 const Listing = sequelize.define('Listing', {
     id: { type: DataTypes.UUID, defaultValue: DataTypes.UUIDV4, primaryKey: true },
-    title: { type: DataTypes.STRING, allowNull: false },
+    title: { type: DataTypes.STRING },
+    slug: { type: DataTypes.STRING },
+    property_id: { type: DataTypes.STRING, unique: true },
+    development: { type: DataTypes.STRING },
+    category: { type: DataTypes.STRING },
+    status: { type: DataTypes.STRING },
+    price: { type: DataTypes.STRING },
+    location: { type: DataTypes.STRING },
+    neighbourhood: { type: DataTypes.STRING },
+    city: { type: DataTypes.STRING },
+    bedrooms: { type: DataTypes.STRING },
+    bathrooms: { type: DataTypes.STRING },
+    size_sqm: { type: DataTypes.STRING },
+    plot_sqm: { type: DataTypes.STRING },
+    parking: { type: DataTypes.STRING },
+    floors: { type: DataTypes.STRING },
+    year_built: { type: DataTypes.STRING },
+    finishing: { type: DataTypes.STRING },
+    bq: { type: DataTypes.STRING },
+    balcony: { type: DataTypes.STRING },
+    gatehouse: { type: DataTypes.STRING },
+    layout: { type: DataTypes.STRING },
+    estate_type: { type: DataTypes.STRING },
+    estate_features: { type: DataTypes.STRING },
+    power: { type: DataTypes.STRING },
+    water: { type: DataTypes.STRING },
+    payment: { type: DataTypes.STRING },
+    zones: { type: DataTypes.STRING },
+    total_built: { type: DataTypes.STRING },
+    size_range: { type: DataTypes.STRING },
+    unit_position: { type: DataTypes.STRING },
+    transaction_type: { type: DataTypes.STRING },
+    property_type: { type: DataTypes.STRING },
+    agent: { type: DataTypes.STRING },
+    verified: { type: DataTypes.BOOLEAN, defaultValue: false },
+    featured: { type: DataTypes.BOOLEAN, defaultValue: false },
     description: { type: DataTypes.TEXT },
-    price: { type: DataTypes.DECIMAL(10, 2) },
-    status: { type: DataTypes.STRING, defaultValue: 'active' }
+    images: { type: DataTypes.JSONB },
+    amenities: { type: DataTypes.JSONB },
+    fraud_score: { type: DataTypes.DECIMAL(10, 2) },
+    fraud_flags: { type: DataTypes.JSONB },
+    views: { type: DataTypes.INTEGER, defaultValue: 0 },
+    favorites: { type: DataTypes.INTEGER, defaultValue: 0 },
+    match_score: { type: DataTypes.DECIMAL(10, 2) }
+}, {
+    tableName: 'listings',
+    timestamps: true,
+    createdAt: 'created_at',
+    updatedAt: 'updated_at'
 });
 
 const Lead = sequelize.define('Lead', {
@@ -58,4 +105,4 @@ Lead.belongsTo(User);
 User.hasMany(Document);
 Document.belongsTo(User);
 
-module.exports = { User, Listing, Lead, Document, Alert, FraudLog, AuditLog };
+module.exports = { sequelize, User, Listing, Lead, Document, Alert, FraudLog, AuditLog };
