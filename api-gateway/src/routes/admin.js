@@ -239,6 +239,7 @@ router.get('/listings', verifyAdminRole, async (req, res) => {
                 l.featured,
                 l.verification_status,
                 l.year_built,
+                l.units_available,
                 l.created_at,
                 l.updated_at,
                 a.name AS agency_name,
@@ -268,6 +269,7 @@ router.patch('/listings/:id', verifyAdminRole, async (req, res) => {
         'title', 'price', 'listing_type', 'property_type',
         'featured', 'verification_status', 'city',
         'bedrooms', 'bathrooms', 'size_sqm', 'slug',
+        'units_available',
     ];
     const sets   = [];
     const values = [];

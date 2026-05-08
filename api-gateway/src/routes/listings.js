@@ -147,6 +147,7 @@ router.post('/', async (req, res) => {
                     title_issued_date, title_issuing_authority,
                     cadastral_zone, plot_number, polygon_geojson,
                     latitude, longitude, built_up_area_sqm, declared_plot_size_sqm,
+                    units_available,
                     created_at, updated_at
                  ) VALUES (
                     $1, $2, $3, $4,
@@ -164,6 +165,7 @@ router.post('/', async (req, res) => {
                     $40, $41,
                     $42, $43, $44,
                     $45, $46, $47, $48,
+                    $49,
                     NOW(), NOW()
                  ) RETURNING *`,
                 [
@@ -215,6 +217,7 @@ router.post('/', async (req, res) => {
                     num(b.longitude),
                     num(b.built_up_area_sqm),
                     num(b.declared_plot_size_sqm),
+                    b.units_available != null ? parseInt(b.units_available, 10) : null,
                 ]
             );
             const created = rows[0];
@@ -410,6 +413,7 @@ const ADMIN_PATCH_FIELDS = [
     'built_up_area_sqm', 'declared_plot_size_sqm',
     'agency_id',
     'summary',
+    'units_available',
 ];
 const ADMIN_PATCH_JSON_FIELDS = new Set(['amenities', 'images']);
 const ADMIN_PATCH_TEXT_ARRAY_FIELDS = new Set(['search_keywords']);
