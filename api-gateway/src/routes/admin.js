@@ -33,6 +33,48 @@ const verifyAdminRole = (req, res, next) => {
     next();
 };
 
+/** Upcoming / all appointments (agency + consumer scheduler rows), soonest first. */
+router.get('/appointments', verifyAdminRole, async (req, res) => {
+    try {
+        const rawLimit = parseInt(String(req.query.limit || '50'), 10);
+        const limit = Math.min(Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : 50, 500);
+        const { rows } = await pool.query(
+            `SELECT a.*, ag.name AS agency_name,
+                    CASE
+                        WHEN a.scheduled_at IS NOT NULL THEN a.scheduled_at
+                        WHEN a.date IS NOT NULL THEN
+                            TO_TIMESTAMP(
+                                (a.date)::text || ' ' || COALESCE(
+                                    regexp_replace(COALESCE(NULLIF(trim(a.time), ''), '10:00'), '\\s*(AM|PM)\\s*$', '', 'gi'),
+                                    '10:00'
+                                ),
+                                'YYYY-MM-DD HH24:MI'
+                            )
+                    END AS scheduled_for
+             FROM appointments a
+             LEFT JOIN agencies ag ON ag.id = a.agency_id
+             ORDER BY COALESCE(
+                 a.scheduled_at,
+                 CASE WHEN a.date IS NOT NULL AND (a.date)::text ~ '^\\d{4}-\\d{2}-\\d{2}$' THEN
+                     TO_TIMESTAMP(
+                         (a.date)::text || ' ' || COALESCE(
+                             regexp_replace(COALESCE(NULLIF(trim(a.time), ''), '10:00'), '\\s*(AM|PM)\\s*$', '', 'gi'),
+                             '10:00'
+                         ),
+                         'YYYY-MM-DD HH24:MI'
+                     )
+                 END,
+                 a.created_at
+             ) ASC NULLS LAST
+             LIMIT $1`,
+            [limit]
+        );
+        res.json({ success: true, count: rows.length, items: rows, data: rows });
+    } catch (error) {
+        res.status(500).json({ success: false, error: error.message });
+    }
+});
+
 // Route: GET /admin/users
 // Description: List all registered users (used by the admin dashboard Users page)
 router.get('/users', verifyAdminRole, async (req, res) => {
@@ -571,7 +613,39 @@ async function bucketObjectUrlLinked(url) {
          LIMIT 1`,
         [url]
     );
-    return rows.length > 0;
+    if (rows.length > 0) return true;
+    const { rows: pi } = await pool.query(
+        `SELECT 1 FROM property_images WHERE url = $1 LIMIT 1`,
+        [url]
+    );
+    return pi.length > 0;
+}
+
+/** Scan agency-listings/** ; orphans = objects not referenced on any property row or property_images.url */
+async function scanAgencyListingOrphans(maxScan) {
+    const bucketName = process.env.GCS_BUCKET || 'propabridge-listings-us';
+    const prefix = 'agency-listings/';
+    const PUBLIC = `https://storage.googleapis.com/${bucketName}/`;
+    const storage = new Storage();
+    const bucket = storage.bucket(bucketName);
+    const [files] = await bucket.getFiles({ prefix });
+
+    const orphans = [];
+    let scanned = 0;
+    for (const f of files) {
+        if (f.name.endsWith('/')) continue;
+        const parts = f.name.split('/');
+        if (parts[0] !== 'agency-listings' || parts.length < 3) continue;
+        if (scanned >= maxScan) break;
+        scanned += 1;
+
+        const url = `${PUBLIC}${f.name}`;
+        const linked = await bucketObjectUrlLinked(url);
+        if (!linked) {
+            orphans.push({ url, path: f.name, agency_id: parts[1] });
+        }
+    }
+    return { orphans, scanned, bucketName };
 }
 
 /** Normalize JSONB images column to URL strings */
@@ -582,35 +656,73 @@ function imageUrlsFromRow(images) {
 
 // GET /admin/orphan-bucket-images — scan agency-listings/** not referenced on any property
 router.get('/orphan-bucket-images', verifyAdminRole, async (req, res) => {
-    const bucketName = process.env.GCS_BUCKET || 'propabridge-listings-us';
-    const prefix = 'agency-listings/';
     const maxScan = Math.min(parseInt(req.query.max, 10) || 5000, 15000);
 
     try {
-        const PUBLIC = `https://storage.googleapis.com/${bucketName}/`;
-        const storage = new Storage();
-        const bucket = storage.bucket(bucketName);
-        const [files] = await bucket.getFiles({ prefix });
-
-        const orphans = [];
-        let scanned = 0;
-        for (const f of files) {
-            if (f.name.endsWith('/')) continue;
-            const parts = f.name.split('/');
-            if (parts[0] !== 'agency-listings' || parts.length < 3) continue;
-            if (scanned >= maxScan) break;
-            scanned += 1;
-
-            const url = `${PUBLIC}${f.name}`;
-            const linked = await bucketObjectUrlLinked(url);
-            if (!linked) {
-                orphans.push({ url, path: f.name, agency_id: parts[1] });
-            }
-        }
-
+        const { orphans, scanned, bucketName } = await scanAgencyListingOrphans(maxScan);
         res.json({ orphans, scanned, bucket: bucketName, max_scan: maxScan });
     } catch (err) {
         console.error('[orphan-bucket-images GET]', err);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+// POST /admin/orphan-bucket-images/delete — remove orphan GCS objects (same orphan logic as GET).
+// Requires confirm=DELETE_ORPHANS (query or body) unless dryRun is true.
+router.post('/orphan-bucket-images/delete', verifyAdminRole, express.json(), async (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const dryRun = Boolean(body.dryRun);
+    const maxScan = Math.min(
+        parseInt(body.max, 10) || parseInt(req.query.max, 10) || 5000,
+        15000
+    );
+    const confirm =
+        req.query.confirm === 'DELETE_ORPHANS' || body.confirm === 'DELETE_ORPHANS';
+
+    if (!dryRun && !confirm) {
+        return res.status(400).json({
+            error: 'Confirmation required for GCS delete',
+            hint: 'Pass confirm=DELETE_ORPHANS (query or body) or dryRun: true',
+        });
+    }
+
+    try {
+        const { orphans, scanned, bucketName } = await scanAgencyListingOrphans(maxScan);
+        const failed = [];
+
+        if (dryRun) {
+            return res.json({
+                deleted: 0,
+                failed: [],
+                dryRun: true,
+                scanned,
+                orphans_found: orphans.length,
+                bucket: bucketName,
+            });
+        }
+
+        const storage = new Storage();
+        const bucket = storage.bucket(bucketName);
+        let deleted = 0;
+        for (const o of orphans) {
+            try {
+                await bucket.file(o.path).delete();
+                deleted += 1;
+            } catch (e) {
+                failed.push({ path: o.path, error: e.message || String(e) });
+            }
+        }
+
+        res.json({
+            deleted,
+            failed,
+            dryRun: false,
+            scanned,
+            orphans_found: orphans.length,
+            bucket: bucketName,
+        });
+    } catch (err) {
+        console.error('[orphan-bucket-images delete]', err);
         res.status(500).json({ success: false, error: err.message });
     }
 });
