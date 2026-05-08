@@ -26,6 +26,7 @@ const rateLimit = require('express-rate-limit');
 const { v4: uuidv4 } = require('uuid');
 const { Storage } = require('@google-cloud/storage');
 const { pool } = require('../config/database');
+const { normalizeListingType } = require('../utils/normalizeListingType');
 const {
     createSession,
     revokeSession,
@@ -313,7 +314,7 @@ router.post('/listings', verifyAgencyToken, async (req, res) => {
             [
                 req.agency.agency_id,
                 b.title || null,
-                b.type || b.transaction_type || null,
+                normalizeListingType(b.type || b.transaction_type || null),
                 b.asking_price_ngn != null ? String(b.asking_price_ngn) : (b.price || null),
                 b.address_line || b.location || null,
                 b.neighborhood || b.neighbourhood || null,

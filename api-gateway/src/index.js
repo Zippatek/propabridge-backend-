@@ -83,6 +83,7 @@ app.use('/notifications', require('./routes/notifications'));
 app.use('/admin', require('./routes/admin'));
 app.use('/admin/property-audit', require('./routes/property-audit'));
 app.use('/listings', require('./routes/listings'));
+app.use('/properties', require('./routes/properties'));
 app.use('/upload', require('./routes/upload'));
 app.use('/agency', require('./routes/agency'));
 app.use('/blogs', require('./routes/blogs'));

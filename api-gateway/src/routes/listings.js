@@ -125,6 +125,7 @@ const { emitFraudAlert } = require('../utils/socket');
 const { getProperties, getProperty } = require('../services/db');
 const { parseSearchQuery } = require('../services/gemini');
 const vertex = require('../services/vertex');
+const { normalizeListingType } = require('../utils/normalizeListingType');
 
 /**
  * GET /listings - List all verified listings with optional filters
@@ -292,7 +293,7 @@ router.post('/', async (req, res) => {
                     description || null,
                     price != null ? String(price) : (b.asking_price_ngn != null ? String(b.asking_price_ngn) : null),
                     property_type,
-                    b.listing_type || b.transaction_type || null,
+                    normalizeListingType(b.listing_type || b.transaction_type),
                     b.intent || null,
                     str(bedrooms),
                     str(bathrooms),
@@ -544,7 +545,7 @@ router.patch('/:id', express.json(), requireAdmin, async (req, res) => {
     for (const k of ADMIN_PATCH_FIELDS) {
         if (b[k] !== undefined) {
             sets.push(`${k} = $${i++}`);
-            values.push(b[k]);
+            values.push(k === 'listing_type' ? normalizeListingType(b[k]) : b[k]);
         }
     }
     for (const k of ADMIN_PATCH_JSON_FIELDS) {
