@@ -6,6 +6,8 @@
   "scripts": {
     "start": "node src/index.js",
     "db:init": "node src/db/init.js",
+    "db:migrate": "node src/db/migrate.js",
+    "agency:onboard": "node src/db/onboard-agency.js",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "keywords": [],
@@ -13,8 +15,10 @@
   "license": "ISC",
   "type": "commonjs",
   "dependencies": {
+    "@google-cloud/storage": "^7.19.0",
     "@google/generative-ai": "^0.24.1",
     "axios": "^1.13.6",
+    "bcryptjs": "^3.0.3",
     "cors": "^2.8.6",
     "dotenv": "^17.3.1",
     "express": "^5.2.1",
@@ -30,7 +34,7 @@
     "pg-mem": "^3.0.14",
     "socket.io": "^4.8.3",
     "swagger-ui-express": "^5.0.1",
-    "uuid": "^13.0.0",
+    "uuid": "^9.0.1",
     "xss-clean": "^0.1.4",
     "yamljs": "^0.3.0"
   }

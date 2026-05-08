@@ -124,9 +124,9 @@ router.post('/property-submit', async (req, res) => {
             notes: `Submitted property: ${data.title}. Location: ${data.location || 'N/A'}`
         });
 
-        // 2. Insert into listings table with 'pending_review' status
+        // 2. Insert into properties (canonical) with 'pending_review' status
         const query = `
-            INSERT INTO listings 
+            INSERT INTO properties 
             (property_id, title, description, price, location, bedrooms, bathrooms, status, transaction_type, created_at)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
         `;

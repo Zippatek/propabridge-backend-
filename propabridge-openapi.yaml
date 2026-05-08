@@ -2540,6 +2540,66 @@ paths:
               schema:
                 $ref: '#/components/schemas/NotFound'
 
+# ============ BLOG ENDPOINTS ============
+  /blogs:
+    get:
+      operationId: listBlogs
+      tags: [Blogs]
+      summary: List blogs [PUBLIC]
+      parameters:
+        - in: query
+          name: limit
+          schema: { type: integer, default: 50 }
+      responses:
+        '200':
+          description: Blogs list retrieved
+    post:
+      operationId: createBlog
+      tags: [Blogs]
+      summary: Create blog [ADMIN]
+      responses:
+        '201':
+          description: Blog created
+  /blogs/{slug}:
+    get:
+      operationId: getBlog
+      tags: [Blogs]
+      summary: Get blog by slug or id [PUBLIC]
+      parameters:
+        - in: path
+          name: slug
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Blog retrieved
+        '404':
+          description: Not found
+    patch:
+      operationId: updateBlog
+      tags: [Blogs]
+      summary: Update blog [ADMIN]
+      parameters:
+        - in: path
+          name: slug
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Blog updated
+    delete:
+      operationId: deleteBlog
+      tags: [Blogs]
+      summary: Delete blog [ADMIN]
+      parameters:
+        - in: path
+          name: slug
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Blog deleted
+
 # ============ ADMIN ENDPOINTS ============
   /admin/fraud-alerts:
     get:

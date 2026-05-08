@@ -1,17 +1,97 @@
 const express = require('express');
 const router = express.Router();
+const { Storage } = require('@google-cloud/storage');
 const { pool } = require('../config/database');
+const verification = require('../services/verification');
 
-// Simple mock middleware to strictly allow only admins for now
-const verifyAdminRole = async (req, res, next) => {
-    // In a production scenario, we'd replace this with a JWT or session check.
-    // For this restructure, we assume the admin front-end passes a valid header.
+/** Accepts property id (including PB- prefixed) or listing_verifications.id UUID in the URL. */
+async function resolveListingIdForVerificationParam(db, rawParam) {
+    const id = rawParam == null ? '' : String(rawParam).trim();
+    if (!id) return null;
+    const { rows: byProp } = await db.query(
+        `SELECT id::text AS id FROM properties WHERE id::text = $1`,
+        [id]
+    );
+    if (byProp.length > 0) return byProp[0].id;
+    const { rows: byVer } = await db.query(
+        `SELECT listing_id::text AS listing_id FROM listing_verifications WHERE id::text = $1`,
+        [id]
+    );
+    if (byVer.length > 0 && byVer[0].listing_id) return String(byVer[0].listing_id);
+    return null;
+}
+
+// Admin auth — token read from ADMIN_BACKEND_TOKEN env var.
+// Falls back to 'supersecret-admin-token' so the service still works locally without a .env.
+const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
+
+const verifyAdminRole = (req, res, next) => {
     const adminToken = req.headers['x-admin-token'];
-    if (adminToken !== 'supersecret-admin-token') {
+    if (!adminToken || adminToken !== ADMIN_TOKEN) {
         return res.status(403).json({ success: false, message: 'Forbidden. Admin role required.' });
     }
     next();
 };
+
+/** Upcoming / all appointments (agency + consumer scheduler rows), soonest first. */
+router.get('/appointments', verifyAdminRole, async (req, res) => {
+    try {
+        const rawLimit = parseInt(String(req.query.limit || '50'), 10);
+        const limit = Math.min(Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : 50, 500);
+        const { rows } = await pool.query(
+            `SELECT a.*, ag.name AS agency_name,
+                    CASE
+                        WHEN a.scheduled_at IS NOT NULL THEN a.scheduled_at
+                        WHEN a.date IS NOT NULL THEN
+                            TO_TIMESTAMP(
+                                (a.date)::text || ' ' || COALESCE(
+                                    regexp_replace(COALESCE(NULLIF(trim(a.time), ''), '10:00'), '\\s*(AM|PM)\\s*$', '', 'gi'),
+                                    '10:00'
+                                ),
+                                'YYYY-MM-DD HH24:MI'
+                            )
+                    END AS scheduled_for
+             FROM appointments a
+             LEFT JOIN agencies ag ON ag.id = a.agency_id
+             ORDER BY COALESCE(
+                 a.scheduled_at,
+                 CASE WHEN a.date IS NOT NULL AND (a.date)::text ~ '^\\d{4}-\\d{2}-\\d{2}$' THEN
+                     TO_TIMESTAMP(
+                         (a.date)::text || ' ' || COALESCE(
+                             regexp_replace(COALESCE(NULLIF(trim(a.time), ''), '10:00'), '\\s*(AM|PM)\\s*$', '', 'gi'),
+                             '10:00'
+                         ),
+                         'YYYY-MM-DD HH24:MI'
+                     )
+                 END,
+                 a.created_at
+             ) ASC NULLS LAST
+             LIMIT $1`,
+            [limit]
+        );
+        res.json({ success: true, count: rows.length, items: rows, data: rows });
+    } catch (error) {
+        res.status(500).json({ success: false, error: error.message });
+    }
+});
+
+// Route: GET /admin/users
+// Description: List all registered users (used by the admin dashboard Users page)
+router.get('/users', verifyAdminRole, async (req, res) => {
+    try {
+        const limit = parseInt(req.query.limit) || 100;
+        const query = `
+            SELECT id, first_name, last_name, email, phone, role, kyc_status, created_at
+            FROM users
+            ORDER BY created_at DESC
+            LIMIT $1
+        `;
+        const result = await pool.query(query, [limit]);
+        res.json({ success: true, count: result.rowCount, data: result.rows });
+    } catch (error) {
+        res.status(500).json({ success: false, error: error.message });
+    }
+});
 
 // Route: GET /admin/kyc/pending
 // Description: Fetches all users currently sitting in the manual review queue
@@ -34,13 +114,15 @@ router.get('/kyc/pending', verifyAdminRole, async (req, res) => {
 // Description: Manually approve or reject a pending KYC document
 router.post('/users/:userId/kyc/review', verifyAdminRole, async (req, res) => {
     const { userId } = req.params;
-    const { action, notes } = req.body; // action: 'approve' or 'reject'
+    // Accept both 'decision' (dashboard) and legacy 'action' field
+    const decision = req.body.decision || req.body.action;
+    const notes = req.body.reason || req.body.notes;
 
-    if (!action || !['approve', 'reject'].includes(action)) {
-        return res.status(400).json({ success: false, message: "Action must be 'approve' or 'reject'" });
+    if (!decision || !['approved', 'rejected', 'approve', 'reject'].includes(decision)) {
+        return res.status(400).json({ success: false, message: "decision must be 'approved' or 'rejected'" });
     }
 
-    const newStatus = action === 'approve' ? 'verified' : 'rejected';
+    const newStatus = (decision === 'approved' || decision === 'approve') ? 'verified' : 'rejected';
 
     try {
         const updateResult = await pool.query(`
@@ -56,7 +138,7 @@ router.post('/users/:userId/kyc/review', verifyAdminRole, async (req, res) => {
 
         res.json({
             success: true,
-            message: `User KYC ${action}d successfully.`,
+            message: `User KYC ${newStatus} successfully.`,
             user: updateResult.rows[0]
         });
     } catch (error) {
@@ -109,6 +191,724 @@ router.patch('/fraud-alerts/:alertId', verifyAdminRole, async (req, res) => {
         });
     } catch (error) {
         res.status(500).json({ success: false, error: error.message });
+    }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Listings management (canonical: `properties`)
+// ─────────────────────────────────────────────────────────────────────────────
+
+// GET /admin/listings — paginated list with optional search
+router.get('/listings', verifyAdminRole, async (req, res) => {
+    try {
+        const limit  = Math.min(parseInt(req.query.limit)  || 50, 200);
+        const offset = parseInt(req.query.offset) || 0;
+        const q      = req.query.q ? `%${req.query.q}%` : null;
+        const status = req.query.status || null; // verified | submitted | rejected | draft
+
+        const conditions = [];
+        const params     = [];
+        let   idx        = 1;
+
+        if (q) {
+            conditions.push(`(l.title ILIKE $${idx} OR l.city ILIKE $${idx})`);
+            params.push(q); idx++;
+        }
+        if (status) {
+            conditions.push(`l.verification_status = $${idx}`);
+            params.push(status); idx++;
+        }
+
+        const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+        params.push(limit, offset);
+
+        const { rows } = await pool.query(
+            `SELECT
+                l.id::text AS id,
+                l.title,
+                l.slug,
+                l.city,
+                l.listing_type,
+                l.property_type,
+                l.bedrooms,
+                l.bathrooms,
+                l.size_sqm,
+                l.price,
+                l.previous_price,
+                l.cover_image_url,
+                l.featured,
+                l.verification_status,
+                l.year_built,
+                l.units_available,
+                l.created_at,
+                l.updated_at,
+                a.name AS agency_name,
+                a.id   AS agency_id
+             FROM properties l
+             LEFT JOIN agencies a ON a.id = l.agency_id
+             ${where}
+             ORDER BY l.created_at DESC
+             LIMIT $${idx} OFFSET $${idx + 1}`,
+            params
+        );
+
+        const { rows: countRows } = await pool.query(
+            `SELECT COUNT(*) FROM properties l ${where}`,
+            params.slice(0, -2)
+        );
+
+        res.json({ items: rows, total: parseInt(countRows[0].count) });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// PATCH /admin/listings/:id — edit editable fields
+router.patch('/listings/:id', verifyAdminRole, async (req, res) => {
+    const allowed = [
+        'title', 'price', 'listing_type', 'property_type',
+        'featured', 'verification_status', 'city',
+        'bedrooms', 'bathrooms', 'size_sqm', 'slug',
+        'units_available',
+    ];
+    const sets   = [];
+    const values = [];
+    let   i      = 1;
+
+    for (const k of allowed) {
+        if (req.body[k] !== undefined) {
+            sets.push(`${k} = $${i++}`);
+            values.push(req.body[k]);
+        }
+    }
+    if (sets.length === 0) return res.status(400).json({ error: 'No fields to update' });
+    sets.push('updated_at = NOW()');
+    values.push(req.params.id);
+
+    try {
+        const { rows } = await pool.query(
+            `UPDATE properties SET ${sets.join(', ')}
+             WHERE id::text = $${i}
+             RETURNING id::text AS id, title, price, listing_type, property_type,
+                       featured, verification_status, updated_at`,
+            values
+        );
+        if (rows.length === 0) return res.status(404).json({ error: 'Listing not found' });
+        res.json(rows[0]);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Verification queue
+// ─────────────────────────────────────────────────────────────────────────────
+// One inbox. Each row is a listing waiting for a decision. The reviewer sees
+// the count of open blocks at a glance — that is the only number that matters
+// before opening a row.
+
+router.get('/verifications', verifyAdminRole, async (req, res) => {
+    try {
+        const status = req.query.status || 'submitted,in_review,needs_info';
+        const statuses = status.split(',').map((s) => s.trim()).filter(Boolean);
+        const limit = Math.min(parseInt(req.query.limit) || 100, 500);
+
+        const { rows } = await pool.query(
+            `SELECT
+                l.id              AS listing_id,
+                l.title,
+                l.city,
+                l.verification_status,
+                l.created_at,
+                a.name            AS agency_name,
+                lv.id             AS verification_id,
+                lv.cadastral_zone,
+                lv.plot_number,
+                lv.title_file_no,
+                lv.asking_price_ngn,
+                COUNT(vf.id) FILTER (WHERE vf.state = 'open' AND vf.severity = 'block') AS open_blocks,
+                COUNT(vf.id) FILTER (WHERE vf.state = 'open' AND vf.severity = 'flag')  AS open_flags
+             FROM properties l
+             LEFT JOIN agencies a ON a.id::text = l.agency_id::text
+             LEFT JOIN listing_verifications lv ON lv.listing_id::text = l.id::text
+             LEFT JOIN verification_findings vf ON vf.verification_id::text = lv.id::text
+             WHERE l.verification_status = ANY($1::varchar[])
+             GROUP BY l.id, a.name, lv.id
+             ORDER BY l.created_at DESC
+             LIMIT $2`,
+            [statuses, limit]
+        );
+        res.json({ items: rows });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// Full detail for one listing — verification record, all findings, all docs.
+router.get('/verifications/:listingId', verifyAdminRole, async (req, res) => {
+    try {
+        const listingId = await resolveListingIdForVerificationParam(pool, req.params.listingId);
+        if (!listingId) return res.status(404).json({ error: 'Property not found' });
+
+        const { rows: lrows } = await pool.query(
+            `SELECT l.*, a.name AS agency_name
+             FROM properties l LEFT JOIN agencies a ON a.id = l.agency_id
+             WHERE l.id::text = $1`,
+            [listingId]
+        );
+        if (lrows.length === 0) return res.status(404).json({ error: 'Property not found' });
+
+        const { rows: vrows } = await pool.query(
+            `SELECT * FROM listing_verifications WHERE listing_id::text = $1`,
+            [listingId]
+        );
+        const verificationRow = vrows[0] || null;
+
+        let findings = [];
+        let documents = [];
+        if (verificationRow) {
+            const fr = await pool.query(
+                `SELECT * FROM verification_findings WHERE verification_id = $1
+                 ORDER BY severity DESC, created_at DESC`,
+                [verificationRow.id]
+            );
+            findings = fr.rows;
+            const dr = await pool.query(
+                `SELECT * FROM verification_documents WHERE verification_id = $1
+                 ORDER BY section, created_at`,
+                [verificationRow.id]
+            );
+            documents = dr.rows;
+        }
+
+        res.json({ listing: lrows[0], verification: verificationRow, findings, documents });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// Run the §10 geospatial cross-check (U-Net + Sentinel-2). Returns the model
+// output and writes findings. If the model isn't deployed, returns
+// {status:'unavailable'} — by design, never fabricated.
+router.post('/verifications/:listingId/geospatial-recheck', verifyAdminRole, async (req, res) => {
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        const listingId = await resolveListingIdForVerificationParam(client, req.params.listingId);
+        if (!listingId) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ error: 'Property not found' });
+        }
+        const verificationId = await verification.ensureVerificationRow(client, listingId);
+        if (!verificationId) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ error: 'Property not found' });
+        }
+        const result = await verification.runGeospatialCheck(client, verificationId);
+        await client.query('COMMIT');
+        res.json(result);
+    } catch (err) {
+        await client.query('ROLLBACK');
+        res.status(500).json({ error: err.message });
+    } finally {
+        client.release();
+    }
+});
+
+// Re-run anomaly checks for a listing (e.g. after the agency edits fields).
+router.post('/verifications/:listingId/recheck', verifyAdminRole, async (req, res) => {
+    try {
+        const listingId = await resolveListingIdForVerificationParam(pool, req.params.listingId);
+        if (!listingId) return res.status(404).json({ error: 'Property not found' });
+
+        const verificationId = await verification.ensureVerificationRow(pool, listingId);
+        if (!verificationId) return res.status(404).json({ error: 'Property not found' });
+
+        const findings = await verification.runAnomalyChecks(pool, verificationId);
+        res.json({ findings });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// Resolve a single finding. Reviewer says either 'resolved' (the issue was
+// fixed) or 'waived' (we accept the risk; mandatory note).
+router.patch('/findings/:findingId', verifyAdminRole, async (req, res) => {
+    const { state, note } = req.body || {};
+    if (!['resolved', 'waived', 'acknowledged'].includes(state)) {
+        return res.status(400).json({ error: "state must be one of 'resolved','waived','acknowledged'" });
+    }
+    if (state === 'waived' && !note) {
+        return res.status(400).json({ error: 'A note is required when waiving a finding.' });
+    }
+    try {
+        const { rows } = await pool.query(
+            `UPDATE verification_findings
+             SET state = $1, resolution_note = $2, resolved_at = NOW()
+             WHERE id = $3
+             RETURNING *`,
+            [state, note || null, req.params.findingId]
+        );
+        if (rows.length === 0) return res.status(404).json({ error: 'Finding not found' });
+        res.json(rows[0]);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// The decision endpoint. The single function that flips a listing from
+// 'submitted' to 'verified' (or 'rejected'). Refuses to verify while any
+// 'block' finding is still open — the rule lives here, not in the UI.
+router.post('/verifications/:listingId/decision', verifyAdminRole, async (req, res) => {
+    const { decision, reason, reviewer_user_id } = req.body || {};
+    if (!['verified', 'rejected', 'needs_info'].includes(decision)) {
+        return res.status(400).json({ error: "decision must be 'verified','rejected', or 'needs_info'" });
+    }
+
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+
+        const listingId = await resolveListingIdForVerificationParam(client, req.params.listingId);
+        if (!listingId) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ error: 'Property not found' });
+        }
+
+        const verificationId = await verification.ensureVerificationRow(client, listingId);
+        if (!verificationId) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ error: 'Property not found' });
+        }
+
+        if (decision === 'verified') {
+            const { rows: blocks } = await client.query(
+                `SELECT id, code, message FROM verification_findings
+                 WHERE verification_id = $1 AND state = 'open' AND severity = 'block'`,
+                [verificationId]
+            );
+            if (blocks.length > 0) {
+                await client.query('ROLLBACK');
+                return res.status(409).json({
+                    error: 'Cannot verify — open block-severity findings remain. Resolve or waive them first.',
+                    open_blocks: blocks,
+                });
+            }
+            await client.query(
+                `UPDATE listing_verifications
+                 SET verified_by_user_id = $1, verified_at = NOW(), updated_at = NOW()
+                 WHERE id = $2`,
+                [reviewer_user_id || null, verificationId]
+            );
+        } else if (decision === 'rejected') {
+            await client.query(
+                `UPDATE listing_verifications SET rejection_reason = $1, updated_at = NOW()
+                 WHERE id = $2`,
+                [reason || null, verificationId]
+            );
+        }
+
+        const { rows: lrows } = await client.query(
+            `UPDATE properties SET verification_status = $1, updated_at = NOW()
+             WHERE id::text = $2
+             RETURNING id, title, verification_status`,
+            [decision, listingId]
+        );
+
+        await client.query('COMMIT');
+        res.json({ listing: lrows[0] });
+    } catch (err) {
+        await client.query('ROLLBACK');
+        res.status(500).json({ error: err.message });
+    } finally {
+        client.release();
+    }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// MoU records (admin-side)
+// ─────────────────────────────────────────────────────────────────────────────
+
+router.get('/mous', verifyAdminRole, async (req, res) => {
+    try {
+        const { rows } = await pool.query(
+            `SELECT m.*, a.name AS agency_name
+             FROM mou_records m JOIN agencies a ON a.id = m.agency_id
+             ORDER BY m.created_at DESC`
+        );
+        res.json({ items: rows });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.post('/mous', verifyAdminRole, async (req, res) => {
+    const b = req.body || {};
+    if (!b.agency_id || !b.counterparty_legal_name || !b.effective_date) {
+        return res.status(400).json({ error: 'agency_id, counterparty_legal_name, and effective_date are required.' });
+    }
+    try {
+        const { rows } = await pool.query(
+            `INSERT INTO mou_records (
+                agency_id, counterparty_legal_name, counterparty_cac_rc_number,
+                commission_pct, attribution_window_months, payout_proportional,
+                indemnity_clause, effective_date, expiry_date, status,
+                document_url, counter_signed_at, notes
+             ) VALUES ($1,$2,$3,
+                       COALESCE($4,5.0), COALESCE($5,12), COALESCE($6,TRUE),
+                       COALESCE($7,TRUE), $8, $9, COALESCE($10,'draft'),
+                       $11, $12, $13)
+             RETURNING *`,
+            [
+                b.agency_id, b.counterparty_legal_name, b.counterparty_cac_rc_number || null,
+                b.commission_pct, b.attribution_window_months, b.payout_proportional,
+                b.indemnity_clause, b.effective_date, b.expiry_date || null, b.status,
+                b.document_url || null, b.counter_signed_at || null, b.notes || null,
+            ]
+        );
+        res.status(201).json(rows[0]);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.patch('/mous/:id', verifyAdminRole, async (req, res) => {
+    const allowed = [
+        'counterparty_legal_name', 'counterparty_cac_rc_number',
+        'commission_pct', 'attribution_window_months', 'payout_proportional',
+        'indemnity_clause', 'expiry_date', 'status',
+        'document_url', 'counter_signed_at', 'notes',
+    ];
+    const sets = [];
+    const values = [];
+    let i = 1;
+    for (const k of allowed) {
+        if (req.body[k] !== undefined) {
+            sets.push(`${k} = $${i++}`);
+            values.push(req.body[k]);
+        }
+    }
+    if (sets.length === 0) return res.status(400).json({ error: 'No fields to update' });
+    sets.push('updated_at = NOW()');
+    values.push(req.params.id);
+    try {
+        const { rows } = await pool.query(
+            `UPDATE mou_records SET ${sets.join(', ')} WHERE id = $${i} RETURNING *`,
+            values
+        );
+        if (rows.length === 0) return res.status(404).json({ error: 'MoU not found' });
+        res.json(rows[0]);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Orphan GCS objects under agency-listings/{agency_id}/…
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** @returns {Promise<boolean>} */
+async function bucketObjectUrlLinked(url) {
+    const { rows } = await pool.query(
+        `SELECT 1 FROM properties
+         WHERE cover_image_url = $1 OR images::text LIKE '%' || $1 || '%'
+         LIMIT 1`,
+        [url]
+    );
+    if (rows.length > 0) return true;
+    const { rows: pi } = await pool.query(
+        `SELECT 1 FROM property_images WHERE url = $1 LIMIT 1`,
+        [url]
+    );
+    return pi.length > 0;
+}
+
+/** Scan agency-listings/** ; orphans = objects not referenced on any property row or property_images.url */
+async function scanAgencyListingOrphans(maxScan) {
+    const bucketName = process.env.GCS_BUCKET || 'propabridge-listings-us';
+    const prefix = 'agency-listings/';
+    const PUBLIC = `https://storage.googleapis.com/${bucketName}/`;
+    const storage = new Storage();
+    const bucket = storage.bucket(bucketName);
+    const [files] = await bucket.getFiles({ prefix });
+
+    const orphans = [];
+    let scanned = 0;
+    for (const f of files) {
+        if (f.name.endsWith('/')) continue;
+        const parts = f.name.split('/');
+        if (parts[0] !== 'agency-listings' || parts.length < 3) continue;
+        if (scanned >= maxScan) break;
+        scanned += 1;
+
+        const url = `${PUBLIC}${f.name}`;
+        const linked = await bucketObjectUrlLinked(url);
+        if (!linked) {
+            orphans.push({ url, path: f.name, agency_id: parts[1] });
+        }
+    }
+    return { orphans, scanned, bucketName };
+}
+
+/** Normalize JSONB images column to URL strings */
+function imageUrlsFromRow(images) {
+    const arr = Array.isArray(images) ? images : [];
+    return arr.map((x) => (typeof x === 'string' ? x : x && x.url)).filter(Boolean);
+}
+
+// GET /admin/orphan-bucket-images — scan agency-listings/** not referenced on any property
+router.get('/orphan-bucket-images', verifyAdminRole, async (req, res) => {
+    const maxScan = Math.min(parseInt(req.query.max, 10) || 5000, 15000);
+
+    try {
+        const { orphans, scanned, bucketName } = await scanAgencyListingOrphans(maxScan);
+        res.json({ orphans, scanned, bucket: bucketName, max_scan: maxScan });
+    } catch (err) {
+        console.error('[orphan-bucket-images GET]', err);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+// POST /admin/orphan-bucket-images/delete — remove orphan GCS objects (same orphan logic as GET).
+// Requires confirm=DELETE_ORPHANS (query or body) unless dryRun is true.
+router.post('/orphan-bucket-images/delete', verifyAdminRole, express.json(), async (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const dryRun = Boolean(body.dryRun);
+    const maxScan = Math.min(
+        parseInt(body.max, 10) || parseInt(req.query.max, 10) || 5000,
+        15000
+    );
+    const confirm =
+        req.query.confirm === 'DELETE_ORPHANS' || body.confirm === 'DELETE_ORPHANS';
+
+    if (!dryRun && !confirm) {
+        return res.status(400).json({
+            error: 'Confirmation required for GCS delete',
+            hint: 'Pass confirm=DELETE_ORPHANS (query or body) or dryRun: true',
+        });
+    }
+
+    try {
+        const { orphans, scanned, bucketName } = await scanAgencyListingOrphans(maxScan);
+        const failed = [];
+
+        if (dryRun) {
+            return res.json({
+                deleted: 0,
+                failed: [],
+                dryRun: true,
+                scanned,
+                orphans_found: orphans.length,
+                bucket: bucketName,
+            });
+        }
+
+        const storage = new Storage();
+        const bucket = storage.bucket(bucketName);
+        let deleted = 0;
+        for (const o of orphans) {
+            try {
+                await bucket.file(o.path).delete();
+                deleted += 1;
+            } catch (e) {
+                failed.push({ path: o.path, error: e.message || String(e) });
+            }
+        }
+
+        res.json({
+            deleted,
+            failed,
+            dryRun: false,
+            scanned,
+            orphans_found: orphans.length,
+            bucket: bucketName,
+        });
+    } catch (err) {
+        console.error('[orphan-bucket-images delete]', err);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+// POST /admin/orphan-bucket-images/attach — body: { path, propertyId }
+router.post('/orphan-bucket-images/attach', verifyAdminRole, express.json(), async (req, res) => {
+    const bucketName = process.env.GCS_BUCKET || 'propabridge-listings-us';
+    const PUBLIC = `https://storage.googleapis.com/${bucketName}/`;
+
+    const objectPath = req.body && req.body.path;
+    const propertyId = req.body && req.body.propertyId;
+    if (!objectPath || typeof objectPath !== 'string' || !propertyId) {
+        return res.status(400).json({ error: 'path and propertyId are required' });
+    }
+    if (!objectPath.startsWith('agency-listings/') || objectPath.includes('..')) {
+        return res.status(400).json({ error: 'Invalid path' });
+    }
+
+    const url = `${PUBLIC}${objectPath.replace(/^\/+/, '')}`;
+
+    try {
+        const { rows } = await pool.query(
+            `SELECT id::text AS id, images FROM properties
+             WHERE id::text = $1 OR property_id::text = $1
+             LIMIT 1`,
+            [String(propertyId)]
+        );
+        if (rows.length === 0) {
+            return res.status(404).json({ error: 'Property not found' });
+        }
+
+        const pid = rows[0].id;
+        const urls = imageUrlsFromRow(rows[0].images);
+        if (!urls.includes(url)) urls.push(url);
+
+        await pool.query(
+            `UPDATE properties
+             SET images = $1::jsonb,
+                 cover_image_url = COALESCE(cover_image_url, $2),
+                 updated_at = NOW()
+             WHERE id::text = $3`,
+            [JSON.stringify(urls), urls[0] || null, pid]
+        );
+
+        const { rows: existingPi } = await pool.query(
+            `SELECT 1 FROM property_images WHERE listing_id::text = $1 AND url = $2 LIMIT 1`,
+            [pid, url]
+        );
+        if (existingPi.length === 0) {
+            const { rows: hasCover } = await pool.query(
+                `SELECT 1 FROM property_images
+                 WHERE listing_id::text = $1 AND is_cover = TRUE LIMIT 1`,
+                [pid]
+            );
+            const { rows: countRows } = await pool.query(
+                `SELECT COUNT(*)::int AS n FROM property_images WHERE listing_id::text = $1`,
+                [pid]
+            );
+            await pool.query(
+                `INSERT INTO property_images (listing_id, url, sort_order, is_cover)
+                 VALUES ($1, $2, $3, $4)`,
+                [pid, url, countRows[0].n, hasCover.length === 0]
+            );
+        }
+
+        res.json({ ok: true, url, path: objectPath, propertyId: pid });
+    } catch (err) {
+        console.error('[orphan-bucket-images attach]', err);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// One-shot bucket image import
+// ─────────────────────────────────────────────────────────────────────────────
+// POST /admin/import-bucket-images
+//
+// Walks gs://propabridge-listings-us/{admin-listings,agency-listings}/** and:
+//   - if the URL is already referenced by a properties row (in images JSONB
+//     or cover_image_url), counts it as already_linked and ensures a
+//     property_images row exists.
+//   - otherwise reports it as orphaned (the bucket layout doesn't encode
+//     listing_id in the path, only agency_id, so per-listing attribution
+//     isn't possible from the path alone).
+//
+// Idempotent — safe to re-run.
+
+router.post('/import-bucket-images', verifyAdminRole, async (req, res) => {
+    const bucketName = process.env.GCS_BUCKET || 'propabridge-listings-us';
+    const prefixes   = ['admin-listings/', 'agency-listings/'];
+    const PUBLIC     = `https://storage.googleapis.com/${bucketName}/`;
+
+    const stats = {
+        total_objects: 0,
+        already_linked: 0,
+        newly_inserted: 0,
+        skipped_duplicate_image_row: 0,
+        orphaned: 0,
+    };
+    const orphans     = [];
+    const sample_rows = [];
+
+    try {
+        const storage = new Storage();
+        const bucket  = storage.bucket(bucketName);
+
+        for (const prefix of prefixes) {
+            const [files] = await bucket.getFiles({ prefix });
+            for (const f of files) {
+                if (f.name.endsWith('/')) continue;
+                stats.total_objects += 1;
+                const url = `${PUBLIC}${f.name}`;
+
+                // Try to find a properties row that already references this URL.
+                // Match against images JSONB (array of strings or objects with
+                // .url) and cover_image_url. id::text keeps INTEGER + UUID
+                // deployments both happy.
+                const { rows: matches } = await pool.query(
+                    `SELECT id::text AS id, agency_id
+                     FROM properties
+                     WHERE cover_image_url = $1
+                        OR images::text LIKE '%' || $1 || '%'
+                     LIMIT 1`,
+                    [url]
+                );
+
+                if (matches.length === 0) {
+                    stats.orphaned += 1;
+                    if (orphans.length < 25) orphans.push(url);
+                    continue;
+                }
+
+                stats.already_linked += 1;
+                const listingId = matches[0].id;
+
+                // Make sure property_images has a row too. UNIQUE on (listing_id,url)
+                // would be ideal but isn't declared, so we check first.
+                const { rows: existing } = await pool.query(
+                    `SELECT 1 FROM property_images
+                     WHERE listing_id::text = $1 AND url = $2 LIMIT 1`,
+                    [listingId, url]
+                );
+                if (existing.length > 0) {
+                    stats.skipped_duplicate_image_row += 1;
+                    continue;
+                }
+
+                // Determine if this is the cover (first image for the listing).
+                const { rows: hasCover } = await pool.query(
+                    `SELECT 1 FROM property_images
+                     WHERE listing_id::text = $1 AND is_cover = TRUE LIMIT 1`,
+                    [listingId]
+                );
+                const { rows: countRows } = await pool.query(
+                    `SELECT COUNT(*)::int AS n FROM property_images WHERE listing_id::text = $1`,
+                    [listingId]
+                );
+
+                // property_images.listing_id is UUID. If properties.id is INTEGER
+                // we can't insert an integer into a UUID column — guard and skip.
+                let inserted = null;
+                try {
+                    const { rows: ins } = await pool.query(
+                        `INSERT INTO property_images (listing_id, url, sort_order, is_cover)
+                         VALUES ($1, $2, $3, $4)
+                         RETURNING id, listing_id, url, sort_order, is_cover`,
+                        [listingId, url, countRows[0].n, hasCover.length === 0]
+                    );
+                    inserted = ins[0];
+                    stats.newly_inserted += 1;
+                    if (sample_rows.length < 5) sample_rows.push(inserted);
+                } catch (e) {
+                    // Most likely 22P02 invalid input syntax for type uuid — the
+                    // matched row's id isn't a UUID. Count it as still-linked
+                    // (the URL is on the properties row already) and move on.
+                    stats.skipped_duplicate_image_row += 1;
+                }
+            }
+        }
+
+        res.json({ success: true, bucket: bucketName, stats, sample_rows, orphans });
+    } catch (err) {
+        console.error('[import-bucket-images]', err);
+        res.status(500).json({ success: false, error: err.message });
     }
 });
 

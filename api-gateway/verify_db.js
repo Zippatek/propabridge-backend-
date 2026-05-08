@@ -5,7 +5,7 @@ async function check() {
     try {
         console.log('Connecting to database...');
         const client = await pool.connect();
-        const res = await client.query('SELECT property_id, title FROM listings;');
+        const res = await client.query('SELECT property_id, title FROM properties;');
         console.log(`\n=== Verification Results ===`);
         console.log(`Total properties currently in the database: ${res.rowCount}`);
         console.log(`\nProperty List:`);

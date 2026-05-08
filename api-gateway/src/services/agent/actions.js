@@ -145,10 +145,21 @@ async function dispatchActions({ actions, dataExtracted, session, sessionId, pro
                     // Send WhatsApp welcome + hot lead alert if score is high
                     if (leadData.phone) {
                         try {
-                            await sendWhatsApp(
-                                leadData.phone,
-                                templates.leadWelcome(leadData.name, leadData.location_preference, leadData.budget)
-                            );
+                            // Pick the right welcome template based on intent/property_type
+                            const intent = (leadData.intent || leadData.property_type || '').toLowerCase();
+                            let welcomeMsg;
+                            if (['commercial', 'office', 'shop', 'warehouse', 'retail'].some(k => intent.includes(k))) {
+                                welcomeMsg = templates.leadWelcomeCommercial(leadData.name, leadData.location_preference, leadData.budget);
+                            } else if (['land', 'plot'].some(k => intent.includes(k))) {
+                                welcomeMsg = templates.leadWelcomeLand(leadData.name, leadData.location_preference, leadData.budget);
+                            } else if (['shortlet', 'short_let', 'rental', 'rent', 'for_rent'].some(k => intent.includes(k))) {
+                                welcomeMsg = templates.leadWelcomeRental(leadData.name, leadData.location_preference, leadData.budget);
+                            } else if (['off_plan', 'offplan', 'off-plan'].some(k => intent.includes(k))) {
+                                welcomeMsg = templates.leadWelcomeOffPlan(leadData.name, leadData.location_preference, leadData.budget);
+                            } else {
+                                welcomeMsg = templates.leadWelcome(leadData.name, leadData.location_preference, leadData.budget);
+                            }
+                            await sendWhatsApp(leadData.phone, welcomeMsg);
                             await updateLead(leadData.id, { whatsapp_sent: true });
                             results.whatsappSent = true;
 

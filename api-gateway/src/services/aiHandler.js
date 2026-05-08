@@ -131,7 +131,7 @@ const processClientChat = async (sessionId, clientId, userMessage) => {
             // (Again, Function Calling would be cleaner, but this simulates the concept)
             const safeUserMessage = userMessage ? String(userMessage).toLowerCase() : "";
             if (String(aiMessage).toLowerCase().includes('budget') || safeUserMessage.includes('million') || safeUserMessage.includes('2m')) {
-                const listingsResult = await pool.query('SELECT title, price, location FROM listings LIMIT 2');
+                const listingsResult = await pool.query('SELECT title, price, address as location FROM properties LIMIT 2');
                 suggestedListings = listingsResult.rows;
 
                 if (suggestedListings.length > 0) {

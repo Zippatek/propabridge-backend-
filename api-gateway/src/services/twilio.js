@@ -50,7 +50,7 @@ async function sendWhatsApp(phone, message) {
 
     return await twilioClient.messages.create({
         body: message,
-        from: process.env.TWILIO_WHATSAPP_NUMBER || 'whatsapp:+14155238886',
+        from: process.env.TWILIO_WHATSAPP_FROM || 'whatsapp:+2348055551300',
         to: `whatsapp:${to}`,
     });
 }
@@ -73,6 +73,20 @@ async function sendSMS(phone, message) {
     });
 }
 
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+
+/**
+ * Returns the right emoji and noun for a property based on its type.
+ * Fixes the bug where commercial/land listings were labelled as "home".
+ */
+function propertyTypeLabel(propertyType) {
+    const t = (propertyType || '').toLowerCase();
+    if (['land', 'plot', 'plots'].includes(t)) return { icon: '🌍', noun: 'land parcel' };
+    if (['commercial', 'office', 'shop', 'warehouse', 'retail'].includes(t)) return { icon: '🏢', noun: 'commercial property' };
+    if (['villa', 'penthouse'].includes(t)) return { icon: '🏡', noun: t };
+    return { icon: '🏠', noun: 'property' };
+}
+
 // ─── Message Templates ────────────────────────────────────────────────────────
 const templates = {
 
@@ -91,17 +105,138 @@ I'll send your shortlist shortly. Browse now:
 — Propa, your AI property guide
 `.trim(),
 
-    newPropertyMatch: (name, property) => `
-Hi ${name} 🏠
+    // ── leadWelcomeCommercial — used when intent is commercial/land/investment
+    leadWelcomeCommercial: (name, location, budget) => `
+Hi ${name || 'there'} 👋
+
+Thanks for reaching out on *Propabridge*!
+
+I'm sourcing verified *commercial & investment properties*${location ? ` in *${location}*` : ''}${budget ? ` within *${budget}*` : ''} for you right now.
+
+✅ All listings are fraud-checked and title-verified.
+
+I'll send your options shortly. Explore now:
+🔗 propabridge.com/commercial
+
+— Propa, Propabridge Commercial Desk
+`.trim(),
+
+    // ── leadWelcomeLand — used when intent is land purchase
+    leadWelcomeLand: (name, location, budget) => `
+Hi ${name || 'there'} 👋
+
+Thanks for contacting *Propabridge*!
+
+I'm putting together verified *land & plot listings*${location ? ` in *${location}*` : ''}${budget ? ` within *${budget}*` : ''} for you.
+
+✅ Title documents verified. Survey plans confirmed.
+
+Your shortlist is on its way. Explore now:
+🔗 propabridge.com/land
+
+— Propa, your AI property guide
+`.trim(),
+
+    // ── leadWelcomeRental — used when intent is short-let or rental
+    leadWelcomeRental: (name, location, budget) => `
+Hi ${name || 'there'} 👋
+
+Thanks for reaching out on *Propabridge*!
+
+I'm finding the best *rental & short-let options*${location ? ` in *${location}*` : ''}${budget ? ` within *${budget}*` : ''} for you.
+
+✅ Every landlord is verified. No agency scams.
+
+I'll send your matches shortly.
+🔗 propabridge.com
+
+— Propa, your AI property guide
+`.trim(),
+
+    // ── leadWelcomeOffPlan — used when intent is off-plan / new development
+    leadWelcomeOffPlan: (name, location, budget) => `
+Hi ${name || 'there'} 👋
+
+Thanks for your interest in *Propabridge*!
+
+I'm compiling *off-plan & new development opportunities*${location ? ` in *${location}*` : ''}${budget ? ` within *${budget}*` : ''} for you.
+
+✅ Developers verified. Milestone payment plans confirmed.
+
+Your tailored list is coming. Explore now:
+🔗 propabridge.com/off-plan
+
+— Propa, your AI property guide
+`.trim(),
+
+    newPropertyMatch: (name, property) => {
+        const { icon, noun } = propertyTypeLabel(property.property_type);
+        const bedsLine = property.bedrooms && !['land', 'commercial'].includes((property.property_type || '').toLowerCase())
+            ? `🛏 ${property.bedrooms} bedrooms | ` : '';
+        return `
+Hi ${name} ${icon}
 
 *New match just listed!*
 
 *${property.title}*
 💰 ${property.price}
-📍 ${property.neighbourhood || property.neighborhood}, Abuja
-🛏 ${property.bedrooms} bedrooms | ✅ Verified
+📍 ${property.neighbourhood || property.neighborhood}, ${property.city || 'Nigeria'}
+${bedsLine}✅ Verified ${noun}
 
 Interested? Reply *VIEW* to book a visit or *MORE* for full details.
+
+— Propabridge
+`.trim();
+    },
+
+    // ── newCommercialMatch — dedicated template for commercial property alerts
+    newCommercialMatch: (name, property) => `
+Hi ${name} 🏢
+
+*New commercial listing — just in!*
+
+*${property.title}*
+💰 ${property.price}
+📍 ${property.neighbourhood || property.neighborhood}, ${property.city || 'Nigeria'}
+📐 ${property.size_sqm ? `${property.size_sqm} sqm | ` : ''}✅ Title Verified
+
+Perfect for offices, retail, or investment.
+
+Reply *VIEW* to arrange an inspection or *DETAILS* for the full spec sheet.
+
+— Propabridge Commercial
+`.trim(),
+
+    // ── newLandMatch — dedicated template for land/plot alerts
+    newLandMatch: (name, property) => `
+Hi ${name} 🌍
+
+*New land listing — just listed!*
+
+*${property.title}*
+💰 ${property.price}
+📍 ${property.neighbourhood || property.neighborhood}, ${property.city || 'Nigeria'}
+📐 ${property.size_sqm ? `${property.size_sqm} sqm | ` : ''}✅ Title Verified
+
+Secure your plot before it sells. Reply *VIEW* to arrange a site visit.
+
+— Propabridge
+`.trim(),
+
+    // ── newOffPlanMatch — dedicated template for off-plan property alerts
+    newOffPlanMatch: (name, property) => `
+Hi ${name} 🏗️
+
+*New off-plan opportunity!*
+
+*${property.title}*
+💰 From ${property.price}
+📍 ${property.neighbourhood || property.neighborhood}, ${property.city || 'Nigeria'}
+📅 ${property.construction_status || 'Under construction'} | ✅ Developer Verified
+
+Flexible payment plans available.
+
+Reply *VIEW* for a detailed brochure or *CALL* to speak with an advisor.
 
 — Propabridge
 `.trim(),

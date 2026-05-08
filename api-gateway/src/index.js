@@ -8,18 +8,29 @@ require('dotenv').config();
 
 const { errorHandler } = require('./middleware/error');
 const { pruneExpiredSessions } = require('./services/db');
+const { pruneExpiredSessions: pruneAgencySessions } = require('./services/agency-auth');
 const healthRoutes = require('./routes/health');
+const logger = require('./utils/logger');
 
 const swaggerUi = require('swagger-ui-express');
 const YAML = require('yamljs');
 const path = require('path');
 
 const app = express();
+
+// Trust ONE hop of proxy (Cloud Run's frontend). 'true' would let any
+// caller spoof X-Forwarded-For and bypass the rate limiter. A specific
+// numeric value (1 = first hop only) is the safe form on Cloud Run.
+app.set('trust proxy', 1);
 const PORT = process.env.PORT || 3000;
 
 // Swagger UI Documentation
-const swaggerDocument = YAML.load(path.join(__dirname, '../../propabridge-openapi.yaml'));
-app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(swaggerDocument));
+try {
+  const swaggerDocument = YAML.load(path.join(__dirname, '../../propabridge-openapi.yaml'));
+  app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(swaggerDocument));
+} catch (e) {
+  console.warn('⚠️ Swagger documentation not found or failed to load. /api-docs will be unavailable.');
+}
 
 // Security Middleware
 app.use(helmet({ contentSecurityPolicy: false }));
@@ -43,27 +54,40 @@ app.use((req, res, next) => {
 // Rate Limiting
 const limiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 100 // limit each IP to 100 requests per windowMs
+  max: 100, // limit each IP to 100 requests per windowMs
+  validate: { xForwardedForHeader: false, trustProxy: false },
+  trustProxy: 1, // Match app.set('trust proxy', 1) — trust one hop (Cloud Run)
 });
 app.use(limiter);
 
 // Request Logger
 app.use((req, res, next) => {
-  console.log(`[${new Date().toISOString()}] ${req.method} ${req.path}`);
+  logger.info(`${req.method} ${req.path}`, {
+    method: req.method,
+    path: req.path,
+    ip: req.ip,
+    userAgent: req.get('user-agent')
+  });
   next();
 });
 
 // Routes
 app.use('/health', healthRoutes);
 
+app.use('/auth', require('./routes/auth'));
 app.use('/ai', require('./routes/ai'));
 app.use('/leads', require('./routes/leads'));
 app.use('/api', require('./routes/api'));
 app.use('/scheduler', require('./routes/scheduler'));
 app.use('/notifications', require('./routes/notifications'));
 app.use('/admin', require('./routes/admin'));
+app.use('/admin/property-audit', require('./routes/property-audit'));
 app.use('/listings', require('./routes/listings'));
 app.use('/upload', require('./routes/upload'));
+app.use('/agency', require('./routes/agency'));
+app.use('/blogs', require('./routes/blogs'));
+app.use('/neighborhoods', require('./routes/neighborhoods'));
+app.use('/newsletter', require('./routes/newsletter'));
 
 
 // Serve static frontend for testing
@@ -99,8 +123,28 @@ initSocket(server);
 // Global Error Handler
 app.use(errorHandler);
 
-server.listen(PORT, () => {
-  console.log(`API Gateway with WebSockets running on port ${PORT}`);
+server.listen(PORT, async () => {
+  logger.info(`API Gateway with WebSockets running on port ${PORT}`, { port: PORT });
+
+  // Boot-time idempotent migrations (tracked in schema_migrations).
+  try {
+    const { runStartupMigrations, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns, ensurePropertyTextMetadataAndAuditTables } = require('./db/auto-migrate');
+    try {
+      const r = await runStartupMigrations();
+      if (r.applied > 0) {
+        console.log(`[Startup] Applied ${r.applied} migration(s), ${r.skipped} already applied.`);
+      } else {
+        console.log(`[Startup] All ${r.skipped} migration(s) already applied.`);
+      }
+    } catch (e) {
+      console.error('[Startup] Migration failed (non-fatal, continuing):', e.message);
+    }
+    await ensureAppointmentsUpdatedAtColumn();
+    await ensureAppointmentSchedulingColumns();
+    await ensurePropertyTextMetadataAndAuditTables();
+  } catch (e) {
+    console.error('[Startup] appointments.updated_at safeguard failed:', e.message);
+  }
 
   // Hourly session pruning — removes sessions inactive beyond SESSION_TTL_HOURS (default: 72h)
   const PRUNE_INTERVAL_MS = 60 * 60 * 1000; // every 1 hour
@@ -108,8 +152,40 @@ server.listen(PORT, () => {
     try {
       await pruneExpiredSessions();
     } catch (e) {
-      console.error('[Scheduler] Session pruning failed:', e.message);
+      logger.error(`[Scheduler] Session pruning failed: ${e.message}`, { error: e.stack });
+    }
+    try {
+      const n = await pruneAgencySessions();
+      if (n > 0) console.log(`[Scheduler] Pruned ${n} expired agency sessions`);
+    } catch (e) {
+      console.error('[Scheduler] Agency session pruning failed:', e.message);
     }
   }, PRUNE_INTERVAL_MS);
-  console.log(`[Scheduler] Session TTL pruning active (every 1h, TTL: ${process.env.SESSION_TTL_HOURS || 72}h)`);
+  logger.info(`[Scheduler] Session TTL pruning active (every 1h, TTL: ${process.env.SESSION_TTL_HOURS || 72}h)`);
 });
+
+// Graceful Shutdown
+const gracefulShutdown = async (signal) => {
+  logger.warn(`${signal} received. Starting graceful shutdown...`);
+  
+  // Close HTTP server
+  server.close(() => {
+    logger.info('HTTP server closed.');
+    
+    // Close Database pool
+    const { closePool } = require('./config/database');
+    closePool().then(() => {
+      logger.info('Graceful shutdown complete.');
+      process.exit(0);
+    });
+  });
+
+  // Force shutdown after 10 seconds if graceful shutdown fails
+  setTimeout(() => {
+    logger.error('Could not close connections in time, forcefully shutting down');
+    process.exit(1);
+  }, 10000);
+};
+
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
