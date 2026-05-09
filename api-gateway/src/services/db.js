@@ -273,19 +273,19 @@ async function getProperties(filters = {}) {
         values.push(filters.status.toLowerCase());
     }
     if (filters.bedrooms) {
-        conditions.push(`bedrooms LIKE $${idx++}`);
-        values.push(`%${filters.bedrooms}%`);
+        conditions.push(`bedrooms = $${idx++}`);
+        values.push(parseInt(filters.bedrooms));
     }
     if (filters.bathrooms) {
-        conditions.push(`bathrooms LIKE $${idx++}`);
-        values.push(`%${filters.bathrooms}%`);
+        conditions.push(`bathrooms = $${idx++}`);
+        values.push(parseInt(filters.bathrooms));
     }
     if (filters.min_price) {
-        conditions.push(`CAST(REPLACE(REPLACE(price::text, '₦', ''), ',', '') AS NUMERIC) >= $${idx++}`);
+        conditions.push(`price >= $${idx++}`);
         values.push(filters.min_price);
     }
     if (filters.max_price) {
-        conditions.push(`CAST(REPLACE(REPLACE(price::text, '₦', ''), ',', '') AS NUMERIC) <= $${idx++}`);
+        conditions.push(`price <= $${idx++}`);
         values.push(filters.max_price);
     }
     if (filters.neighbourhood) {
