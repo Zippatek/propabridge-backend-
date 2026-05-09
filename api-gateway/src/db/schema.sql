@@ -5,7 +5,7 @@ CREATE EXTENSION IF NOT EXISTS postgis;
 CREATE TABLE IF NOT EXISTS users (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     firebase_uid VARCHAR UNIQUE NOT NULL,
-    email VARCHAR NOT NULL,
+    email VARCHAR UNIQUE NOT NULL,
     phone VARCHAR,
     role VARCHAR NOT NULL DEFAULT 'buyer' CHECK (role IN ('buyer', 'landlord', 'agent', 'admin')),
     first_name VARCHAR,
@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS users (
     kyc_status VARCHAR CHECK (kyc_status IN ('pending', 'verified', 'rejected')),
     kyc_document JSONB,
     preferences JSONB,
+    status VARCHAR DEFAULT 'active' CHECK (status IN ('active', 'unsubscribed')),
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP
 );
@@ -209,4 +210,3 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP
 );
-

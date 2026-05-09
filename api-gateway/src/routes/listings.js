@@ -4,10 +4,10 @@ const multer = require('multer');
 const { v4: uuidv4 } = require('uuid');
 const { Storage } = require('@google-cloud/storage');
 const { pool } = require('../config/database');
-const { emitFraudAlert } = require('../utils/socket');
 const { getProperties, getProperty } = require('../services/db');
 const { parseSearchQuery } = require('../services/gemini');
 const vertex = require('../services/vertex');
+const { normalizeListingType } = require('../utils/normalizeListingType');
 
 /**
  * GET /listings - List all verified listings with optional filters
@@ -147,6 +147,7 @@ router.post('/', async (req, res) => {
                     title_issued_date, title_issuing_authority,
                     cadastral_zone, plot_number, polygon_geojson,
                     latitude, longitude, built_up_area_sqm, declared_plot_size_sqm,
+                    units_available,
                     created_at, updated_at
                  ) VALUES (
                     $1, $2, $3, $4,
@@ -164,6 +165,7 @@ router.post('/', async (req, res) => {
                     $40, $41,
                     $42, $43, $44,
                     $45, $46, $47, $48,
+                    $49,
                     NOW(), NOW()
                  ) RETURNING *`,
                 [
@@ -173,7 +175,7 @@ router.post('/', async (req, res) => {
                     description || null,
                     price != null ? String(price) : (b.asking_price_ngn != null ? String(b.asking_price_ngn) : null),
                     property_type,
-                    b.listing_type || b.transaction_type || null,
+                    normalizeListingType(b.listing_type || b.transaction_type),
                     b.intent || null,
                     str(bedrooms),
                     str(bathrooms),
@@ -215,6 +217,7 @@ router.post('/', async (req, res) => {
                     num(b.longitude),
                     num(b.built_up_area_sqm),
                     num(b.declared_plot_size_sqm),
+                    b.units_available != null ? parseInt(b.units_available, 10) : null,
                 ]
             );
             const created = rows[0];
@@ -410,6 +413,7 @@ const ADMIN_PATCH_FIELDS = [
     'built_up_area_sqm', 'declared_plot_size_sqm',
     'agency_id',
     'summary',
+    'units_available',
 ];
 const ADMIN_PATCH_JSON_FIELDS = new Set(['amenities', 'images']);
 const ADMIN_PATCH_TEXT_ARRAY_FIELDS = new Set(['search_keywords']);
@@ -423,7 +427,7 @@ router.patch('/:id', express.json(), requireAdmin, async (req, res) => {
     for (const k of ADMIN_PATCH_FIELDS) {
         if (b[k] !== undefined) {
             sets.push(`${k} = $${i++}`);
-            values.push(b[k]);
+            values.push(k === 'listing_type' ? normalizeListingType(b[k]) : b[k]);
         }
     }
     for (const k of ADMIN_PATCH_JSON_FIELDS) {

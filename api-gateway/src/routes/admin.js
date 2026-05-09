@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const { Storage } = require('@google-cloud/storage');
 const { pool } = require('../config/database');
+const { normalizeListingType } = require('../utils/normalizeListingType');
 const verification = require('../services/verification');
 
 /** Accepts property id (including PB- prefixed) or listing_verifications.id UUID in the URL. */
@@ -239,6 +240,7 @@ router.get('/listings', verifyAdminRole, async (req, res) => {
                 l.featured,
                 l.verification_status,
                 l.year_built,
+                l.units_available,
                 l.created_at,
                 l.updated_at,
                 a.name AS agency_name,
@@ -268,6 +270,7 @@ router.patch('/listings/:id', verifyAdminRole, async (req, res) => {
         'title', 'price', 'listing_type', 'property_type',
         'featured', 'verification_status', 'city',
         'bedrooms', 'bathrooms', 'size_sqm', 'slug',
+        'units_available',
     ];
     const sets   = [];
     const values = [];
@@ -276,7 +279,7 @@ router.patch('/listings/:id', verifyAdminRole, async (req, res) => {
     for (const k of allowed) {
         if (req.body[k] !== undefined) {
             sets.push(`${k} = $${i++}`);
-            values.push(req.body[k]);
+            values.push(k === 'listing_type' ? normalizeListingType(req.body[k]) : req.body[k]);
         }
     }
     if (sets.length === 0) return res.status(400).json({ error: 'No fields to update' });
@@ -907,6 +910,35 @@ router.post('/import-bucket-images', verifyAdminRole, async (req, res) => {
     } catch (err) {
         console.error('[import-bucket-images]', err);
         res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+/**
+ * POST /admin/properties/:id/embed
+ * Legacy path from older dashboards (/api/admin/be/admin/properties/…/embed).
+ * Same behavior as POST /properties/:id/embed — no-op until embeddings ship.
+ */
+router.post('/properties/:id/embed', verifyAdminRole, async (req, res) => {
+    try {
+        const id = req.params.id == null ? '' : String(req.params.id).trim();
+        if (!id) return res.status(400).json({ success: false, error: 'Property id required' });
+
+        const { rows } = await pool.query(
+            `SELECT id FROM properties WHERE id::text = $1 LIMIT 1`,
+            [id],
+        );
+        if (rows.length === 0) {
+            return res.status(404).json({ success: false, error: 'Listing not found' });
+        }
+
+        return res.status(200).json({
+            success: true,
+            message: 'Embedding refresh acknowledged (vector index not configured).',
+            skipped: true,
+        });
+    } catch (err) {
+        console.error('[POST /admin/properties/:id/embed]', err);
+        return res.status(500).json({ success: false, error: err.message });
     }
 });
 

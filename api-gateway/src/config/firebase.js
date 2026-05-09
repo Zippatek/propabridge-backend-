@@ -33,4 +33,3 @@ if (serviceAccount.projectId) {
 }
 
 module.exports = { admin, auth, db, storage };
-

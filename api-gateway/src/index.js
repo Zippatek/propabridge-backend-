@@ -55,6 +55,7 @@ app.use((req, res, next) => {
 const limiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
   max: 100, // limit each IP to 100 requests per windowMs
+  validate: { xForwardedForHeader: false, trustProxy: false },
 });
 app.use(limiter);
 
@@ -81,6 +82,7 @@ app.use('/notifications', require('./routes/notifications'));
 app.use('/admin', require('./routes/admin'));
 app.use('/admin/property-audit', require('./routes/property-audit'));
 app.use('/listings', require('./routes/listings'));
+app.use('/properties', require('./routes/properties'));
 app.use('/upload', require('./routes/upload'));
 app.use('/agency', require('./routes/agency'));
 app.use('/blogs', require('./routes/blogs'));
