@@ -6,6 +6,8 @@
  *   GET  /admin/property-audit?limit=200          → live scan, returns issues
  *   POST /admin/property-audit/dispatch           → run + persist into property_audits
  *   GET  /admin/property-audit/results?...        → read recent audits from table
+ *   POST /admin/property-audit/autofix            → Claude infer gaps, optional PATCH + audit refresh
+ *   POST /admin/property-audit/autofix-batch      → same for up to N recent audited rows
  *
  * Findings come from two layers:
  *
@@ -21,6 +23,7 @@
 const express = require('express');
 const router = express.Router();
 const { pool } = require('../config/database');
+const { normalizeListingType } = require('../utils/normalizeListingType');
 
 const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
 function verifyAdminRole(req, res, next) {
@@ -234,6 +237,420 @@ async function runScan(limit, { useAi = true } = {}) {
     return { items, scanned: props.length, flagged: items.length };
 }
 
+// ─── AI auto-fill (deterministic whitelist, no verification_status) ──────────
+//
+// Developers: before extending, read recent `git log` on api-gateway and match
+// patterns in this file + `routes/listings.js` admin PATCH. Do not invent new
+// auth or ad-hoc Anthropic wiring.
+
+const AUTOFIX_FIELDS = [
+    'city', 'property_type', 'listing_type', 'description', 'summary', 'search_keywords', 'slug',
+];
+const AUTOFIX_FIELD_SET = new Set(AUTOFIX_FIELDS);
+
+const AI_AUTOFIX_SYSTEM = `You infer MISSING or weak text metadata for one Nigerian real-estate listing row.
+You will receive JSON: { "row": { ... }, "targetFields": string[] }.
+
+ABSOLUTE RULES:
+- Output ONLY values justified by explicit text already present in row (title, description, overview, summary, neighborhood, address, etc.).
+- NEVER invent prices, addresses, amenities, bedroom counts, or neighborhood names not clearly supported by the row text.
+- NEVER output verification_status or alter price/currency.
+- If you cannot justify a field from the row text with a short citation, return for that key: { "skipped": true, "reason": "<why>" }.
+- For listing_type output only "sale" or "rent" when the row text clearly implies it; otherwise skip.
+- For slug: produce a URL-safe slug from title/city only when those strings exist; lowercase, hyphen-separated ASCII. If slug would be duplicate or base text is missing, skip with reason.
+- For search_keywords: up to 15 short strings justified by row text (city, area, property type words present in title/description).
+- For description/summary: only extend or fill when you can compose from explicit row text; do not invent property facts.
+
+Respond with ONLY valid JSON (no markdown), shape:
+{"values":{"<field>": <string | string[] | {"skipped":true,"reason":string}> },"citations":{"<field>":"<brief quote from row>"}}`;
+
+function slugifyBase(title, city) {
+    const parts = [title, city].filter(Boolean).join(' ');
+    let s = String(parts).toLowerCase();
+    s = s.normalize('NFKD').replace(/[\u0300-\u036f]/g, '');
+    s = s.replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').replace(/-{2,}/g, '-');
+    return s.slice(0, 120) || 'listing';
+}
+
+/**
+ * @param {string} propertyId
+ */
+async function fetchFullPropertyRow(propertyId) {
+    const { rows } = await pool.query(
+        `SELECT id::text AS id, title, slug, city, neighborhood, address,
+                listing_type, property_type, bedrooms, bathrooms, size_sqm,
+                price, currency, cover_image_url, description, overview, summary, search_keywords,
+                amenities, construction_status, condition, images
+         FROM properties
+         WHERE id::text = $1 AND (deleted_at IS NULL)`,
+        [propertyId]
+    );
+    return rows[0] || null;
+}
+
+function rowJsonForAutofixAi(p) {
+    return {
+        id: String(p.id),
+        title: p.title,
+        slug: p.slug,
+        city: p.city,
+        neighborhood: p.neighborhood,
+        address: p.address,
+        listing_type: p.listing_type,
+        property_type: p.property_type,
+        description: typeof p.description === 'string' ? p.description.slice(0, 4000) : null,
+        overview: typeof p.overview === 'string' ? p.overview.slice(0, 2000) : null,
+        summary: typeof p.summary === 'string' ? p.summary.slice(0, 1500) : null,
+        search_keywords: p.search_keywords,
+        bedrooms: p.bedrooms,
+        bathrooms: p.bathrooms,
+        size_sqm: p.size_sqm,
+        price: p.price,
+        currency: p.currency,
+        amenities: Array.isArray(p.amenities) ? p.amenities.slice(0, 30) : null,
+    };
+}
+
+/** @returns {Promise<string>} */
+async function uniqueSlug(propertyId, base) {
+    let candidate = base;
+    let n = 0;
+    while (n < 80) {
+        const { rows } = await pool.query(
+            `SELECT id::text FROM properties WHERE lower(slug) = lower($1) AND id::text <> $2 LIMIT 1`,
+            [candidate, propertyId]
+        );
+        if (rows.length === 0) return candidate;
+        n += 1;
+        candidate = `${base}-${n + 1}`;
+    }
+    return `${base}-${Date.now().toString(36)}`;
+}
+
+/**
+ * @param {{ field: string, message?: string }[]} issues
+ */
+function targetFieldsFromIssues(issues) {
+    const out = new Set();
+    for (const iss of issues) {
+        if (!iss || !iss.field) continue;
+        const f = String(iss.field);
+        if (AUTOFIX_FIELD_SET.has(f)) out.add(f);
+        if (f === 'images' || f === 'cover_image_url') {
+            /* not autofixable — skip */
+        }
+    }
+    return Array.from(out);
+}
+
+function parseIssueRef(ref) {
+    const s = String(ref);
+    const idx = s.lastIndexOf(':');
+    if (idx <= 0) return null;
+    const auditId = s.slice(0, idx);
+    const index = parseInt(s.slice(idx + 1), 10);
+    if (!/^[0-9a-f-]{36}$/i.test(auditId) || !Number.isFinite(index)) return null;
+    return { auditId, index };
+}
+
+async function aiAutofixSuggest(row, targetFields) {
+    const apiKey = process.env.ANTHROPIC_API_KEY;
+    if (!apiKey) return { error: 'ANTHROPIC_API_KEY not configured' };
+    const body = {
+        model: ANTHROPIC_MODEL,
+        max_tokens: 2500,
+        system: AI_AUTOFIX_SYSTEM,
+        messages: [
+            {
+                role: 'user',
+                content: JSON.stringify({
+                    row: rowJsonForAutofixAi(row),
+                    targetFields,
+                }),
+            },
+        ],
+    };
+    try {
+        const res = await fetch(ANTHROPIC_URL, {
+            method: 'POST',
+            headers: {
+                'content-type': 'application/json',
+                'x-api-key': apiKey,
+                'anthropic-version': '2023-06-01',
+            },
+            body: JSON.stringify(body),
+        });
+        if (!res.ok) {
+            const t = await res.text().catch(() => '');
+            console.error('[property-audit autofix ai]', res.status, t);
+            return { error: `Anthropic error (${res.status})` };
+        }
+        const json = await res.json();
+        const text = (json.content || []).filter(c => c.type === 'text').map(c => c.text).join('').trim();
+        const m = text.match(/\{[\s\S]*\}/);
+        if (!m) return { error: 'AI returned no JSON object' };
+        const parsed = JSON.parse(m[0]);
+        return { parsed };
+    } catch (e) {
+        console.error('[property-audit autofix ai] failed:', e.message);
+        return { error: e.message };
+    }
+}
+
+async function runScanSingleProperty(propertyId, { useAi = true } = {}) {
+    const row = await fetchFullPropertyRow(propertyId);
+    if (!row) return null;
+    const dupes = await findDuplicateSlugs();
+    const issues = ruleCheck(row, dupes);
+    if (useAi) {
+        const results = await aiBatchCheck([row]);
+        if (results) {
+            for (const r of results) {
+                if (String(r.propertyId) !== String(row.id)) continue;
+                if (!Array.isArray(r.issues)) continue;
+                for (const issue of r.issues) {
+                    if (!issue || !issue.field || !issue.message) continue;
+                    issues.push({
+                        field: String(issue.field),
+                        severity: ['low', 'medium', 'high'].includes(issue.severity) ? issue.severity : 'low',
+                        message: String(issue.message),
+                        suggestion: issue.suggestion ? String(issue.suggestion) : undefined,
+                        source: 'ai',
+                    });
+                }
+            }
+        }
+    }
+    return {
+        propertyId: String(row.id),
+        propertyTitle: row.title || '(untitled)',
+        issues,
+    };
+}
+
+async function replaceAuditsForProperty(propertyId, scanItem, fixLogAppend) {
+    await pool.query(`DELETE FROM property_audits WHERE property_id = $1`, [propertyId]);
+    if (!scanItem.issues || scanItem.issues.length === 0) return;
+    const sev = highestSeverity(scanItem.issues);
+    let fixLogJson = '[]';
+    if (fixLogAppend && fixLogAppend.length > 0) {
+        fixLogJson = JSON.stringify(fixLogAppend);
+    }
+    await pool.query(
+        `INSERT INTO property_audits (property_id, issues, severity, fix_log)
+         VALUES ($1, $2::jsonb, $3, $4::jsonb)`,
+        [propertyId, JSON.stringify(scanItem.issues), sev, fixLogJson]
+    );
+}
+
+/**
+ * @returns {Promise<object>}
+ */
+async function runPropertyAutofixJob({
+    propertyId,
+    issueIds = null,
+    dryRun = false,
+}) {
+    const pid = String(propertyId || '').trim();
+    if (!pid) {
+        const err = new Error('propertyId required');
+        err.statusCode = 400;
+        throw err;
+    }
+
+    const row = await fetchFullPropertyRow(pid);
+    if (!row) {
+        const err = new Error('Property not found');
+        err.statusCode = 404;
+        throw err;
+    }
+
+    /** @type {{ field: string, severity: string, message: string, suggestion?: string, source?: string }[]} */
+    let scopedIssues = [];
+
+    if (Array.isArray(issueIds) && issueIds.length > 0) {
+        const refs = issueIds.map(parseIssueRef).filter(Boolean);
+        if (refs.length === 0) {
+            const err = new Error('issueIds must be like "<auditUuid>:<index>"');
+            err.statusCode = 400;
+            throw err;
+        }
+        const auditId = refs[0].auditId;
+        const { rows: arows } = await pool.query(
+            `SELECT id, property_id, issues FROM property_audits WHERE id = $1`,
+            [auditId]
+        );
+        if (arows.length === 0 || String(arows[0].property_id) !== pid) {
+            const err = new Error('Audit record not found for this property');
+            err.statusCode = 400;
+            throw err;
+        }
+        const issues = Array.isArray(arows[0].issues) ? arows[0].issues : [];
+        const idxSet = new Set(refs.map(r => r.index));
+        scopedIssues = issues.filter((_, i) => idxSet.has(i));
+    } else {
+        const { rows } = await pool.query(
+            `SELECT issues FROM property_audits
+             WHERE property_id = $1
+             ORDER BY created_at DESC
+             LIMIT 1`,
+            [pid]
+        );
+        if (rows.length > 0 && Array.isArray(rows[0].issues)) {
+            scopedIssues = rows[0].issues;
+        }
+    }
+
+    const dupes = await findDuplicateSlugs();
+    let targetFields = targetFieldsFromIssues(scopedIssues);
+    if (targetFields.length === 0 && (!issueIds || issueIds.length === 0)) {
+        scopedIssues = ruleCheck(row, dupes);
+        targetFields = targetFieldsFromIssues(scopedIssues);
+    }
+    if (targetFields.length === 0) {
+        return {
+            proposed: {},
+            before: {},
+            applied: false,
+            patchedFields: [],
+            skipped: [{ field: '_', reason: 'No autofixable fields in selected scope (see city, property_type, … whitelist).' }],
+            dryRun,
+        };
+    }
+
+    const ai = await aiAutofixSuggest(row, targetFields);
+    if (ai.error) {
+        const err = new Error(ai.error);
+        err.statusCode = 503;
+        throw err;
+    }
+    const { values = {} } = ai.parsed || {};
+
+    /** @type {Record<string, unknown>} */
+    const proposed = {};
+    /** @type {{ field: string, reason: string }[]} */
+    const skipped = [];
+    /** @type {Record<string, unknown>} */
+    const before = {};
+
+    for (const field of targetFields) {
+        const raw = values[field];
+        if (raw && typeof raw === 'object' && !Array.isArray(raw) && raw.skipped) {
+            skipped.push({ field, reason: String(raw.reason || 'skipped') });
+            continue;
+        }
+        if (field === 'listing_type') {
+            const n = normalizeListingType(raw);
+            if (n === null || n === undefined) {
+                skipped.push({ field, reason: 'Could not normalize listing_type' });
+                continue;
+            }
+            if (n === row.listing_type) continue;
+            proposed[field] = n;
+            before[field] = row.listing_type;
+            continue;
+        }
+        if (field === 'search_keywords') {
+            const arr = Array.isArray(raw) ? raw.map(x => String(x).trim()).filter(Boolean).slice(0, 15) : [];
+            if (arr.length === 0) {
+                skipped.push({ field, reason: 'No keywords inferred' });
+                continue;
+            }
+            proposed[field] = arr;
+            before[field] = row.search_keywords;
+            continue;
+        }
+        if (field === 'slug') {
+            if (typeof raw !== 'string' || !raw.trim()) {
+                skipped.push({ field, reason: 'No slug string from model' });
+                continue;
+            }
+            let base = slugifyBase(raw, null);
+            if (!base) base = slugifyBase(row.title, row.city);
+            const finalSlug = await uniqueSlug(pid, base);
+            if (finalSlug === row.slug) continue;
+            proposed[field] = finalSlug;
+            before[field] = row.slug;
+            continue;
+        }
+        if (field === 'description' || field === 'summary' || field === 'city' || field === 'property_type') {
+            if (typeof raw !== 'string' || !raw.trim()) {
+                skipped.push({ field, reason: 'Empty value' });
+                continue;
+            }
+            const v = raw.trim();
+            if (row[field] === v) continue;
+            proposed[field] = v;
+            before[field] = row[field];
+        }
+    }
+
+    const patchedKeys = Object.keys(proposed);
+    if (patchedKeys.length === 0) {
+        return {
+            proposed,
+            before,
+            applied: false,
+            patchedFields: [],
+            skipped,
+            dryRun: !!dryRun,
+        };
+    }
+    if (dryRun) {
+        return {
+            proposed,
+            before,
+            applied: false,
+            patchedFields: patchedKeys,
+            skipped,
+            dryRun: true,
+        };
+    }
+
+    const sets = [];
+    const vals = [];
+    let i = 1;
+    for (const k of patchedKeys) {
+        const v = proposed[k];
+        if (k === 'search_keywords') {
+            sets.push(`search_keywords = $${i++}::text[]`);
+            vals.push(Array.isArray(v) ? v : []);
+        } else {
+            sets.push(`${k} = $${i++}`);
+            vals.push(v);
+        }
+    }
+    sets.push('updated_at = NOW()');
+    vals.push(pid);
+
+    await pool.query(
+        `UPDATE properties SET ${sets.join(', ')} WHERE id::text = $${i}`,
+        vals
+    );
+
+    const fixEntry = {
+        at: new Date().toISOString(),
+        dryRun: false,
+        patchedFields: patchedKeys,
+        proposed,
+        skipped,
+    };
+
+    const refreshed = await runScanSingleProperty(pid, { useAi: true });
+    if (refreshed) {
+        await replaceAuditsForProperty(pid, refreshed, [fixEntry]);
+    }
+
+    return {
+        proposed,
+        before,
+        applied: true,
+        patchedFields: patchedKeys,
+        skipped,
+        dryRun: false,
+    };
+}
+
 // ─── Routes ──────────────────────────────────────────────────────────────────
 
 router.get('/', verifyAdminRole, async (req, res) => {
@@ -275,6 +692,69 @@ router.post('/dispatch', verifyAdminRole, express.json(), async (req, res) => {
     }
 });
 
+/**
+ * POST /admin/property-audit/autofix
+ * Body: { propertyId, issueIds?: string[], dryRun?: boolean }
+ * issueIds format: "<auditRowUuid>:<issueIndex>" (index in stored issues array)
+ *
+ * Contributors: read recent `git log` and match the property-audit + listings
+ * admin PATCH patterns before adding fields or changing Anthropic contracts.
+ */
+router.post('/autofix', verifyAdminRole, express.json(), async (req, res) => {
+    try {
+        const body = req.body || {};
+        const out = await runPropertyAutofixJob({
+            propertyId: body.propertyId,
+            issueIds: Array.isArray(body.issueIds) ? body.issueIds : null,
+            dryRun: Boolean(body.dryRun),
+        });
+        res.json(out);
+    } catch (err) {
+        const code = err.statusCode || 500;
+        console.error('[property-audit autofix]', err.message);
+        res.status(code).json({ error: err.message });
+    }
+});
+
+/**
+ * POST /admin/property-audit/autofix-batch
+ * Body: { limit?: number } — processes distinct properties from recent non-empty audits
+ */
+router.post('/autofix-batch', verifyAdminRole, express.json(), async (req, res) => {
+    try {
+        const limit = Math.min(Math.max(parseInt((req.body && req.body.limit) || 10, 10) || 10, 1), 50);
+        const { rows } = await pool.query(
+            `SELECT property_id FROM (
+                 SELECT DISTINCT ON (property_id) property_id, created_at AS ca
+                 FROM property_audits
+                 WHERE jsonb_array_length(COALESCE(issues, '[]'::jsonb)) > 0
+                 ORDER BY property_id, created_at DESC
+             ) x
+             ORDER BY ca DESC
+             LIMIT $1`,
+            [limit]
+        );
+        const props = rows;
+        const results = [];
+        for (const r of props) {
+            try {
+                const out = await runPropertyAutofixJob({
+                    propertyId: r.property_id,
+                    issueIds: null,
+                    dryRun: false,
+                });
+                results.push({ propertyId: r.property_id, ...out });
+            } catch (e) {
+                results.push({ propertyId: r.property_id, error: e.message });
+            }
+        }
+        res.json({ limit, processed: results.length, results });
+    } catch (err) {
+        console.error('[property-audit autofix-batch]', err);
+        res.status(500).json({ error: err.message });
+    }
+});
+
 router.get('/results', verifyAdminRole, async (req, res) => {
     try {
         const limit = Math.min(parseInt(req.query.limit) || 100, 500);
@@ -286,7 +766,7 @@ router.get('/results', verifyAdminRole, async (req, res) => {
             params.push(severity);
         }
         const { rows } = await pool.query(
-            `SELECT pa.id, pa.property_id, pa.issues, pa.severity, pa.created_at,
+            `SELECT pa.id, pa.property_id, pa.issues, pa.severity, pa.created_at, pa.fix_log,
                     p.title AS property_title
              FROM property_audits pa
              LEFT JOIN properties p ON p.id::text = pa.property_id

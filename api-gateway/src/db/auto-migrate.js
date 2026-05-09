@@ -125,6 +125,10 @@ async function ensurePropertyTextMetadataAndAuditTables() {
         await client.query(`CREATE INDEX IF NOT EXISTS idx_property_audits_property_id ON property_audits (property_id);`);
         await client.query(`CREATE INDEX IF NOT EXISTS idx_property_audits_created_at  ON property_audits (created_at DESC);`);
         await client.query(`CREATE INDEX IF NOT EXISTS idx_property_audits_severity    ON property_audits (severity);`);
+        await client.query(`
+            ALTER TABLE property_audits
+                ADD COLUMN IF NOT EXISTS fix_log JSONB DEFAULT '[]'::jsonb;
+        `);
     } finally {
         client.release();
     }
