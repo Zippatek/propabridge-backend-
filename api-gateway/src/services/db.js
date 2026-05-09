@@ -442,6 +442,21 @@ async function saveAppointment(appt) {
     return result.rows[0];
 }
 
+/** Resolve appointment row by id (UUID), optional legacy ``appt_<uuid>`` prefix. */
+async function getAppointmentById(rawId) {
+    const raw = rawId == null ? '' : String(rawId).trim();
+    if (!raw) return null;
+    const variants = new Set([raw]);
+    if (raw.toLowerCase().startsWith('appt_')) {
+        variants.add(raw.slice(5));
+    }
+    const result = await pool.query(
+        `SELECT * FROM appointments WHERE id::text = ANY($1::text[]) LIMIT 1`,
+        [[...variants]]
+    );
+    return result.rows[0] || null;
+}
+
 async function getAppointments({ leadId, status } = {}) {
     let query = `SELECT * FROM appointments ORDER BY created_at DESC`;
     let params = [];
@@ -560,7 +575,7 @@ module.exports = {
     // Properties
     getProperties, getProperty, createProperty, updateProperty, deleteProperty,
     // Appointments
-    saveAppointment, getAppointments, updateAppointment, checkAppointmentConflict,
+    saveAppointment, getAppointmentById, getAppointments, updateAppointment, checkAppointmentConflict,
     // Subscriptions
     saveSubscription,
 };
