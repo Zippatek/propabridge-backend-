@@ -11,8 +11,9 @@
  *
  *   • Rule-based  — exact, cheap; field-level checks (missing required, absurd
  *                   values, slug duplicates, etc).
- *   • AI-based    — Claude Sonnet (claude-sonnet-4-5) called in batches of 5,
+ *   • AI-based    — Gemini Flash (gemini-2.5-flash) called in batches of 5,
  *                   strictly told to never fabricate facts.
+
  *
  * The AI layer is best-effort: if ANTHROPIC_API_KEY is not set or the call
  * fails, we still return rule findings.
@@ -97,10 +98,8 @@ function highestSeverity(issues) {
     return 'none';
 }
 
-// ─── AI batch check ──────────────────────────────────────────────────────────
-
-const ANTHROPIC_URL = 'https://api.anthropic.com/v1/messages';
-const ANTHROPIC_MODEL = 'claude-sonnet-4-5';
+const { GoogleGenerativeAI } = require('@google/generative-ai');
+const GEMINI_MODEL = 'gemini-2.5-flash';
 
 const AI_SYSTEM = `You are an expert data-quality auditor for Nigerian real-estate listings.
 You will receive a JSON array of property rows. For each row you must report any anomalies, contradictions, or suspect values.
@@ -115,59 +114,25 @@ Respond with ONLY a JSON object of shape:
 {"results":[{"propertyId":"<id>","issues":[{"field":"<col>","severity":"low|medium|high","message":"<short>","suggestion":"<optional>"}]}]}
 If a row has no issues, return an empty issues array for it. Do not wrap in markdown.`;
 
-function compactRow(p) {
-    return {
-        id: String(p.id),
-        title: p.title,
-        city: p.city,
-        neighborhood: p.neighborhood,
-        listing_type: p.listing_type,
-        property_type: p.property_type,
-        bedrooms: p.bedrooms,
-        bathrooms: p.bathrooms,
-        size_sqm: p.size_sqm,
-        price: p.price,
-        currency: p.currency,
-        construction_status: p.construction_status,
-        condition: p.condition,
-        description: typeof p.description === 'string' ? p.description.slice(0, 600) : null,
-        amenities: Array.isArray(p.amenities) ? p.amenities.slice(0, 20) : null,
-    };
-}
-
 async function aiBatchCheck(batch) {
-    const apiKey = process.env.ANTHROPIC_API_KEY;
+    const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) return null;
-    const body = {
-        model: ANTHROPIC_MODEL,
-        max_tokens: 1500,
-        system: AI_SYSTEM,
-        messages: [
-            { role: 'user', content: `Rows:\n${JSON.stringify(batch.map(compactRow))}` },
-        ],
-    };
+    
     try {
-        const res = await fetch(ANTHROPIC_URL, {
-            method: 'POST',
-            headers: {
-                'content-type': 'application/json',
-                'x-api-key': apiKey,
-                'anthropic-version': '2023-06-01',
-            },
-            body: JSON.stringify(body),
-        });
-        if (!res.ok) {
-            console.error('[property-audit ai] anthropic', res.status, await res.text().catch(() => ''));
-            return null;
-        }
-        const json = await res.json();
-        const text = (json.content || []).filter(c => c.type === 'text').map(c => c.text).join('').trim();
+        const genAI = new GoogleGenerativeAI(apiKey);
+        const model = genAI.getGenerativeModel({ model: GEMINI_MODEL, systemInstruction: AI_SYSTEM });
+
+        const prompt = `Review these property rows for data quality issues:\n${JSON.stringify(batch.map(compactRow))}`;
+        const result = await model.generateContent(prompt);
+        const response = await result.response;
+        const text = response.text().trim();
+        
         const m = text.match(/\{[\s\S]*\}/);
         if (!m) return null;
         const parsed = JSON.parse(m[0]);
         return Array.isArray(parsed.results) ? parsed.results : null;
     } catch (e) {
-        console.error('[property-audit ai] failed:', e.message);
+        console.error('[property-audit ai-gemini] failed:', e.message);
         return null;
     }
 }
@@ -299,6 +264,128 @@ router.get('/results', verifyAdminRole, async (req, res) => {
     } catch (err) {
         console.error('[property-audit results]', err);
         res.status(500).json({ error: err.message });
+    }
+});
+
+function compactRow(p) {
+    return {
+        id: String(p.id),
+        title: p.title,
+        city: p.city,
+        neighborhood: p.neighborhood,
+        listing_type: p.listing_type,
+        property_type: p.property_type,
+        bedrooms: p.bedrooms,
+        bathrooms: p.bathrooms,
+        size_sqm: p.size_sqm,
+        price: p.price,
+        currency: p.currency,
+        construction_status: p.construction_status,
+        condition: p.condition,
+        description: typeof p.description === 'string' ? p.description.slice(0, 600) : null,
+        amenities: Array.isArray(p.amenities) ? p.amenities.slice(0, 20) : null,
+    };
+}
+
+// ─── AI Auto-Fix ─────────────────────────────────────────────────────────────
+async function generateAiFix(property, issues) {
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) throw new Error('GEMINI_API_KEY not set');
+
+    const genAI = new GoogleGenerativeAI(apiKey);
+    const model = genAI.getGenerativeModel({ model: GEMINI_MODEL });
+
+    const prompt = `You are a data-quality bot. Fix this Nigerian real estate listing.
+Property Data: ${JSON.stringify(compactRow(property))}
+Issues Detected: ${JSON.stringify(issues)}
+
+RULES:
+1. Return ONLY a JSON object of fields to update in the 'properties' table.
+2. If listing_type is 'rent' but price > 10,000,000, it's likely 'sale'.
+3. For neighborhood sentences, extract the actual location name.
+4. If property_type is empty but title says 'Terrace', set to 'terrace'.
+5. NEVER recommend or change a price if the current price is '0'.
+6. Do NOT invent new descriptions; only fix structural metadata.
+
+Example response: {"property_type": "terrace", "listing_type": "sale"}`;
+
+    const result = await model.generateContent(prompt);
+    const response = await result.response;
+    const text = response.text().trim();
+    
+    const m = text.match(/\{[\s\S]*\}/);
+    if (!m) throw new Error('AI returned invalid fix format');
+    return JSON.parse(m[0]);
+}
+
+router.post('/autofix', verifyAdminRole, express.json(), async (req, res) => {
+    const { propertyId, issueIds, dryRun = false } = req.body;
+    if (!propertyId) return res.status(400).json({ error: 'propertyId required' });
+
+    const client = await pool.connect();
+    try {
+        // 1. Get current property and audit data
+        const { rows: pRows } = await client.query('SELECT * FROM properties WHERE id::text = $1', [propertyId]);
+        if (pRows.length === 0) return res.status(404).json({ error: 'Property not found' });
+        const property = pRows[0];
+
+        const { rows: aRows } = await client.query('SELECT * FROM property_audits WHERE property_id = $1', [propertyId]);
+        let issues = aRows.length > 0 ? (aRows[0].issues || []) : [];
+        
+        // Filter issues if specific IDs provided (format: auditRowId:index)
+        if (Array.isArray(issueIds)) {
+            issues = issues.filter((_, idx) => issueIds.includes(`${aRows[0].id}:${idx}`));
+        }
+
+        // 2. Generate fix via AI
+        const proposed = await generateAiFix(property, issues);
+        
+        // Whitelist allowed fields for safety
+        const ALLOWED = ['city', 'neighborhood', 'property_type', 'listing_type', 'bedrooms', 'bathrooms', 'size_sqm'];
+        const filteredProposed = {};
+        const patchedFields = [];
+        const skipped = [];
+
+        for (const [key, val] of Object.entries(proposed)) {
+            if (ALLOWED.includes(key)) {
+                filteredProposed[key] = val;
+                patchedFields.push(key);
+            } else {
+                skipped.push({ field: key, reason: 'Field not in autofix whitelist' });
+            }
+        }
+
+        if (dryRun) {
+            return res.json({
+                proposed: filteredProposed,
+                before: property,
+                patchedFields,
+                skipped,
+                dryRun: true
+            });
+        }
+
+        // 3. Apply fix
+        if (patchedFields.length > 0) {
+            const sets = [];
+            const params = [];
+            for (const [key, val] of Object.entries(filteredProposed)) {
+                sets.push(`${key} = $${params.length + 1}`);
+                params.push(typeof val === 'object' ? JSON.stringify(val) : val);
+            }
+            params.push(propertyId);
+            await client.query(`UPDATE properties SET ${sets.join(', ')} WHERE id::text = $${params.length}`, params);
+        }
+
+        // 4. Cleanup audit if fully resolved (or just delete for now to refresh)
+        await client.query('DELETE FROM property_audits WHERE property_id = $1', [propertyId]);
+
+        res.json({ success: true, applied: true, patchedFields });
+    } catch (err) {
+        console.error('[property-audit autofix]', err);
+        res.status(500).json({ error: err.message });
+    } finally {
+        client.release();
     }
 });
 
