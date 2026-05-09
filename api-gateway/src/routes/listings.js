@@ -318,7 +318,7 @@ router.post('/uploads/image', (req, res) => {
 });
 
 // Attach images to an existing listing (admin only).
-router.post('/:id/images', express.json(), async (req, res) => {
+router.post('/:id/images', async (req, res) => {
     if (req.headers['x-admin-token'] !== ADMIN_TOKEN) {
         return res.status(401).json({ error: 'Unauthorized — admin token required' });
     }
@@ -366,7 +366,7 @@ const requireAdmin = (req, res, next) => {
 };
 
 // PATCH /listings/order — body: { ids: [uuid, ...] } (top-first ordering)
-router.patch('/order', express.json(), requireAdmin, async (req, res) => {
+router.patch('/order', requireAdmin, async (req, res) => {
     const ids = Array.isArray(req.body && req.body.ids) ? req.body.ids : [];
     if (ids.length === 0) return res.status(400).json({ error: 'ids[] required' });
     const client = await pool.connect();
@@ -418,7 +418,7 @@ const ADMIN_PATCH_FIELDS = [
 const ADMIN_PATCH_JSON_FIELDS = new Set(['amenities', 'images']);
 const ADMIN_PATCH_TEXT_ARRAY_FIELDS = new Set(['search_keywords']);
 
-router.patch('/:id', express.json(), requireAdmin, async (req, res) => {
+router.patch('/:id', requireAdmin, async (req, res) => {
     const b = req.body || {};
     const sets = [];
     const values = [];
@@ -487,7 +487,7 @@ router.delete('/:id', requireAdmin, async (req, res) => {
 
 // PUT /listings/:id/images — replace the entire ordered image list.
 // Body: { images: [{ url, is_cover? }, ...] }  (order = display order)
-router.put('/:id/images', express.json(), requireAdmin, async (req, res) => {
+router.put('/:id/images', requireAdmin, async (req, res) => {
     const items = Array.isArray(req.body && req.body.images) ? req.body.images : [];
     const norm = items
         .map((it) => (typeof it === 'string' ? { url: it, is_cover: false } : it))

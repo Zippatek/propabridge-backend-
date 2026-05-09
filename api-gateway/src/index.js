@@ -35,7 +35,11 @@ try {
 // Security Middleware
 app.use(helmet({ contentSecurityPolicy: false }));
 app.use(cors());
-app.use(express.json());
+
+// Default express.json limit (100kb) rejects admin listing image payloads (URLs / data URIs).
+// Override with JSON_BODY_LIMIT (e.g. 32mb) if Cloud Run ingress allows larger requests.
+const jsonBodyLimit = process.env.JSON_BODY_LIMIT || '15mb';
+app.use(express.json({ limit: jsonBodyLimit }));
 
 // Prevent XSS attacks (Temporarily disabled for Node 18+ compatibility with body-parser)
 // app.use(xss());

@@ -6,6 +6,7 @@
 const router = require('express').Router();
 const { saveLead, getLeads, getLead, updateLead } = require('../services/db');
 const { sendWhatsApp } = require('../services/twilio');
+const logger = require('../utils/logger');
 
 /**
  * @swagger
@@ -30,6 +31,7 @@ router.get('/', async (req, res) => {
         const data = await getLeads({ status: req.query.status, limit: parseInt(req.query.limit) || 50 });
         res.json({ success: true, count: data.length, data });
     } catch (err) {
+        logger.error('GET /leads failed', { message: err.message, stack: err.stack });
         res.status(500).json({ error: err.message });
     }
 });
@@ -47,6 +49,7 @@ router.get('/:id', async (req, res) => {
         if (!lead) return res.status(404).json({ error: 'Lead not found' });
         res.json({ success: true, data: lead });
     } catch (err) {
+        logger.error('GET /leads/:id failed', { message: err.message, stack: err.stack, id: req.params.id });
         res.status(500).json({ error: err.message });
     }
 });
@@ -63,6 +66,7 @@ router.patch('/:id/status', async (req, res) => {
         await updateLead(req.params.id, { status: req.body.status, notes: req.body.notes });
         res.json({ success: true, id: req.params.id, status: req.body.status });
     } catch (err) {
+        logger.error('PATCH /leads/:id/status failed', { message: err.message, stack: err.stack, id: req.params.id });
         res.status(500).json({ error: err.message });
     }
 });
@@ -81,6 +85,7 @@ router.post('/:id/whatsapp', async (req, res) => {
         await updateLead(req.params.id, { last_whatsapp: new Date().toISOString() });
         res.json({ success: true, sent_to: phone, sid: result.sid });
     } catch (err) {
+        logger.error('POST /leads/:id/whatsapp failed', { message: err.message, stack: err.stack, id: req.params.id });
         res.status(500).json({ error: err.message });
     }
 });
@@ -110,6 +115,7 @@ router.post('/', async (req, res) => {
 
         res.status(201).json({ success: true, message: 'Thank you! We have received your inquiry.', id: leadId });
     } catch (err) {
+        logger.error('POST /leads failed', { message: err.message, stack: err.stack });
         res.status(500).json({ error: err.message });
     }
 });
