@@ -40,10 +40,86 @@ const REQUIRED_FIELDS = [
     'title', 'city', 'price', 'listing_type', 'property_type', 'cover_image_url', 'description',
 ];
 
+/** Combined marketing copy for per-sqm / rent-sale heuristics */
+function listingTextBlob(p) {
+    return [
+        typeof p.description === 'string' ? p.description : '',
+        typeof p.overview === 'string' ? p.overview : '',
+        typeof p.summary === 'string' ? p.summary : '',
+        typeof p.title === 'string' ? p.title : '',
+    ]
+        .join('\n')
+        .toLowerCase();
+}
+
+const _PER_SQM_DOC_RE = /\b(per\s*sqm|per\s*sq\s*m|\/sqm|psqm|per\s*annum\s*per\s*sqm|per\s*m\s*2|m²|sqm)\b/i;
+
+function hasPerSqmDocumentation(p) {
+    return _PER_SQM_DOC_RE.test(listingTextBlob(p));
+}
+
+/**
+ * Optional analyst note for API consumers (no extra DB column).
+ * @param {Record<string, unknown>} p
+ * @returns {string|null}
+ */
+function inferPricingModelNotes(p) {
+    const parts = [];
+    const lt = normalizeListingType(p.listing_type);
+    const intent = String(p.intent || '')
+        .trim()
+        .toLowerCase();
+    if (lt && intent) {
+        const rentLike = lt === 'rent';
+        const intentRent = /\b(rent|let|lease)\b/.test(intent) || intent === 'rent';
+        const intentSale = /\b(buy|sale|purchase|invest)\b/.test(intent) || intent === 'buy' || intent === 'sale';
+        if (rentLike && intentSale) {
+            parts.push('Intent suggests buy/sale but listing_type is rent — confirm annual rent vs total sale semantics');
+        }
+        if (!rentLike && intentRent) {
+            parts.push('Intent suggests rent but listing_type is sale — verify price is full purchase not rent');
+        }
+    }
+    if (lt === 'rent' && hasPerSqmDocumentation(p)) {
+        parts.push('Copy references per sqm — headline price may be rate/area/month not total annual (NGN context)');
+    }
+    const pt = String(p.property_type || '').toLowerCase();
+    const isLand = pt === 'land' || /\b(plot|plots|acre)\b/.test(pt);
+    if (isLand && hasPerSqmDocumentation(p)) {
+        parts.push('Land/plot: price may be per-sqm while built/plot fields are absolute areas');
+    }
+    return parts.length ? parts.join(' · ') : null;
+}
+
+/**
+ * Babban-style: tiny built vs large plot with per-sqm language → avoid treating headline as full parcel price.
+ */
+function landPerSqmHeuristic(p) {
+    const blob = listingTextBlob(p);
+    if (!_PER_SQM_DOC_RE.test(blob) && !/\b(per\s*plot|per\s*acre)\b/i.test(blob)) return null;
+    const plot = Number(p.declared_plot_size_sqm);
+    const built = Number(p.built_up_area_sqm);
+    const size = Number(p.size_sqm);
+    const pt = String(p.property_type || '').toLowerCase();
+    const isLand = pt === 'land' || /\b(plot|plots|acre)\b/.test(pt);
+    if (!Number.isFinite(plot) || plot <= 0) return null;
+    if (Number.isFinite(built) && built > 0 && plot / built >= 25) {
+        return { active: true, reason: 'Large declared plot vs small built-up area with per-area phrasing — verify price unit' };
+    }
+    if (Number.isFinite(size) && size > 0 && plot / size >= 25) {
+        return { active: true, reason: 'Declared plot much larger than size_sqm with per-area phrasing — headline may be partial/rate' };
+    }
+    const cs = String(p.construction_status || '').toLowerCase();
+    if ((cs === 'plots' || isLand) && plot > 500) {
+        return { active: true, reason: 'Plot/land listing with per-area language — price may be rate not full parcel' };
+    }
+    return null;
+}
+
 /**
  * @param {Record<string, unknown>} p
  * @param {Set<string>} duplicateSlugs
- * @returns {{field: string, severity: 'high'|'medium'|'low', message: string, suggestion?: string}[]}
+ * @returns {{field: string, severity: 'high'|'medium'|'low', message: string, suggestion?: string, issueType?: string}[]}
  */
 function ruleCheck(p, duplicateSlugs) {
     const issues = [];
@@ -57,8 +133,51 @@ function ruleCheck(p, duplicateSlugs) {
         issues.push({ field: 'description', severity: 'medium', message: `Description too short (${p.description.trim().length} chars; min 60)` });
     }
     const price = Number(p.price);
+    const ltNorm = normalizeListingType(p.listing_type);
+    const currency = String(p.currency || '').toUpperCase();
+    const sizeSqm = Number(p.size_sqm);
+
     if (Number.isFinite(price) && price <= 0) {
-        issues.push({ field: 'price', severity: 'high', message: 'Price is zero or negative' });
+        const rentDoc = ltNorm === 'rent' && currency === 'NGN' && hasPerSqmDocumentation(p);
+        if (rentDoc) {
+            issues.push({
+                field: 'price',
+                severity: 'low',
+                message: 'Price is zero or unset while copy documents per-sqm or per-period pricing — confirm stored total vs rate',
+                issueType: 'informational_price_per_sqm',
+            });
+        } else {
+            issues.push({ field: 'price', severity: 'high', message: 'Price is zero or negative' });
+        }
+    } else if (
+        Number.isFinite(price) &&
+        price > 0 &&
+        ltNorm === 'rent' &&
+        currency === 'NGN' &&
+        hasPerSqmDocumentation(p) &&
+        Number.isFinite(sizeSqm) &&
+        sizeSqm > 0
+    ) {
+        const impliedAnnualPsqm = (price * 12) / sizeSqm;
+        if (impliedAnnualPsqm < 500 && price < sizeSqm * 800) {
+            issues.push({
+                field: 'price',
+                severity: 'low',
+                message:
+                    'Rent listing: headline price is small vs size — may be per-sqm/month rate in the price field (check description for per-sqm / per annum per sqm)',
+                issueType: 'informational_price_per_sqm',
+            });
+        }
+    }
+
+    const landHint = landPerSqmHeuristic(p);
+    if (landHint && Number.isFinite(price) && price > 0 && price < 500000 && hasPerSqmDocumentation(p)) {
+        issues.push({
+            field: 'price',
+            severity: 'low',
+            message: `${landHint.reason}; low headline vs plot context — not treating as missing total price`,
+            issueType: 'informational_price_per_sqm',
+        });
     }
     const beds = Number(p.bedrooms);
     if (Number.isFinite(beds) && beds > 15) {
@@ -193,6 +312,11 @@ async function geminiGenerateContent({ model, systemInstruction, userText, maxOu
 const AI_SYSTEM = `You are an expert data-quality auditor for Nigerian real-estate listings.
 You will receive a JSON array of property rows. For each row you must report any anomalies, contradictions, or suspect values.
 
+SEMANTICS — BEFORE FLAGGING PRICE OR INTENT:
+- listing_type "rent" implies recurring rent (often annual for residential); "sale" is one-time purchase. Align with intent when present (buy/rent/invest).
+- When description/overview mentions per sqm, psqm, "/sqm", "per annum per sqm", the headline price may be a rate per unit area or per month per sqm — do NOT flag as "invalid" or "<=0" solely because the numeric value looks small vs total area; say it may be a unit rate if the text supports that.
+- Land/plot rows may carry per-sqm or per-plot pricing while declared_plot_size_sqm / built_up_area_sqm differ — prefer an informational note rather than a harsh contradiction.
+
 HARD RULES — NEVER VIOLATE:
 - Only flag issues based on the data supplied. Never invent facts, prices, or context.
 - If a field is plausible given the other fields, do not flag it.
@@ -210,15 +334,19 @@ function compactRow(p) {
         city: p.city,
         neighborhood: p.neighborhood,
         listing_type: p.listing_type,
+        intent: p.intent,
         property_type: p.property_type,
         bedrooms: p.bedrooms,
         bathrooms: p.bathrooms,
         size_sqm: p.size_sqm,
+        declared_plot_size_sqm: p.declared_plot_size_sqm,
+        built_up_area_sqm: p.built_up_area_sqm,
         price: p.price,
         currency: p.currency,
         construction_status: p.construction_status,
         condition: p.condition,
         description: typeof p.description === 'string' ? p.description.slice(0, 600) : null,
+        overview: typeof p.overview === 'string' ? p.overview.slice(0, 400) : null,
         amenities: Array.isArray(p.amenities) ? p.amenities.slice(0, 20) : null,
     };
 }
@@ -257,8 +385,9 @@ async function aiBatchCheck(batch) {
 async function fetchProperties(limit) {
     const { rows } = await pool.query(
         `SELECT id::text AS id, title, slug, city, neighborhood, address,
-                listing_type, property_type, bedrooms, bathrooms, size_sqm,
-                price, currency, cover_image_url, description, amenities,
+                listing_type, property_type, intent, bedrooms, bathrooms, size_sqm,
+                declared_plot_size_sqm, built_up_area_sqm,
+                price, currency, cover_image_url, description, overview, amenities,
                 construction_status, condition, images
          FROM properties
          WHERE COALESCE(deleted_at::text, '') = ''
@@ -333,7 +462,9 @@ const AUTOFIX_FIELDS = [
 const AUTOFIX_FIELD_SET = new Set(AUTOFIX_FIELDS);
 
 const AI_AUTOFIX_SYSTEM = `You infer MISSING or weak text metadata for one Nigerian real-estate listing row.
-You will receive JSON: { "row": { ... }, "targetFields": string[] }.
+You will receive JSON: { "row": { ... }, "targetFields": string[], "user_context"?: string }.
+
+When "user_context" is present: use it only as operator guidance (tone, disambiguation, what to prioritize). Never contradict explicit structured row data (price, currency, bedroom counts, city in row) unless user_context only resolves ambiguity already present in row text fields. Never invent new numeric facts from user_context alone.
 
 ABSOLUTE RULES:
 - Output ONLY values justified by explicit text already present in row (title, description, overview, summary, neighborhood, address, etc.).
@@ -363,7 +494,8 @@ function slugifyBase(title, city) {
 async function fetchFullPropertyRow(propertyId) {
     const { rows } = await pool.query(
         `SELECT id::text AS id, title, slug, city, neighborhood, address, estate_name,
-                listing_type, property_type, bedrooms, bathrooms, size_sqm,
+                listing_type, property_type, intent, bedrooms, bathrooms, size_sqm,
+                declared_plot_size_sqm, built_up_area_sqm,
                 price, currency, cover_image_url, description, overview, summary, search_keywords,
                 amenities, construction_status, condition, images
          FROM properties
@@ -624,7 +756,7 @@ function parseIssueRef(ref) {
     return { auditId, index };
 }
 
-async function aiAutofixSuggest(row, targetFields) {
+async function aiAutofixSuggest(row, targetFields, userContext) {
     if (!getGeminiApiKey()) {
         return {
             ok: false,
@@ -633,10 +765,13 @@ async function aiAutofixSuggest(row, targetFields) {
         };
     }
     const model = geminiPropertyAutofixModel();
-    const userText = `Return ONLY raw JSON (no markdown).\n${JSON.stringify({
+    const uc = userContext && String(userContext).trim() ? String(userContext).trim().slice(0, 2000) : '';
+    const payload = {
         row: rowJsonForAutofixAi(row),
         targetFields,
-    })}`;
+    };
+    if (uc) payload.user_context = uc;
+    const userText = `Return ONLY raw JSON (no markdown).\n${JSON.stringify(payload)}`;
     try {
         const out = await geminiGenerateContent({
             model,
@@ -734,6 +869,7 @@ async function runPropertyAutofixJob({
     propertyId,
     issueIds = null,
     dryRun = false,
+    userContext = null,
 }) {
     const pid = String(propertyId || '').trim();
     if (!pid) {
@@ -802,7 +938,7 @@ async function runPropertyAutofixJob({
         };
     }
 
-    const ai = await aiAutofixSuggest(row, targetFields);
+    const ai = await aiAutofixSuggest(row, targetFields, userContext);
     /** @type {Record<string, unknown>} */
     let values = {};
     /** @type {{ field: string, reason: string }[]} */
@@ -1025,7 +1161,7 @@ router.post('/dispatch', verifyAdminRole, express.json(), async (req, res) => {
 
 /**
  * POST /admin/property-audit/autofix
- * Body: { propertyId, issueIds?: string[], dryRun?: boolean }
+ * Body: { propertyId, issueIds?: string[], dryRun?: boolean, user_context?: string }
  * issueIds format: "<auditRowUuid>:<issueIndex>" (index in stored issues array)
  *
  * Contributors: read recent `git log` and match the property-audit + listings
@@ -1038,6 +1174,7 @@ router.post('/autofix', verifyAdminRole, express.json(), async (req, res) => {
             propertyId: body.propertyId,
             issueIds: Array.isArray(body.issueIds) ? body.issueIds : null,
             dryRun: Boolean(body.dryRun),
+            userContext: typeof body.user_context === 'string' ? body.user_context : null,
         });
         const code = raw.__httpStatus ?? 200;
         delete raw.__httpStatus;
@@ -1093,23 +1230,59 @@ router.get('/results', verifyAdminRole, async (req, res) => {
     try {
         const limit = Math.min(parseInt(req.query.limit) || 100, 500);
         const severity = req.query.severity || null;
-        const params = [limit];
-        let where = '';
-        if (severity) {
-            where = 'WHERE pa.severity = $2';
-            params.push(severity);
-        }
+        const where = severity ? 'WHERE pa.severity = $1' : '';
+        const countParams = severity ? [severity] : [];
+        const { rows: countRows } = await pool.query(
+            `SELECT COUNT(*)::int AS c FROM property_audits pa ${where}`,
+            countParams
+        );
+        const flaggedTotal = countRows[0] && Number.isFinite(countRows[0].c) ? countRows[0].c : 0;
+
+        const params = severity ? [severity, limit] : [limit];
+        const limPlaceholder = severity ? '$2' : '$1';
         const { rows } = await pool.query(
             `SELECT pa.id, pa.property_id, pa.issues, pa.severity, pa.created_at, pa.fix_log,
-                    p.title AS property_title
+                    p.title AS property_title,
+                    p.listing_type AS _listing_type, p.intent AS _intent, p.property_type AS _property_type,
+                    p.price AS _price, p.currency AS _currency, p.size_sqm AS _size_sqm,
+                    p.description AS _description, p.overview AS _overview, p.summary AS _summary,
+                    p.construction_status AS _construction_status,
+                    p.declared_plot_size_sqm AS _declared_plot_size_sqm, p.built_up_area_sqm AS _built_up_area_sqm
              FROM property_audits pa
              LEFT JOIN properties p ON p.id::text = pa.property_id
              ${where}
              ORDER BY pa.created_at DESC
-             LIMIT $1`,
+             LIMIT ${limPlaceholder}`,
             params
         );
-        res.json({ items: rows, count: rows.length });
+        const items = rows.map(r => {
+            const pricing_hint = inferPricingModelNotes({
+                listing_type: r._listing_type,
+                intent: r._intent,
+                property_type: r._property_type,
+                description: r._description,
+                overview: r._overview,
+                summary: r._summary,
+                title: r.property_title,
+                price: r._price,
+                currency: r._currency,
+                size_sqm: r._size_sqm,
+                construction_status: r._construction_status,
+                declared_plot_size_sqm: r._declared_plot_size_sqm,
+                built_up_area_sqm: r._built_up_area_sqm,
+            });
+            return {
+                id: r.id,
+                property_id: r.property_id,
+                issues: r.issues,
+                severity: r.severity,
+                created_at: r.created_at,
+                fix_log: r.fix_log,
+                property_title: r.property_title,
+                pricing_hint,
+            };
+        });
+        res.json({ items, count: items.length, flagged_total: flaggedTotal });
     } catch (err) {
         console.error('[property-audit results]', err);
         res.status(500).json({ error: err.message });

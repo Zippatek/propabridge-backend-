@@ -248,7 +248,9 @@ function mapPropertyRow(row) {
         description: row.overview || row.description,
         images: row.images || [],
         amenities: row.amenities || [],
-        views: row.views || 0
+        views: row.views || 0,
+        listing_type: row.listing_type || null,
+        intent: row.intent || null,
     };
 }
 
