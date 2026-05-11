@@ -418,8 +418,10 @@ const ADMIN_PATCH_FIELDS = [
     'summary',
     'units_available',
     'year_built',
+    'amenities', 
+    'images',
 ];
-const ADMIN_PATCH_JSON_FIELDS = new Set(['amenities', 'images']);
+const ADMIN_PATCH_JSON_FIELDS = new Set([]);
 const ADMIN_PATCH_TEXT_ARRAY_FIELDS = new Set(['search_keywords']);
 
 router.patch('/:id', requireAdmin, async (req, res) => {
