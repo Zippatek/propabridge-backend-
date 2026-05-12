@@ -223,29 +223,29 @@ function mapPropertyRow(row) {
         ? row.details.external_property_id 
         : `PB-${cityCode}-${String(row.id).padStart(4, '0')}`;
 
+    // Spread the raw row first so every DB column (year_built, title_issued_date,
+    // construction_status, address, neighborhood, polygon_geojson, …) is returned.
+    // The admin dashboard reads these fields directly when populating the EditDrawer.
+    // Computed/legacy fields below override the raw values where shape differs.
+    //
+    // Description preference: prefer the freshly-edited `description` column.
+    // Old listings only have content in `overview`, so fall back to it.
     return {
-        id: row.id,
+        ...row,
         property_id: property_id,
-        title: row.title,
-        slug: row.slug,
         category: category,
         type: category,
-        price: row.price,
         priceLabel: priceLabel,
         areaLabel: row.details?.area_label || null,
-        bedrooms: row.bedrooms,
-        bathrooms: row.bathrooms,
-        size_sqm: row.size_sqm,
         landArea: row.lot_size || row.details?.lot_size || null,
         location: row.address,
         neighbourhood: row.neighborhood || row.area,
-        city: row.city,
-        finishing: "Fully Finished", // Default
+        finishing: row.condition || row.construction_status || "Fully Finished",
         transaction_type: transaction_type,
         agent: row.agent?.name || "Propabridge",
         verified: row.verification_status === 'verified',
         featured: row.featured || false,
-        description: row.overview || row.description,
+        description: row.description || row.overview,
         images: row.images || [],
         amenities: row.amenities || [],
         views: row.views || 0,

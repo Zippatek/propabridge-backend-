@@ -436,6 +436,12 @@ router.patch('/:id', requireAdmin, async (req, res) => {
             values.push(k === 'listing_type' ? normalizeListingType(b[k]) : b[k]);
         }
     }
+    // Mirror description → overview so the legacy `overview` column (read by
+    // public site, search, and `mapPropertyRow` fallback) stays in sync with edits.
+    if (b.description !== undefined && b.overview === undefined) {
+        sets.push(`overview = $${i++}`);
+        values.push(b.description);
+    }
     for (const k of ADMIN_PATCH_JSON_FIELDS) {
         if (b[k] !== undefined) {
             sets.push(`${k} = $${i++}::jsonb`);
