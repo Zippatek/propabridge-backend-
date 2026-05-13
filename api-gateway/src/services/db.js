@@ -251,6 +251,8 @@ function mapPropertyRow(row) {
         views: row.views || 0,
         listing_type: row.listing_type || null,
         intent: row.intent || null,
+        plan_url: row.plan_url || null,
+        plan_file_name: row.plan_file_name || null,
     };
 }
 

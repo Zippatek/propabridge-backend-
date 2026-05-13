@@ -149,6 +149,7 @@ router.post('/', async (req, res) => {
                     latitude, longitude, built_up_area_sqm, declared_plot_size_sqm,
                     units_available,
                     year_built,
+                    plan_url, plan_file_name,
                     created_at, updated_at
                  ) VALUES (
                     $1, $2, $3, $4,
@@ -168,6 +169,7 @@ router.post('/', async (req, res) => {
                     $45, $46, $47, $48,
                     $49,
                     $50,
+                    $51, $52,
                     NOW(), NOW()
                  ) RETURNING *`,
                 [
@@ -221,6 +223,8 @@ router.post('/', async (req, res) => {
                     num(b.declared_plot_size_sqm),
                     b.units_available != null ? parseInt(b.units_available, 10) : null,
                     b.year_built != null ? parseInt(b.year_built, 10) : null,
+                    b.plan_url || null,
+                    b.plan_file_name || null,
                 ]
             );
             const created = rows[0];
@@ -282,6 +286,26 @@ function _getGcsBucket() {
     return _gcsClient.bucket(GCS_BUCKET);
 }
 
+/** Turn low-level GCS / gRPC errors into something operators can act on. */
+function formatGcsUploadError(err) {
+    const m = err && err.message ? err.message : String(err);
+    const credHints =
+        /Could not load the default credentials|The file at .* does not exist, or it is not a file|Could not refresh access token|invalid_grant|Application Default Credentials|ENOENT.*\.json|metadata\.google\.internal|ENOTFOUND.*googleapis|GaxiosError: unable|does not have any credentials/i.test(
+            m,
+        );
+    const networkHints =
+        /system error occurred|uv_interface_addresses|EAI_AGAIN|socket hang up|ECONNRESET|UNAVAILABLE|14 UNAUTHENTICATED|ENOTFOUND/i.test(
+            m,
+        );
+    if (credHints) {
+        return `Listing uploads use Google Cloud Storage. For local dev, set GOOGLE_APPLICATION_CREDENTIALS to a service account JSON key with permission to create objects in bucket "${GCS_BUCKET}" (e.g. Storage Object Admin on that bucket). Original error: ${m}`;
+    }
+    if (networkHints) {
+        return `Google Cloud Storage request failed (${m}). Check network, VPN, firewall, and credentials.`;
+    }
+    return process.env.NODE_ENV === 'production' ? 'Upload failed' : m;
+}
+
 const _adminImageUpload = multer({
     storage: multer.memoryStorage(),
     limits: { fileSize: 8 * 1024 * 1024 },
@@ -314,8 +338,67 @@ router.post('/uploads/image', (req, res) => {
             return res.status(201).json({ url, path: objectName });
         } catch (e) {
             console.error('[admin upload]', e.message);
-            const detail = process.env.NODE_ENV === 'production' ? 'Upload failed' : e.message;
-            return res.status(500).json({ error: detail });
+            return res.status(500).json({ error: formatGcsUploadError(e) });
+        }
+    });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Admin plan upload — single floor-plan asset (image or PDF) per listing.
+// ─────────────────────────────────────────────────────────────────────────────
+// Mirrors POST /listings/uploads/image but accepts PDFs in addition to common
+// image types and uses a 20MB ceiling so scanned architect drawings fit. Files
+// land under admin-plans/{uuid}.{ext} for easy bucket triage. Public URL is
+// what the consumer site links to from the property-details "DOWNLOAD PLAN"
+// button — no auth required to read.
+
+const _adminPlanUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 20 * 1024 * 1024 },
+    fileFilter: (_req, file, cb) => {
+        const ok = /^image\/(jpeg|png|webp|gif)$/.test(file.mimetype)
+            || file.mimetype === 'application/pdf';
+        if (!ok) return cb(new Error('Only JPEG, PNG, WebP, GIF, or PDF files are allowed.'));
+        cb(null, true);
+    },
+});
+
+router.post('/uploads/plan', (req, res) => {
+    if (req.headers['x-admin-token'] !== ADMIN_TOKEN) {
+        return res.status(401).json({ error: 'Unauthorized — admin token required' });
+    }
+    _adminPlanUpload.single('file')(req, res, async (err) => {
+        if (err) return res.status(400).json({ error: err.message });
+        if (!req.file) return res.status(400).json({ error: 'No file uploaded.' });
+        try {
+            const originalName = req.file.originalname || 'plan';
+            const ext = (originalName.split('.').pop() || (req.file.mimetype === 'application/pdf' ? 'pdf' : 'bin')).toLowerCase();
+            const objectName = `admin-plans/${uuidv4()}.${ext}`;
+            const bucket = _getGcsBucket();
+            const file = bucket.file(objectName);
+            // Setting contentDisposition with the original filename means the
+            // browser will offer it as the suggested name on save / "download
+            // as", while still rendering inline first (so users "see it and
+            // then download" — exactly the requested UX).
+            await file.save(req.file.buffer, {
+                metadata: {
+                    contentType: req.file.mimetype,
+                    contentDisposition: `inline; filename="${originalName.replace(/"/g, '')}"`,
+                },
+                resumable: false,
+                public: true,
+            });
+            const url = `https://storage.googleapis.com/${GCS_BUCKET}/${objectName}`;
+            return res.status(201).json({
+                url,
+                path: objectName,
+                fileName: originalName,
+                contentType: req.file.mimetype,
+                size: req.file.size,
+            });
+        } catch (e) {
+            console.error('[admin plan upload]', e.message);
+            return res.status(500).json({ error: formatGcsUploadError(e) });
         }
     });
 });
@@ -418,6 +501,7 @@ const ADMIN_PATCH_FIELDS = [
     'summary',
     'units_available',
     'year_built',
+    'plan_url', 'plan_file_name',
 ];
 // JSONB columns — must be JSON.stringify'd and cast with ::jsonb so node-postgres
 // doesn't serialise JS arrays as PostgreSQL array literals {…} which JSONB rejects.
