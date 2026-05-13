@@ -697,11 +697,15 @@ async function deleteProperty(propertyId) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 async function saveAppointment(appt) {
+    // Generate a UUID for id — handles tables where SERIAL/default is not set in prod
+    const { v4: uuidv4 } = require('uuid');
+    const apptId = `appt_${uuidv4().replace(/-/g, '').slice(0, 12)}`;
     const result = await pool.query(
-        `INSERT INTO appointments (lead_id, lead_name, lead_phone, lead_email, property_id, property_title, property_address, date, time, agent_name, agent_phone, session_id, calendar_event_id, calendar_link, status, created_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'confirmed', NOW())
+        `INSERT INTO appointments (id, lead_id, lead_name, lead_phone, lead_email, property_id, property_title, property_address, date, time, agent_name, agent_phone, session_id, calendar_event_id, calendar_link, status, created_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'confirmed', NOW())
      RETURNING *`,
         [
+            apptId,
             appt.lead_id || null, appt.lead_name, appt.lead_phone, appt.lead_email || null,
             appt.property_id, appt.property_title, appt.property_address || null,
             appt.date, appt.time, appt.agent_name || 'Propabridge Agent', appt.agent_phone || null,
