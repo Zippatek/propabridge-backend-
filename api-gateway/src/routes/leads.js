@@ -99,18 +99,20 @@ router.post('/:id/whatsapp', async (req, res) => {
  */
 router.post('/', async (req, res) => {
     try {
-        const { name, email, phone, message } = req.body;
+        const { name, email, phone, message, intent, property_id } = req.body;
 
-        if (!name || !email) {
-            return res.status(400).json({ error: 'Name and Email are required' });
+        if (!name || (!email && !phone)) {
+            return res.status(400).json({ error: 'Name and either Email or Phone are required' });
         }
 
         const { v4: uuidv4 } = require('uuid');
         const leadId = `lead_${uuidv4().slice(0, 8)}`;
 
         await saveLead({
-            id: leadId, name, email, phone, status: 'new',
-            source: 'web_form', intent: 'unknown',
+            id: leadId, name, email: email || null, phone: phone || null,
+            status: 'new', source: 'web_form',
+            intent: intent || 'viewing',
+            property_interest: property_id ? [property_id] : [],
         });
 
         res.status(201).json({ success: true, message: 'Thank you! We have received your inquiry.', id: leadId });
