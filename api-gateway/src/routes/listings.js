@@ -46,19 +46,7 @@ router.get('/filters', async (req, res) => {
         res.json({ success: true, data: filters });
     } catch (err) {
         console.error('GET /listings/filters error:', err.message);
-        res.json({ 
-            success: true, 
-            data: [
-                { name: 'Apartment', slug: 'apartment' },
-                { name: 'House', slug: 'house' },
-                { name: 'Duplex', slug: 'duplex' },
-                { name: 'Bungalow', slug: 'bungalow' },
-                { name: 'Land', slug: 'land' },
-                { name: 'Commercial', slug: 'commercial' },
-                { name: 'Villa', slug: 'villa' },
-                { name: 'Penthouse', slug: 'penthouse' }
-            ]
-        });
+        res.status(500).json({ success: false, error: 'Taxonomy cannot be loaded' });
     }
 });
 

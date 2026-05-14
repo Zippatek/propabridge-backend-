@@ -201,9 +201,8 @@ function mapPropertyRow(row) {
     let transaction_type = "For Sale";
     if (row.listing_type === 'rent') transaction_type = "For Rent";
     
-    // Normalize category
-    let category = (row.property_type || "Property").charAt(0).toUpperCase() + (row.property_type || "").slice(1);
-    if (category === "Shop") category = "Commercial Shop";
+    // Normalize category from the joined taxonomy
+    let category = row.category_name || row.property_type || "Property";
     
     // Use price_label from details if present, else format numeric price
     const priceLabel = (row.details && row.details.price_label) 
@@ -259,38 +258,43 @@ async function getProperties(filters = {}) {
 
     // Filter by verification status
     if (filters.verifiedOnly === true) {
-        conditions.push(`verification_status = 'verified'`);
+        conditions.push(`p.verification_status = 'verified'`);
     }
 
     if (filters.transaction_type || filters.type) {
         const typeStr = (filters.transaction_type || filters.type).toLowerCase();
-        const dbType = typeStr.includes('rent') ? 'rent' : 'sale';
-        conditions.push(`listing_type = $${idx++}`);
-        values.push(dbType);
+        if (typeStr !== 'all') {
+            const dbType = typeStr.includes('rent') ? 'rent' : 'sale';
+            conditions.push(`p.listing_type = $${idx++}`);
+            values.push(dbType);
+        }
     }
     if (filters.status) {
-        conditions.push(`LOWER(status) = $${idx++}`);
-        values.push(filters.status.toLowerCase());
+        const statusStr = filters.status.toLowerCase();
+        if (statusStr !== 'all') {
+            conditions.push(`LOWER(p.status) = $${idx++}`);
+            values.push(statusStr);
+        }
     }
     if (filters.bedrooms) {
-        conditions.push(`bedrooms = $${idx++}`);
+        conditions.push(`p.bedrooms = $${idx++}`);
         values.push(parseInt(filters.bedrooms));
     }
     if (filters.bathrooms) {
-        conditions.push(`bathrooms = $${idx++}`);
+        conditions.push(`p.bathrooms = $${idx++}`);
         values.push(parseInt(filters.bathrooms));
     }
     if (filters.min_price) {
-        conditions.push(`price >= $${idx++}`);
+        conditions.push(`p.price >= $${idx++}`);
         values.push(filters.min_price);
     }
     if (filters.max_price) {
-        conditions.push(`price <= $${idx++}`);
+        conditions.push(`p.price <= $${idx++}`);
         values.push(filters.max_price);
     }
     if (filters.neighbourhood) {
         const term = `%${filters.neighbourhood.toLowerCase()}%`;
-        conditions.push(`(LOWER(neighborhood) LIKE $${idx++} OR LOWER(address) LIKE $${idx - 1} OR LOWER(area) LIKE $${idx - 1})`);
+        conditions.push(`(LOWER(p.neighborhood) LIKE $${idx++} OR LOWER(p.address) LIKE $${idx - 1} OR LOWER(p.area) LIKE $${idx - 1})`);
         values.push(term);
     }
 
@@ -298,30 +302,32 @@ async function getProperties(filters = {}) {
         const cat = (filters.category || filters.property_type).toLowerCase();
         
         if (cat !== 'all') {
-            conditions.push(`LOWER(property_type) = $${idx++}`);
+            conditions.push(`p.property_type = $${idx++}`);
             values.push(cat);
         }
     }
     if (filters.featured) {
-        conditions.push(`featured = true`);
+        conditions.push(`p.featured = true`);
     }
     if (filters.property_id) {
-        conditions.push(`(details->>'external_property_id' = $${idx++} OR id::text = $${idx - 1})`);
+        conditions.push(`(p.details->>'external_property_id' = $${idx++} OR p.id::text = $${idx - 1})`);
         values.push(filters.property_id);
     }
 
     // Hide soft-deleted rows from any caller. Wrapped in a try-tolerant check
     // via COALESCE so the query still works on environments that haven't run
     // migration 012 yet.
-    conditions.push(`(deleted_at IS NULL)`);
+    conditions.push(`(p.deleted_at IS NULL)`);
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
     const limit = filters.limit || 50;
 
     const query = `
-        SELECT * FROM properties
+        SELECT p.*, pc.name as category_name
+        FROM properties p
+        LEFT JOIN property_categories pc ON p.property_type = pc.slug
         ${whereClause}
-        ORDER BY featured DESC, COALESCE(sort_order, 0) DESC, updated_at DESC
+        ORDER BY p.featured DESC, COALESCE(p.sort_order, 0) DESC, p.updated_at DESC
         LIMIT ${limit}
     `;
 
@@ -531,17 +537,10 @@ async function saveSubscription(email) {
 }
 
 async function getPropertyFilters() {
-    // Mirror the 8 categories from the Admin Dashboard
-    return [
-        { name: 'Apartment', slug: 'apartment' },
-        { name: 'House', slug: 'house' },
-        { name: 'Duplex', slug: 'duplex' },
-        { name: 'Bungalow', slug: 'bungalow' },
-        { name: 'Land', slug: 'land' },
-        { name: 'Commercial', slug: 'commercial' },
-        { name: 'Villa', slug: 'villa' },
-        { name: 'Penthouse', slug: 'penthouse' }
-    ];
+    const result = await pool.query(
+        `SELECT name, slug FROM property_categories WHERE is_active = true ORDER BY display_order`
+    );
+    return result.rows;
 }
 
 module.exports = {
