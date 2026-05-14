@@ -295,30 +295,11 @@ async function getProperties(filters = {}) {
     }
 
     if (filters.category || filters.property_type) {
-        const catStr = (filters.category || filters.property_type).toUpperCase();
+        const cat = (filters.category || filters.property_type).toLowerCase();
         
-        if (catStr === 'ALL') {
-            // No filter
-        } else if (catStr === 'LAND') {
-            conditions.push(`(LOWER(property_type) = 'land' OR title ~* '\\m(land|plot)\\M')`);
-        } else if (catStr === 'RETAIL SHOP') {
-            conditions.push(`(LOWER(property_type) = 'shop' OR LOWER(title) LIKE '%shop%' OR LOWER(title) LIKE '%retail%' OR LOWER(title) LIKE '%market%')`);
-        } else if (catStr === 'VILLA') {
-            conditions.push(`(LOWER(property_type) = 'villa' OR LOWER(title) LIKE '%villa%')`);
-        } else if (catStr === 'APARTMENT') {
-            conditions.push(`(LOWER(property_type) = 'flat' OR LOWER(title) LIKE '%apartment%' OR LOWER(title) LIKE '%flat%')`);
-        } else if (catStr === 'COMMERCIAL') {
-            conditions.push(`(LOWER(property_type) IN ('shop', 'office') OR LOWER(title) LIKE '%commercial%' OR LOWER(title) LIKE '%mall%' OR LOWER(title) LIKE '%market%' OR LOWER(title) LIKE '%plaza%')`);
-        } else if (catStr === 'LUXURY HOMES') {
-            conditions.push(`(LOWER(title) LIKE '%luxury%' OR LOWER(title) LIKE '%premium%' OR LOWER(title) LIKE '%exquisite%' OR LOWER(title) LIKE '%mansion%' OR LOWER(title) LIKE '%smart villa%')`);
-        } else if (catStr === 'SINGLE FAMILY HOME') {
-            conditions.push(`(LOWER(property_type) IN ('detached', 'semi-detached', 'duplex', 'villa') OR LOWER(title) LIKE '%detached%' OR LOWER(title) LIKE '%duplex%')`);
-        } else if (catStr === 'OFFICE SPACE') {
-            conditions.push(`(LOWER(title) LIKE '%office%')`);
-        } else {
-            // Generic fallback
-            conditions.push(`(LOWER(property_type) LIKE $${idx++} OR LOWER(title) LIKE $${idx - 1})`);
-            values.push(`%${catStr.toLowerCase()}%`);
+        if (cat !== 'all') {
+            conditions.push(`LOWER(property_type) = $${idx++}`);
+            values.push(cat);
         }
     }
     if (filters.featured) {
@@ -549,6 +530,20 @@ async function saveSubscription(email) {
     return result.rows[0];
 }
 
+async function getPropertyFilters() {
+    // Mirror the 8 categories from the Admin Dashboard
+    return [
+        { name: 'Apartment', slug: 'apartment' },
+        { name: 'House', slug: 'house' },
+        { name: 'Duplex', slug: 'duplex' },
+        { name: 'Bungalow', slug: 'bungalow' },
+        { name: 'Land', slug: 'land' },
+        { name: 'Commercial', slug: 'commercial' },
+        { name: 'Villa', slug: 'villa' },
+        { name: 'Penthouse', slug: 'penthouse' }
+    ];
+}
+
 module.exports = {
     // Sessions
     createSession, getSession, updateSession, addMessageToSession, getSessions,
@@ -561,4 +556,6 @@ module.exports = {
     saveAppointment, getAppointments, updateAppointment, checkAppointmentConflict,
     // Subscriptions
     saveSubscription,
+    // Filters
+    getPropertyFilters,
 };
