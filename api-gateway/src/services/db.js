@@ -8,6 +8,31 @@
 
 const { pool } = require('../config/database');
 
+// Taxonomy cache to avoid repeated joins and provide failure isolation
+let taxonomyCache = {
+    map: new Map(),
+    list: [],
+    lastUpdated: 0
+};
+
+async function refreshTaxonomy() {
+    try {
+        const result = await pool.query(
+            `SELECT name, slug FROM property_categories WHERE is_active = true ORDER BY display_order`
+        );
+        const newMap = new Map();
+        result.rows.forEach(row => newMap.set(row.slug, row.name));
+        
+        taxonomyCache.map = newMap;
+        taxonomyCache.list = result.rows;
+        taxonomyCache.lastUpdated = Date.now();
+        return true;
+    } catch (err) {
+        console.error('[DB] Failed to refresh taxonomy cache:', err.message);
+        return false;
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // SESSIONS
 // ─────────────────────────────────────────────────────────────────────────────
@@ -222,13 +247,17 @@ function mapPropertyRow(row) {
         ? row.details.external_property_id 
         : `PB-${cityCode}-${String(row.id).padStart(4, '0')}`;
 
+    // Map display name from cache (production hardening: no JOIN required)
+    const categoryName = taxonomyCache.map.get(row.property_type) || 
+                         (row.property_type ? row.property_type.charAt(0).toUpperCase() + row.property_type.slice(1) : "Property");
+    
     return {
         id: row.id,
         property_id: property_id,
         title: row.title,
         slug: row.slug,
-        category: category,
-        type: category,
+        category: categoryName,
+        type: categoryName,
         price: row.price,
         priceLabel: priceLabel,
         areaLabel: row.details?.area_label || null,
@@ -258,76 +287,74 @@ async function getProperties(filters = {}) {
 
     // Filter by verification status
     if (filters.verifiedOnly === true) {
-        conditions.push(`p.verification_status = 'verified'`);
+        conditions.push(`verification_status = 'verified'`);
     }
 
     if (filters.transaction_type || filters.type) {
         const typeStr = (filters.transaction_type || filters.type).toLowerCase();
         if (typeStr !== 'all') {
             const dbType = typeStr.includes('rent') ? 'rent' : 'sale';
-            conditions.push(`p.listing_type = $${idx++}`);
+            conditions.push(`listing_type = $${idx++}`);
             values.push(dbType);
         }
     }
     if (filters.status) {
         const statusStr = filters.status.toLowerCase();
         if (statusStr !== 'all') {
-            conditions.push(`LOWER(p.status) = $${idx++}`);
+            conditions.push(`LOWER(status) = $${idx++}`);
             values.push(statusStr);
         }
     }
     if (filters.bedrooms) {
-        conditions.push(`p.bedrooms = $${idx++}`);
+        conditions.push(`bedrooms = $${idx++}`);
         values.push(parseInt(filters.bedrooms));
     }
     if (filters.bathrooms) {
-        conditions.push(`p.bathrooms = $${idx++}`);
+        conditions.push(`bathrooms = $${idx++}`);
         values.push(parseInt(filters.bathrooms));
     }
     if (filters.min_price) {
-        conditions.push(`p.price >= $${idx++}`);
+        conditions.push(`price >= $${idx++}`);
         values.push(filters.min_price);
     }
     if (filters.max_price) {
-        conditions.push(`p.price <= $${idx++}`);
+        conditions.push(`price <= $${idx++}`);
         values.push(filters.max_price);
     }
     if (filters.neighbourhood) {
         const term = `%${filters.neighbourhood.toLowerCase()}%`;
-        conditions.push(`(LOWER(p.neighborhood) LIKE $${idx++} OR LOWER(p.address) LIKE $${idx - 1} OR LOWER(p.area) LIKE $${idx - 1})`);
+        conditions.push(`(LOWER(neighborhood) LIKE $${idx++} OR LOWER(address) LIKE $${idx - 1} OR LOWER(area) LIKE $${idx - 1})`);
         values.push(term);
     }
 
     if (filters.category || filters.property_type) {
         const cat = (filters.category || filters.property_type).toLowerCase();
         
-        if (cat !== 'all') {
-            conditions.push(`p.property_type = $${idx++}`);
+        if (cat && cat !== 'all' && cat !== 'undefined' && cat !== 'null') {
+            conditions.push(`property_type = $${idx++}`);
             values.push(cat);
         }
     }
     if (filters.featured) {
-        conditions.push(`p.featured = true`);
+        conditions.push(`featured = true`);
     }
     if (filters.property_id) {
-        conditions.push(`(p.details->>'external_property_id' = $${idx++} OR p.id::text = $${idx - 1})`);
+        conditions.push(`(details->>'external_property_id' = $${idx++} OR id::text = $${idx - 1})`);
         values.push(filters.property_id);
     }
 
     // Hide soft-deleted rows from any caller. Wrapped in a try-tolerant check
     // via COALESCE so the query still works on environments that haven't run
     // migration 012 yet.
-    conditions.push(`(p.deleted_at IS NULL)`);
+    conditions.push(`(deleted_at IS NULL)`);
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
     const limit = filters.limit || 50;
 
     const query = `
-        SELECT p.*, pc.name as category_name
-        FROM properties p
-        LEFT JOIN property_categories pc ON p.property_type = pc.slug
+        SELECT * FROM properties
         ${whereClause}
-        ORDER BY p.featured DESC, COALESCE(p.sort_order, 0) DESC, p.updated_at DESC
+        ORDER BY featured DESC, COALESCE(sort_order, 0) DESC, updated_at DESC
         LIMIT ${limit}
     `;
 
@@ -537,13 +564,16 @@ async function saveSubscription(email) {
 }
 
 async function getPropertyFilters() {
-    const result = await pool.query(
-        `SELECT name, slug FROM property_categories WHERE is_active = true ORDER BY display_order`
-    );
-    return result.rows;
+    // Refresh cache if empty or older than 5 minutes (lazy loading)
+    if (taxonomyCache.list.length === 0 || (Date.now() - taxonomyCache.lastUpdated > 300000)) {
+        await refreshTaxonomy();
+    }
+    return taxonomyCache.list;
 }
 
 module.exports = {
+    taxonomyCache,
+    refreshTaxonomy,
     // Sessions
     createSession, getSession, updateSession, addMessageToSession, getSessions,
     updateSessionSummary, pruneExpiredSessions,

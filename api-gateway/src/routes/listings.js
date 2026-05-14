@@ -46,7 +46,12 @@ router.get('/filters', async (req, res) => {
         res.json({ success: true, data: filters });
     } catch (err) {
         console.error('GET /listings/filters error:', err.message);
-        res.status(500).json({ success: false, error: 'Taxonomy cannot be loaded' });
+        // Safe-fail: Return success: false but do not crash or 500 the listings page
+        res.json({ 
+            success: false, 
+            error: 'taxonomy_unavailable',
+            data: [] 
+        });
     }
 });
 
