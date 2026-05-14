@@ -157,6 +157,32 @@ router.get('/', async (req, res) => {
 });
 
 /**
+ * GET /listings/filters - Get dynamic taxonomy for filters
+ */
+router.get('/filters', async (req, res) => {
+    try {
+        const { getPropertyFilters } = require('../services/db');
+        const filters = await getPropertyFilters();
+        res.json({ success: true, data: filters });
+    } catch (err) {
+        console.error('GET /listings/filters error:', err.message);
+        res.json({ 
+            success: true, 
+            data: [
+                { name: 'Apartment', slug: 'apartment' },
+                { name: 'House', slug: 'house' },
+                { name: 'Duplex', slug: 'duplex' },
+                { name: 'Bungalow', slug: 'bungalow' },
+                { name: 'Land', slug: 'land' },
+                { name: 'Commercial', slug: 'commercial' },
+                { name: 'Villa', slug: 'villa' },
+                { name: 'Penthouse', slug: 'penthouse' }
+            ]
+        });
+    }
+});
+
+/**
  * GET /listings/search - Semantic search powered by Vertex AI & Gemini
  */
 router.get('/search', async (req, res) => {
