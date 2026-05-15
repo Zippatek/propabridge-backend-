@@ -16,8 +16,7 @@
  *   • AI-based    — Gemini Flash (gemini-2.5-flash) called in batches of 5,
  *                   strictly told to never fabricate facts.
 
- *
- * The AI layer is best-effort: if ANTHROPIC_API_KEY is not set or the call
+ * The AI layer is best-effort: if GEMINI_API_KEY is not set or the call
  * fails, we still return rule findings.
  */
 
@@ -329,45 +328,34 @@ function parseIssueRef(ref) {
 }
 
 async function aiAutofixSuggest(row, targetFields) {
-    const apiKey = process.env.ANTHROPIC_API_KEY;
-    if (!apiKey) return { error: 'ANTHROPIC_API_KEY not configured' };
-    const body = {
-        model: ANTHROPIC_MODEL,
-        max_tokens: 2500,
-        system: AI_AUTOFIX_SYSTEM,
-        messages: [
-            {
-                role: 'user',
-                content: JSON.stringify({
-                    row: rowJsonForAutofixAi(row),
-                    targetFields,
-                }),
-            },
-        ],
-    };
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) return { error: 'GEMINI_API_KEY not configured' };
+
     try {
-        const res = await fetch(ANTHROPIC_URL, {
-            method: 'POST',
-            headers: {
-                'content-type': 'application/json',
-                'x-api-key': apiKey,
-                'anthropic-version': '2023-06-01',
-            },
-            body: JSON.stringify(body),
+        const genAI = new GoogleGenerativeAI(apiKey);
+        const model = genAI.getGenerativeModel({
+            model: GEMINI_MODEL,
+            systemInstruction: AI_AUTOFIX_SYSTEM,
         });
-        if (!res.ok) {
-            const t = await res.text().catch(() => '');
-            console.error('[property-audit autofix ai]', res.status, t);
-            return { error: `Anthropic error (${res.status})` };
-        }
-        const json = await res.json();
-        const text = (json.content || []).filter(c => c.type === 'text').map(c => c.text).join('').trim();
-        const m = text.match(/\{[\s\S]*\}/);
+
+        const prompt = JSON.stringify({
+            row: rowJsonForAutofixAi(row),
+            targetFields,
+        });
+
+        const result = await model.generateContent(prompt);
+        const response = await result.response;
+        const text = response.text().trim();
+
+        // Remove potential markdown blocks
+        const jsonStr = text.replace(/^```json/, '').replace(/```$/, '').trim();
+        const m = jsonStr.match(/\{[\s\S]*\}/);
         if (!m) return { error: 'AI returned no JSON object' };
+        
         const parsed = JSON.parse(m[0]);
         return { parsed };
     } catch (e) {
-        console.error('[property-audit autofix ai] failed:', e.message);
+        console.error('[property-audit ai-autofix] failed:', e.message);
         return { error: e.message };
     }
 }
