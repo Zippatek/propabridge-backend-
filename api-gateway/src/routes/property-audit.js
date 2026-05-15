@@ -23,8 +23,20 @@
 
 const express = require('express');
 const router = express.Router();
+const crypto = require('crypto');
 const { pool } = require('../config/database');
+const quality = require('../services/quality');
 const { normalizeListingType } = require('../utils/normalizeListingType');
+
+/**
+ * @param {string} propertyId
+ * @param {string} field
+ * @param {string} issueType
+ * @returns {string}
+ */
+function getFindingHash(propertyId, field, issueType) {
+    return crypto.createHash('md5').update(`${propertyId}|${field}|${issueType}`).digest('hex');
+}
 
 const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
 function verifyAdminRole(req, res, next) {
@@ -51,45 +63,45 @@ function ruleCheck(p, duplicateSlugs) {
     for (const f of REQUIRED_FIELDS) {
         const v = p[f];
         if (v === null || v === undefined || v === '' || (typeof v === 'number' && Number.isNaN(v))) {
-            issues.push({ field: f, severity: 'high', message: `Missing required field: ${f}` });
+            issues.push({ field: f, severity: 'high', message: `Missing required field: ${f}`, issue_type: 'missing_field' });
         }
     }
     if (typeof p.description === 'string' && p.description.trim().length > 0 && p.description.trim().length < 60) {
-        issues.push({ field: 'description', severity: 'medium', message: `Description too short (${p.description.trim().length} chars; min 60)` });
+        issues.push({ field: 'description', severity: 'medium', message: `Description too short (${p.description.trim().length} chars; min 60)`, issue_type: 'too_short' });
     }
     const price = Number(p.price);
     if (Number.isFinite(price) && price <= 0) {
-        issues.push({ field: 'price', severity: 'high', message: 'Price is zero or negative' });
+        issues.push({ field: 'price', severity: 'high', message: 'Price is zero or negative', issue_type: 'invalid_price' });
     }
     const beds = Number(p.bedrooms);
     if (Number.isFinite(beds) && beds > 15) {
-        issues.push({ field: 'bedrooms', severity: 'medium', message: `Bedrooms count looks absurd (${beds})` });
+        issues.push({ field: 'bedrooms', severity: 'medium', message: `Bedrooms count looks absurd (${beds})`, issue_type: 'absurd_value' });
     }
     const baths = Number(p.bathrooms);
     if (Number.isFinite(baths) && baths > 15) {
-        issues.push({ field: 'bathrooms', severity: 'medium', message: `Bathrooms count looks absurd (${baths})` });
+        issues.push({ field: 'bathrooms', severity: 'medium', message: `Bathrooms count looks absurd (${baths})`, issue_type: 'absurd_value' });
     }
     const imgs = Array.isArray(p.images) ? p.images : [];
     if (imgs.length === 0 && !p.cover_image_url) {
-        issues.push({ field: 'images', severity: 'high', message: 'No images on listing' });
+        issues.push({ field: 'images', severity: 'high', message: 'No images on listing', issue_type: 'missing_images' });
     }
     if (!p.slug || String(p.slug).trim() === '') {
-        issues.push({ field: 'slug', severity: 'medium', message: 'Slug is missing' });
+        issues.push({ field: 'slug', severity: 'medium', message: 'Slug is missing', issue_type: 'missing_slug' });
     } else if (duplicateSlugs.has(String(p.slug))) {
-        issues.push({ field: 'slug', severity: 'high', message: `Slug "${p.slug}" is duplicated across multiple listings` });
+        issues.push({ field: 'slug', severity: 'high', message: `Slug "${p.slug}" is duplicated across multiple listings`, issue_type: 'duplicate_slug' });
     }
     if (p.currency && !['NGN', 'USD'].includes(String(p.currency).toUpperCase())) {
-        issues.push({ field: 'currency', severity: 'low', message: `Unusual currency: ${p.currency}` });
+        issues.push({ field: 'currency', severity: 'low', message: `Unusual currency: ${p.currency}`, issue_type: 'unusual_currency' });
     }
     if (p.construction_status) {
         const VALID = ['finished', 'semi_finished', 'under_construction', 'off_plan', 'plots'];
         if (!VALID.includes(String(p.construction_status))) {
-            issues.push({ field: 'construction_status', severity: 'low', message: `Invalid construction_status: ${p.construction_status}` });
+            issues.push({ field: 'construction_status', severity: 'low', message: `Invalid construction_status: ${p.construction_status}`, issue_type: 'invalid_value' });
         }
     }
     const size = Number(p.size_sqm);
     if (Number.isFinite(size) && size > 0 && size < 10) {
-        issues.push({ field: 'size_sqm', severity: 'medium', message: `size_sqm suspiciously small (${size})` });
+        issues.push({ field: 'size_sqm', severity: 'medium', message: `size_sqm suspiciously small (${size})`, issue_type: 'suspicious_value' });
     }
     return issues;
 }
@@ -112,9 +124,10 @@ HARD RULES — NEVER VIOLATE:
 - If a field is plausible given the other fields, do not flag it.
 - Do NOT comment on missing fields — those are handled by the rule checker.
 - Be concise and specific. Each message must reference an actual value from the row.
+- You MUST provide a stable issueType for each finding (e.g., 'contradiction', 'suspicious_value', 'formatting_issue').
 
 Respond with ONLY a JSON object of shape:
-{"results":[{"propertyId":"<id>","issues":[{"field":"<col>","severity":"low|medium|high","message":"<short>","suggestion":"<optional>"}]}]}
+{"results":[{"propertyId":"<id>","issues":[{"field":"<col>","severity":"low|medium|high","message":"<short>","suggestion":"<optional>","issueType":"<slug>"}]}]}
 If a row has no issues, return an empty issues array for it. Do not wrap in markdown.`;
 
 async function aiBatchCheck(batch) {
@@ -192,6 +205,7 @@ async function runScan(limit, { useAi = true } = {}) {
                         severity: ['low', 'medium', 'high'].includes(issue.severity) ? issue.severity : 'low',
                         message: String(issue.message),
                         suggestion: issue.suggestion ? String(issue.suggestion) : undefined,
+                        issue_type: issue.issueType ? String(issue.issueType) : 'ai_anomaly',
                         source: 'ai',
                     });
                 }
@@ -393,19 +407,74 @@ async function runScanSingleProperty(propertyId, { useAi = true } = {}) {
     };
 }
 
-async function replaceAuditsForProperty(propertyId, scanItem, fixLogAppend) {
-    await pool.query(`DELETE FROM property_audits WHERE property_id = $1`, [propertyId]);
-    if (!scanItem.issues || scanItem.issues.length === 0) return;
-    const sev = highestSeverity(scanItem.issues);
-    let fixLogJson = '[]';
-    if (fixLogAppend && fixLogAppend.length > 0) {
-        fixLogJson = JSON.stringify(fixLogAppend);
-    }
-    await pool.query(
-        `INSERT INTO property_audits (property_id, issues, severity, fix_log)
-         VALUES ($1, $2::jsonb, $3, $4::jsonb)`,
-        [propertyId, JSON.stringify(scanItem.issues), sev, fixLogJson]
+async function upsertIssue(client, propertyId, issue, scanId) {
+    const hash = getFindingHash(propertyId, issue.field, issue.issue_type);
+    await client.query(
+        `INSERT INTO property_audits (
+            finding_hash, property_id, field, issue_type, severity, message, suggestion, status, scan_id, last_seen_at, source
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, 'OPEN', $8, NOW(), $9)
+        ON CONFLICT (finding_hash)
+        DO UPDATE SET
+            severity = EXCLUDED.severity,
+            message = EXCLUDED.message,
+            suggestion = EXCLUDED.suggestion,
+            status = 'OPEN',
+            scan_id = EXCLUDED.scan_id,
+            last_seen_at = NOW(),
+            source = EXCLUDED.source,
+            occurrence_count = property_audits.occurrence_count + 1`,
+        [hash, propertyId, issue.field, issue.issue_type, issue.severity, issue.message, issue.suggestion, scanId, issue.source || 'rule']
     );
+}
+
+async function resolveStaleIssues(client, propertyIds, scanId) {
+    // Mark as RESOLVED any 'OPEN' issues for the scanned properties that were NOT seen in this scan
+    const result = await client.query(
+        `UPDATE property_audits
+         SET status = 'RESOLVED', resolved_at = NOW()
+         WHERE property_id = ANY($1)
+           AND status = 'OPEN'
+           AND scan_id <> $2`,
+        [propertyIds, scanId]
+    );
+    return result.rowCount || 0;
+}
+
+async function replaceAuditsForProperty(propertyId, scanItem, fixLogAppend) {
+    const client = await pool.connect();
+    try {
+        const scanId = crypto.randomUUID();
+        await client.query('BEGIN');
+        
+        // 1. Upsert new findings
+        if (scanItem.issues && scanItem.issues.length > 0) {
+            for (const issue of scanItem.issues) {
+                await upsertIssue(client, propertyId, issue, scanId);
+            }
+        }
+
+        // 2. Resolve missing findings for this property
+        await resolveStaleIssues(client, [propertyId], scanId);
+
+        // 3. Append to fix log if provided
+        if (fixLogAppend && fixLogAppend.length > 0) {
+            await client.query(
+                `UPDATE property_audits 
+                 SET fix_log = fix_log || $1::jsonb
+                 WHERE property_id = $2`,
+                [JSON.stringify(fixLogAppend), propertyId]
+            );
+        }
+
+        await client.query('COMMIT');
+    } catch (e) {
+        await client.query('ROLLBACK');
+        console.error('[property-audit replaceAudits] failed:', e.message);
+        throw e;
+    } finally {
+        client.release();
+    }
 }
 
 /**
@@ -442,7 +511,7 @@ async function runPropertyAutofixJob({
         }
         const auditId = refs[0].auditId;
         const { rows: arows } = await pool.query(
-            `SELECT id, property_id, issues FROM property_audits WHERE id = $1`,
+            `SELECT finding_hash as id, property_id, field, issue_type, message, severity, suggestion FROM property_audits WHERE finding_hash = $1`,
             [auditId]
         );
         if (arows.length === 0 || String(arows[0].property_id) !== pid) {
@@ -450,20 +519,14 @@ async function runPropertyAutofixJob({
             err.statusCode = 400;
             throw err;
         }
-        const issues = Array.isArray(arows[0].issues) ? arows[0].issues : [];
-        const idxSet = new Set(refs.map(r => r.index));
-        scopedIssues = issues.filter((_, i) => idxSet.has(i));
+        scopedIssues = [arows[0]];
     } else {
         const { rows } = await pool.query(
-            `SELECT issues FROM property_audits
-             WHERE property_id = $1
-             ORDER BY created_at DESC
-             LIMIT 1`,
+            `SELECT field, issue_type, message, severity, suggestion FROM property_audits
+             WHERE property_id = $1 AND status = 'OPEN'`,
             [pid]
         );
-        if (rows.length > 0 && Array.isArray(rows[0].issues)) {
-            scopedIssues = rows[0].issues;
-        }
+        scopedIssues = rows;
     }
 
     const dupes = await findDuplicateSlugs();
@@ -636,21 +699,40 @@ router.post('/dispatch', verifyAdminRole, express.json(), async (req, res) => {
         const useAi = (req.body && req.body.ai) !== false && req.query.ai !== '0';
         const result = await runScan(limit, { useAi });
 
+        const scanId = crypto.randomUUID();
+        const client = await pool.connect();
         let persisted = 0;
-        for (const item of result.items) {
-            const sev = highestSeverity(item.issues);
-            try {
-                await pool.query(
-                    `INSERT INTO property_audits (property_id, issues, severity)
-                     VALUES ($1, $2::jsonb, $3)`,
-                    [item.propertyId, JSON.stringify(item.issues), sev]
-                );
-                persisted += 1;
-            } catch (e) {
-                console.error('[property-audit dispatch] insert failed:', e.message);
+        let resolvedCount = 0;
+
+        try {
+            await client.query('BEGIN');
+            const propertyIds = result.items.map(it => it.propertyId);
+
+            for (const item of result.items) {
+                for (const issue of item.issues) {
+                    await upsertIssue(client, item.propertyId, issue, scanId);
+                    persisted += 1;
+                }
             }
+
+            // Reconciliation Pass: Resolve issues that were NOT seen in this scan for these properties
+            if (propertyIds.length > 0) {
+                resolvedCount = await resolveStaleIssues(client, propertyIds, scanId);
+            }
+
+            await client.query('COMMIT');
+            res.json({ 
+                scanned: result.scanned, 
+                flagged: result.flagged, 
+                persisted, 
+                resolved: resolvedCount 
+            });
+        } catch (e) {
+            await client.query('ROLLBACK');
+            throw e;
+        } finally {
+            client.release();
         }
-        res.json({ scanned: result.scanned, flagged: result.flagged, persisted });
     } catch (err) {
         console.error('[property-audit dispatch]', err);
         res.status(500).json({ error: err.message });
@@ -724,23 +806,60 @@ router.get('/results', verifyAdminRole, async (req, res) => {
     try {
         const limit = Math.min(parseInt(req.query.limit) || 100, 500);
         const severity = req.query.severity || null;
+        const status = req.query.status || 'OPEN'; // Default to OPEN issues
+        
         const params = [limit];
-        let where = '';
+        let whereClauses = [];
+        
         if (severity) {
-            where = 'WHERE pa.severity = $2';
+            whereClauses.push(`pa.severity = $${params.length + 1}`);
             params.push(severity);
         }
+        
+        if (status && status !== 'all') {
+            whereClauses.push(`pa.status = $${params.length + 1}`);
+            params.push(status.toUpperCase());
+        }
+
+        const where = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+        
         const { rows } = await pool.query(
-            `SELECT pa.id, pa.property_id, pa.issues, pa.severity, pa.created_at, pa.fix_log,
-                    p.title AS property_title
+            `SELECT 
+                pa.property_id,
+                p.title AS property_title,
+                pa.property_id as id, -- For React key if needed
+                JSON_AGG(JSON_BUILD_OBJECT(
+                    'id', pa.finding_hash,
+                    'field', pa.field,
+                    'message', pa.message,
+                    'severity', pa.severity,
+                    'suggestion', pa.suggestion,
+                    'issueType', pa.issue_type,
+                    'status', pa.status,
+                    'source', pa.source,
+                    'last_seen_at', pa.last_seen_at,
+                    'created_at', pa.first_seen_at
+                )) AS issues,
+                MAX(pa.severity) as severity,
+                MAX(pa.last_seen_at) as created_at
              FROM property_audits pa
              LEFT JOIN properties p ON p.id::text = pa.property_id
              ${where}
-             ORDER BY pa.created_at DESC
+             GROUP BY pa.property_id, p.title
+             ORDER BY created_at DESC
              LIMIT $1`,
             params
         );
-        res.json({ items: rows, count: rows.length });
+
+        // Attach health scores
+        const pids = rows.map(r => r.property_id);
+        const scores = await quality.getBatchHealthScores(pids);
+        const items = rows.map(r => ({
+            ...r,
+            health_score: scores[r.property_id] || 100
+        }));
+
+        res.json({ items, count: items.length });
     } catch (err) {
         console.error('[property-audit results]', err);
         res.status(500).json({ error: err.message });
@@ -797,76 +916,5 @@ Example response: {"property_type": "terrace", "listing_type": "sale"}`;
     if (!m) throw new Error('AI returned invalid fix format');
     return JSON.parse(m[0]);
 }
-
-router.post('/autofix', verifyAdminRole, express.json(), async (req, res) => {
-    const { propertyId, issueIds, dryRun = false } = req.body;
-    if (!propertyId) return res.status(400).json({ error: 'propertyId required' });
-
-    const client = await pool.connect();
-    try {
-        // 1. Get current property and audit data
-        const { rows: pRows } = await client.query('SELECT * FROM properties WHERE id::text = $1', [propertyId]);
-        if (pRows.length === 0) return res.status(404).json({ error: 'Property not found' });
-        const property = pRows[0];
-
-        const { rows: aRows } = await client.query('SELECT * FROM property_audits WHERE property_id = $1', [propertyId]);
-        let issues = aRows.length > 0 ? (aRows[0].issues || []) : [];
-        
-        // Filter issues if specific IDs provided (format: auditRowId:index)
-        if (Array.isArray(issueIds)) {
-            issues = issues.filter((_, idx) => issueIds.includes(`${aRows[0].id}:${idx}`));
-        }
-
-        // 2. Generate fix via AI
-        const proposed = await generateAiFix(property, issues);
-        
-        // Whitelist allowed fields for safety
-        const ALLOWED = ['city', 'neighborhood', 'property_type', 'listing_type', 'bedrooms', 'bathrooms', 'size_sqm'];
-        const filteredProposed = {};
-        const patchedFields = [];
-        const skipped = [];
-
-        for (const [key, val] of Object.entries(proposed)) {
-            if (ALLOWED.includes(key)) {
-                filteredProposed[key] = val;
-                patchedFields.push(key);
-            } else {
-                skipped.push({ field: key, reason: 'Field not in autofix whitelist' });
-            }
-        }
-
-        if (dryRun) {
-            return res.json({
-                proposed: filteredProposed,
-                before: property,
-                patchedFields,
-                skipped,
-                dryRun: true
-            });
-        }
-
-        // 3. Apply fix
-        if (patchedFields.length > 0) {
-            const sets = [];
-            const params = [];
-            for (const [key, val] of Object.entries(filteredProposed)) {
-                sets.push(`${key} = $${params.length + 1}`);
-                params.push(typeof val === 'object' ? JSON.stringify(val) : val);
-            }
-            params.push(propertyId);
-            await client.query(`UPDATE properties SET ${sets.join(', ')} WHERE id::text = $${params.length}`, params);
-        }
-
-        // 4. Cleanup audit if fully resolved (or just delete for now to refresh)
-        await client.query('DELETE FROM property_audits WHERE property_id = $1', [propertyId]);
-
-        res.json({ success: true, applied: true, patchedFields });
-    } catch (err) {
-        console.error('[property-audit autofix]', err);
-        res.status(500).json({ error: err.message });
-    } finally {
-        client.release();
-    }
-});
 
 module.exports = router;

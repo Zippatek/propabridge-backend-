@@ -284,7 +284,9 @@ router.get('/listings', verifyAgencyToken, async (req, res) => {
                     l.views, l.favorites AS leads, l.created_at,
                     (SELECT COUNT(*) FROM verification_findings vf
                        JOIN listing_verifications lv ON lv.id = vf.verification_id
-                      WHERE lv.listing_id::text = l.id::text AND vf.state = 'open' AND vf.severity = 'block') AS open_blocks
+                      WHERE lv.listing_id::text = l.id::text AND vf.state = 'open' AND vf.severity = 'block') AS open_blocks,
+                    (SELECT COUNT(*) FROM property_audits pa
+                      WHERE pa.property_id = l.id::text AND pa.status = 'OPEN') AS open_audits
              FROM properties l ${where}
              ORDER BY l.created_at DESC
              LIMIT $${limitIdx}`,
