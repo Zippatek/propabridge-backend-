@@ -323,13 +323,9 @@ function targetFieldsFromIssues(issues) {
 }
 
 function parseIssueRef(ref) {
-    const s = String(ref);
-    const idx = s.lastIndexOf(':');
-    if (idx <= 0) return null;
-    const auditId = s.slice(0, idx);
-    const index = parseInt(s.slice(idx + 1), 10);
-    if (!/^[0-9a-f-]{36}$/i.test(auditId) || !Number.isFinite(index)) return null;
-    return { auditId, index };
+    const s = String(ref || '').trim();
+    if (!/^[0-9a-f]{32}$/i.test(s)) return null;
+    return { auditId: s };
 }
 
 async function aiAutofixSuggest(row, targetFields) {
@@ -771,12 +767,10 @@ router.post('/autofix-batch', verifyAdminRole, express.json(), async (req, res) 
     try {
         const limit = Math.min(Math.max(parseInt((req.body && req.body.limit) || 10, 10) || 10, 1), 50);
         const { rows } = await pool.query(
-            `SELECT property_id FROM (
-                 SELECT DISTINCT ON (property_id) property_id, created_at AS ca
-                 FROM property_audits
-                 WHERE jsonb_array_length(COALESCE(issues, '[]'::jsonb)) > 0
-                 ORDER BY property_id, created_at DESC
-             ) x
+            `SELECT property_id, MAX(last_seen_at) as ca
+             FROM property_audits
+             WHERE status = 'OPEN'
+             GROUP BY property_id
              ORDER BY ca DESC
              LIMIT $1`,
             [limit]
