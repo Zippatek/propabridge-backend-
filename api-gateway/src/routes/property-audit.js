@@ -6,18 +6,18 @@
  *   GET  /admin/property-audit?limit=200          → live scan, returns issues
  *   POST /admin/property-audit/dispatch           → run + persist into property_audits
  *   GET  /admin/property-audit/results?...        → read recent audits from table
- *   POST /admin/property-audit/autofix            → Claude infer gaps, optional PATCH + audit refresh
+ *   POST /admin/property-audit/autofix            → Gemini infers gaps, optional PATCH + audit refresh
  *   POST /admin/property-audit/autofix-batch      → same for up to N recent audited rows
  *
  * Findings come from two layers:
  *
  *   • Rule-based  — exact, cheap; field-level checks (missing required, absurd
  *                   values, slug duplicates, etc).
- *   • AI-based    — Gemini Flash (gemini-2.5-flash) called in batches of 5,
- *                   strictly told to never fabricate facts.
-
- * The AI layer is best-effort: if GEMINI_API_KEY is not set or the call
- * fails, we still return rule findings.
+ *   • AI-based    — Google Gemini (default gemini-2.5-flash; override via env)
+ *                   called in batches of 5, strictly told to never fabricate facts.
+ *
+ * The AI layer is best-effort: if GOOGLE_API_KEY / GEMINI_API_KEY is not set or
+ * the call fails, we still return rule findings.
  *
  * 🧠 HARD ARCHITECTURAL RULE:
  * Audit system MUST NOT depend on raw database schema for property metadata.
@@ -57,10 +57,86 @@ const REQUIRED_FIELDS = [
     'title', 'city', 'price', 'listing_type', 'property_type', 'cover_image_url', 'description',
 ];
 
+/** Combined marketing copy for per-sqm / rent-sale heuristics */
+function listingTextBlob(p) {
+    return [
+        typeof p.description === 'string' ? p.description : '',
+        typeof p.overview === 'string' ? p.overview : '',
+        typeof p.summary === 'string' ? p.summary : '',
+        typeof p.title === 'string' ? p.title : '',
+    ]
+        .join('\n')
+        .toLowerCase();
+}
+
+const _PER_SQM_DOC_RE = /\b(per\s*sqm|per\s*sq\s*m|\/sqm|psqm|per\s*annum\s*per\s*sqm|per\s*m\s*2|m²|sqm)\b/i;
+
+function hasPerSqmDocumentation(p) {
+    return _PER_SQM_DOC_RE.test(listingTextBlob(p));
+}
+
+/**
+ * Optional analyst note for API consumers (no extra DB column).
+ * @param {Record<string, unknown>} p
+ * @returns {string|null}
+ */
+function inferPricingModelNotes(p) {
+    const parts = [];
+    const lt = normalizeListingType(p.listing_type);
+    const intent = String(p.intent || '')
+        .trim()
+        .toLowerCase();
+    if (lt && intent) {
+        const rentLike = lt === 'rent';
+        const intentRent = /\b(rent|let|lease)\b/.test(intent) || intent === 'rent';
+        const intentSale = /\b(buy|sale|purchase|invest)\b/.test(intent) || intent === 'buy' || intent === 'sale';
+        if (rentLike && intentSale) {
+            parts.push('Intent suggests buy/sale but listing_type is rent — confirm annual rent vs total sale semantics');
+        }
+        if (!rentLike && intentRent) {
+            parts.push('Intent suggests rent but listing_type is sale — verify price is full purchase not rent');
+        }
+    }
+    if (lt === 'rent' && hasPerSqmDocumentation(p)) {
+        parts.push('Copy references per sqm — headline price may be rate/area/month not total annual (NGN context)');
+    }
+    const pt = String(p.property_type || '').toLowerCase();
+    const isLand = pt === 'land' || /\b(plot|plots|acre)\b/.test(pt);
+    if (isLand && hasPerSqmDocumentation(p)) {
+        parts.push('Land/plot: price may be per-sqm while built/plot fields are absolute areas');
+    }
+    return parts.length ? parts.join(' · ') : null;
+}
+
+/**
+ * Babban-style: tiny built vs large plot with per-sqm language → avoid treating headline as full parcel price.
+ */
+function landPerSqmHeuristic(p) {
+    const blob = listingTextBlob(p);
+    if (!_PER_SQM_DOC_RE.test(blob) && !/\b(per\s*plot|per\s*acre)\b/i.test(blob)) return null;
+    const plot = Number(p.declared_plot_size_sqm);
+    const built = Number(p.built_up_area_sqm);
+    const size = Number(p.size_sqm);
+    const pt = String(p.property_type || '').toLowerCase();
+    const isLand = pt === 'land' || /\b(plot|plots|acre)\b/.test(pt);
+    if (!Number.isFinite(plot) || plot <= 0) return null;
+    if (Number.isFinite(built) && built > 0 && plot / built >= 25) {
+        return { active: true, reason: 'Large declared plot vs small built-up area with per-area phrasing — verify price unit' };
+    }
+    if (Number.isFinite(size) && size > 0 && plot / size >= 25) {
+        return { active: true, reason: 'Declared plot much larger than size_sqm with per-area phrasing — headline may be partial/rate' };
+    }
+    const cs = String(p.construction_status || '').toLowerCase();
+    if ((cs === 'plots' || isLand) && plot > 500) {
+        return { active: true, reason: 'Plot/land listing with per-area language — price may be rate not full parcel' };
+    }
+    return null;
+}
+
 /**
  * @param {Record<string, unknown>} p
  * @param {Set<string>} duplicateSlugs
- * @returns {{field: string, severity: 'high'|'medium'|'low', message: string, suggestion?: string}[]}
+ * @returns {{field: string, severity: 'high'|'medium'|'low', message: string, suggestion?: string, issueType?: string}[]}
  */
 function ruleCheck(p, duplicateSlugs) {
     const issues = [];
@@ -74,8 +150,51 @@ function ruleCheck(p, duplicateSlugs) {
         issues.push({ field: 'description', severity: 'medium', message: `Description too short (${p.description.trim().length} chars; min 60)`, issue_type: 'too_short' });
     }
     const price = Number(p.price);
+    const ltNorm = normalizeListingType(p.listing_type);
+    const currency = String(p.currency || '').toUpperCase();
+    const sizeSqm = Number(p.size_sqm);
+
     if (Number.isFinite(price) && price <= 0) {
-        issues.push({ field: 'price', severity: 'high', message: 'Price is zero or negative', issue_type: 'invalid_price' });
+        const rentDoc = ltNorm === 'rent' && currency === 'NGN' && hasPerSqmDocumentation(p);
+        if (rentDoc) {
+            issues.push({
+                field: 'price',
+                severity: 'low',
+                message: 'Price is zero or unset while copy documents per-sqm or per-period pricing — confirm stored total vs rate',
+                issue_type: 'informational_price_per_sqm',
+            });
+        } else {
+            issues.push({ field: 'price', severity: 'high', message: 'Price is zero or negative', issue_type: 'invalid_price' });
+        }
+    } else if (
+        Number.isFinite(price) &&
+        price > 0 &&
+        ltNorm === 'rent' &&
+        currency === 'NGN' &&
+        hasPerSqmDocumentation(p) &&
+        Number.isFinite(sizeSqm) &&
+        sizeSqm > 0
+    ) {
+        const impliedAnnualPsqm = (price * 12) / sizeSqm;
+        if (impliedAnnualPsqm < 500 && price < sizeSqm * 800) {
+            issues.push({
+                field: 'price',
+                severity: 'low',
+                message:
+                    'Rent listing: headline price is small vs size — may be per-sqm/month rate in the price field (check description for per-sqm / per annum per sqm)',
+                issue_type: 'informational_price_per_sqm',
+            });
+        }
+    }
+
+    const landHint = landPerSqmHeuristic(p);
+    if (landHint && Number.isFinite(price) && price > 0 && price < 500000 && hasPerSqmDocumentation(p)) {
+        issues.push({
+            field: 'price',
+            severity: 'low',
+            message: `${landHint.reason}; low headline vs plot context — not treating as missing total price`,
+            issue_type: 'informational_price_per_sqm',
+        });
     }
     const beds = Number(p.bedrooms);
     if (Number.isFinite(beds) && beds > 15) {
@@ -117,11 +236,103 @@ function highestSeverity(issues) {
     return 'none';
 }
 
-const { GoogleGenerativeAI } = require('@google/generative-ai');
-const GEMINI_MODEL = 'gemini-2.5-flash';
+// ─── AI batch check (Google Gemini REST) ───────────────────────────────────
+
+const GEMINI_REST_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
+
+function getGeminiApiKey() {
+    return String(process.env.GOOGLE_API_KEY || process.env.GEMINI_API_KEY || '').trim();
+}
+
+function geminiPropertyAuditModel() {
+    return String(process.env.GEMINI_PROPERTY_AUDIT_MODEL || '').trim() || 'gemini-2.5-flash';
+}
+
+function geminiPropertyAutofixModel() {
+    const alt = String(process.env.GEMINI_PROPERTY_AUTOFIX_MODEL || '').trim();
+    return alt || geminiPropertyAuditModel();
+}
+
+/**
+ * Strip common ``` / ```json fences around model output before JSON.parse.
+ */
+function stripModelJsonFences(raw) {
+    let t = String(raw || '').trim();
+    if (!t.startsWith('```')) return t;
+    t = t.replace(/^```(?:json|JSON)?\s*\r?\n?/, '');
+    const close = t.lastIndexOf('```');
+    if (close !== -1) t = t.slice(0, close);
+    return t.trim();
+}
+
+/**
+ * Pull first top-level `{ ... }` block from normalized text (handles minor fence noise).
+ */
+function extractJsonObjectString(text) {
+    const cleaned = stripModelJsonFences(text);
+    const m = cleaned.match(/\{[\s\S]*\}/);
+    return m ? m[0] : null;
+}
+
+function geminiResponseText(respJson) {
+    const parts = respJson?.candidates?.[0]?.content?.parts;
+    if (!Array.isArray(parts)) return '';
+    return parts.map(p => (p && typeof p.text === 'string' ? p.text : '')).join('').trim();
+}
+
+/**
+ * @param {{ model: string, systemInstruction: string, userText: string, maxOutputTokens: number }} p
+ */
+async function geminiGenerateContent({ model, systemInstruction, userText, maxOutputTokens }) {
+    const apiKey = getGeminiApiKey();
+    if (!apiKey) {
+        return { ok: false, status: 0, bodyText: '', error: 'no_api_key' };
+    }
+    const url = `${GEMINI_REST_BASE}/${encodeURIComponent(model)}:generateContent`;
+    const body = {
+        systemInstruction: { parts: [{ text: systemInstruction }] },
+        contents: [{ role: 'user', parts: [{ text: userText }] }],
+        generationConfig: {
+            maxOutputTokens,
+            responseMimeType: 'application/json',
+        },
+    };
+    try {
+        const res = await fetch(url, {
+            method: 'POST',
+            headers: {
+                'content-type': 'application/json',
+                'x-goog-api-key': apiKey,
+            },
+            body: JSON.stringify(body),
+        });
+        const bodyText = await res.text().catch(() => '');
+        if (!res.ok) {
+            return { ok: false, status: res.status, bodyText };
+        }
+        let json;
+        try {
+            json = JSON.parse(bodyText);
+        } catch {
+            return { ok: false, status: res.status, bodyText: 'Invalid JSON from Gemini' };
+        }
+        const text = geminiResponseText(json);
+        if (!text) {
+            return { ok: false, status: res.status, bodyText: bodyText.slice(0, 400) };
+        }
+        return { ok: true, status: res.status, text };
+    } catch (e) {
+        return { ok: false, status: 0, bodyText: e.message || String(e) };
+    }
+}
 
 const AI_SYSTEM = `You are an expert data-quality auditor for Nigerian real-estate listings.
 You will receive a JSON array of property rows. For each row you must report any anomalies, contradictions, or suspect values.
+
+SEMANTICS — BEFORE FLAGGING PRICE OR INTENT:
+- listing_type "rent" implies recurring rent (often annual for residential); "sale" is one-time purchase. Align with intent when present (buy/rent/invest).
+- When description/overview mentions per sqm, psqm, "/sqm", "per annum per sqm", the headline price may be a rate per unit area or per month per sqm — do NOT flag as "invalid" or "<=0" solely because the numeric value looks small vs total area; say it may be a unit rate if the text supports that.
+- Land/plot rows may carry per-sqm or per-plot pricing while declared_plot_size_sqm / built_up_area_sqm differ — prefer an informational note rather than a harsh contradiction.
 
 HARD RULES — NEVER VIOLATE:
 - Only flag issues based on the data supplied. Never invent facts, prices, or context.
@@ -134,25 +345,55 @@ Respond with ONLY a JSON object of shape:
 {"results":[{"propertyId":"<id>","issues":[{"field":"<col>","severity":"low|medium|high","message":"<short>","suggestion":"<optional>","issueType":"<slug>"}]}]}
 If a row has no issues, return an empty issues array for it. Do not wrap in markdown.`;
 
-async function aiBatchCheck(batch) {
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) return null;
-    
-    try {
-        const genAI = new GoogleGenerativeAI(apiKey);
-        const model = genAI.getGenerativeModel({ model: GEMINI_MODEL, systemInstruction: AI_SYSTEM });
+function compactRow(p) {
+    return {
+        id: String(p.id),
+        title: p.title,
+        city: p.city,
+        neighborhood: p.neighborhood,
+        listing_type: p.listing_type,
+        intent: p.intent,
+        property_type: p.property_type,
+        bedrooms: p.bedrooms,
+        bathrooms: p.bathrooms,
+        size_sqm: p.size_sqm,
+        declared_plot_size_sqm: p.declared_plot_size_sqm,
+        built_up_area_sqm: p.built_up_area_sqm,
+        price: p.price,
+        currency: p.currency,
+        construction_status: p.construction_status,
+        condition: p.condition,
+        description: typeof p.description === 'string' ? p.description.slice(0, 600) : null,
+        overview: typeof p.overview === 'string' ? p.overview.slice(0, 400) : null,
+        amenities: Array.isArray(p.amenities) ? p.amenities.slice(0, 20) : null,
+    };
+}
 
-        const prompt = `Review these property rows for data quality issues:\n${JSON.stringify(batch.map(compactRow))}`;
-        const result = await model.generateContent(prompt);
-        const response = await result.response;
-        const text = response.text().trim();
-        
-        const m = text.match(/\{[\s\S]*\}/);
-        if (!m) return null;
-        const parsed = JSON.parse(m[0]);
+async function aiBatchCheck(batch) {
+    if (!getGeminiApiKey()) return null;
+    const model = geminiPropertyAuditModel();
+    const userText = `Return ONLY raw JSON (no markdown). Rows:\n${JSON.stringify(batch.map(compactRow))}`;
+    try {
+        const out = await geminiGenerateContent({
+            model,
+            systemInstruction: `${AI_SYSTEM}\n\nYou must return ONLY raw JSON with no markdown fences.`,
+            userText,
+            maxOutputTokens: 8192,
+        });
+        if (!out.ok) {
+            console.warn(
+                '[property-audit ai] Gemini batch unavailable; continuing with rules only.',
+                out.status,
+                String(out.bodyText || '').slice(0, 200)
+            );
+            return null;
+        }
+        const jsonStr = extractJsonObjectString(out.text);
+        if (!jsonStr) return null;
+        const parsed = JSON.parse(jsonStr);
         return Array.isArray(parsed.results) ? parsed.results : null;
     } catch (e) {
-        console.error('[property-audit ai-gemini] failed:', e.message);
+        console.warn('[property-audit ai] Gemini batch failed; continuing with rules only:', e.message);
         return null;
     }
 }
@@ -212,15 +453,24 @@ async function runScan(limit, { useAi = true } = {}) {
 //
 // Developers: before extending, read recent `git log` on api-gateway and match
 // patterns in this file + `routes/listings.js` admin PATCH. Do not invent new
-// auth or ad-hoc Anthropic wiring.
+// auth or ad-hoc Gemini wiring.
 
 const AUTOFIX_FIELDS = [
-    'city', 'property_type', 'listing_type', 'description', 'summary', 'search_keywords', 'slug',
+    'city',
+    'property_type',
+    'listing_type',
+    'description',
+    'summary',
+    'search_keywords',
+    'slug',
+    'neighborhood',
 ];
 const AUTOFIX_FIELD_SET = new Set(AUTOFIX_FIELDS);
 
 const AI_AUTOFIX_SYSTEM = `You infer MISSING or weak text metadata for one Nigerian real-estate listing row.
-You will receive JSON: { "row": { ... }, "targetFields": string[] }.
+You will receive JSON: { "row": { ... }, "targetFields": string[], "user_context"?: string }.
+
+When "user_context" is present: use it only as operator guidance (tone, disambiguation, what to prioritize). Never contradict explicit structured row data (price, currency, bedroom counts, city in row) unless user_context only resolves ambiguity already present in row text fields. Never invent new numeric facts from user_context alone.
 
 ABSOLUTE RULES:
 - Output ONLY values justified by explicit text already present in row (title, description, overview, summary, neighborhood, address, etc.).
@@ -231,6 +481,7 @@ ABSOLUTE RULES:
 - For slug: produce a URL-safe slug from title/city only when those strings exist; lowercase, hyphen-separated ASCII. If slug would be duplicate or base text is missing, skip with reason.
 - For search_keywords: up to 15 short strings justified by row text (city, area, property type words present in title/description).
 - For description/summary: only extend or fill when you can compose from explicit row text; do not invent property facts.
+- For neighborhood: only a short locality or estate label from row text — never paste long marketing copy here.
 
 Respond with ONLY valid JSON (no markdown), shape:
 {"values":{"<field>": <string | string[] | {"skipped":true,"reason":string}> },"citations":{"<field>":"<brief quote from row>"}}`;
@@ -257,6 +508,7 @@ function rowJsonForAutofixAi(p) {
         slug: p.slug,
         city: p.city,
         neighborhood: p.neighborhood,
+        estate_name: p.estate_name,
         address: p.address,
         listing_type: p.listing_type,
         property_type: p.property_type,
@@ -289,6 +541,191 @@ async function uniqueSlug(propertyId, base) {
     return `${base}-${Date.now().toString(36)}`;
 }
 
+const DESC_RULE_MAX_CHARS = 8000;
+
+/** @returns {unknown} */
+function truncateProviderDetail(t) {
+    const s = String(t || '').trim();
+    return s.length > 480 ? `${s.slice(0, 480)}…` : s || undefined;
+}
+
+/**
+ * @param {string} raw
+ * @returns {string}
+ */
+function humanGeminiFailureMessage(status, raw) {
+    const low = String(raw || '').toLowerCase();
+    if (
+        low.includes('quota') ||
+        low.includes('resource exhausted') ||
+        low.includes('billing') ||
+        low.includes('credit')
+    ) {
+        return 'Gemini declined the request due to quota or billing limits on your API project.';
+    }
+    if (status === 429) return 'Gemini rate limit exceeded; try again later.';
+    if (status === 401 || status === 403) return 'Gemini API rejected the credentials for this gateway.';
+    return status ? `Gemini API error (${status}).` : 'Gemini API request failed.';
+}
+
+/**
+ * Deterministic autofills from existing row fields when Gemini is unavailable.
+ *
+ * @param {string} propertyId
+ * @param {Record<string, unknown>} row
+ * @param {string[]} targetFields
+ */
+async function applyRuleBasedFixes(propertyId, row, targetFields) {
+    /** @type {Record<string, unknown>} */
+    const values = {};
+    /** @type {{ field: string, reason: string }[]} */
+    const skipped = [];
+    /** @type {string[]} */
+    const extraFields = [];
+    const want = new Set(targetFields.map(String));
+
+    const title = typeof row.title === 'string' ? row.title.trim() : '';
+    const hay = [row.title, row.address, row.neighborhood, row.city].filter(Boolean).join(' \n ');
+    const titleLow = title.toLowerCase();
+
+    /** @returns {boolean} */
+    const textEmpty = v =>
+        v === null || v === undefined || String(v).trim() === '';
+
+    if (want.has('description') && textEmpty(row.description)) {
+        const ov = typeof row.overview === 'string' ? row.overview.trim() : '';
+        if (ov.length > 0) {
+            values.description = ov.slice(0, DESC_RULE_MAX_CHARS);
+        } else {
+            skipped.push({ field: 'description', reason: 'No overview text to copy; cannot infer safely.' });
+        }
+    }
+
+    if (want.has('summary') && textEmpty(row.summary)) {
+        const ov = typeof row.overview === 'string' ? row.overview.trim() : '';
+        const desc = typeof row.description === 'string' ? row.description.trim() : '';
+        const basis = ov || desc;
+        if (basis.length > 0) {
+            const oneLine = basis.replace(/\s+/g, ' ').trim().slice(0, 380);
+            if (oneLine.length >= 40) values.summary = oneLine;
+            else skipped.push({ field: 'summary', reason: 'Source text too short to derive a summary safely.' });
+        } else {
+            skipped.push({ field: 'summary', reason: 'No overview or description to derive summary.' });
+        }
+    }
+
+    if (want.has('city') && textEmpty(row.city)) {
+        const CITY_SPECS = [
+            { canon: 'Lagos', alt: [/\blagos\b/i, /\blekki\b/i, /\bvictoria island\b/i, /\bvi\s*,\s*lagos\b/i, /\bikoyi\b/i, /\bajah\b/i] },
+            { canon: 'Abuja', alt: [/\babuja\b/i, /\bfct\b/i, /\bgwarinpa\b/i, /\bmaitama\b/i] },
+            { canon: 'Kano', alt: [/\bkano\b/i] },
+            { canon: 'Port Harcourt', alt: [/\bport harcourt\b/i] },
+            { canon: 'Ibadan', alt: [/\bibadan\b/i] },
+            { canon: 'Enugu', alt: [/\benugu\b/i] },
+            { canon: 'Kaduna', alt: [/\bkaduna\b/i] },
+            { canon: 'Uyo', alt: [/\buyo\b/i] },
+            { canon: 'Owerri', alt: [/\bowerri\b/i] },
+            { canon: 'Calabar', alt: [/\bcalabar\b/i] },
+            { canon: 'Benin City', alt: [/\bbenin city\b/i] },
+            { canon: 'Jos', alt: [/\bjos\b/i] },
+            { canon: 'Ilorin', alt: [/\bilorin\b/i] },
+            { canon: 'Abeokuta', alt: [/\babeokuta\b/i] },
+        ];
+        const hits = [];
+        for (const { canon, alt } of CITY_SPECS) {
+            if (alt.some(re => re.test(hay))) hits.push(canon);
+        }
+        const uniq = [...new Set(hits)];
+        if (uniq.length === 1) values.city = uniq[0];
+        else if (uniq.length > 1) {
+            skipped.push({ field: 'city', reason: `Cannot infer safely (ambiguous signals: ${uniq.join(', ')}).` });
+        } else {
+            skipped.push({
+                field: 'city',
+                reason: 'No well-known Nigerian city token found in title, address, or neighborhood.',
+            });
+        }
+    }
+
+    if (want.has('property_type') && textEmpty(row.property_type) && title) {
+        const RULES = [
+            { t: 'semi-detached', re: /\bsemi[\s-]?detached\b/i },
+            { t: 'terraced', re: /\bterraced\b|\bterrace\b/i },
+            { t: 'duplex', re: /\bduplex\b/i },
+            { t: 'bungalow', re: /\bbungalow\b/i },
+            { t: 'penthouse', re: /\bpenthouse\b/i },
+            { t: 'flat', re: /\bapartment\b|\bflat(s)?\b/i },
+            { t: 'villa', re: /\bvilla\b|\bmansion\b/i },
+            { t: 'land', re: /\b(plot|plots|acre|acres|hectare|hectares|parcel)\b|\bland\s+(for sale|parcel)\b|\bcommercial land\b/i },
+            { t: 'land', re: /\bfenced\s+[^.]{0,40}\b(plot|parcel)\b/i },
+            { t: 'shop', re: /\bshop(s)?\b|\bretail\b|\bstore\b|\bmarket stall\b/i },
+            { t: 'office', re: /\boffice(\s+space)?\b|\bworkspace\b/i },
+            { t: 'commercial', re: /\bcommercial\b|\bplaza\b|\bmall\b/i },
+            { t: 'detached', re: /\bdetached\s+(duplex|house|home)\b|\bstandalone\s+duplex\b/i },
+            { t: 'detached', re: /\bfreestanding\b|\bstandalone\s+building\b/i },
+        ];
+        const hits = [];
+        for (const { t, re } of RULES) if (re.test(titleLow)) hits.push(t);
+        const uniq = [...new Set(hits)];
+        if (uniq.length === 1) values.property_type = uniq[0];
+        else if (uniq.length > 1) skipped.push({ field: 'property_type', reason: `Ambiguous keywords (${uniq.join(', ')}); cannot infer safely.` });
+        else skipped.push({ field: 'property_type', reason: 'No conservative property-type keyword match in title.' });
+    }
+
+    if (want.has('slug') && textEmpty(row.slug)) {
+        if (!title) {
+            skipped.push({ field: 'slug', reason: 'Missing title; cannot slugify safely.' });
+        } else {
+            const base = slugifyBase(row.title, row.city);
+            values.slug = await uniqueSlug(propertyId, base);
+        }
+    }
+
+    if (want.has('neighborhood')) {
+        const nbRaw = row.neighborhood;
+        const nb = typeof nbRaw === 'string' ? nbRaw.trim() : '';
+        const looksBlob = nb.length > 100 || nb.split(/\s+/).length > 22 || (nb.match(/\./g) || []).length > 2;
+
+        /** @returns {string|null} */
+        const estateFromTitle = () => {
+            const m = title.match(/[—\-–]\s*([^,—\-–]{3,80}(?:Estate|estate|Homes|Heights|Villa|Villas))\b/);
+            if (m) return m[1].replace(/\s+/g, ' ').trim();
+            const m2 = title.match(/\b(?:in|at)\s+([A-Za-z0-9][\w\s]{2,60}(?:Estate|estate|Phase|Extension))\b/);
+            if (m2) return m2[1].replace(/\s+/g, ' ').trim();
+            const m3 = title.match(/\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2})\s+(North|South|East|West)\b/);
+            if (m3) return `${m3[1]} ${m3[2]}`;
+            return null;
+        };
+
+        if (looksBlob && nb) {
+            const est = (typeof row.estate_name === 'string' && row.estate_name.trim()) || estateFromTitle();
+            if (est) {
+                const fromRules = values.description != null ? String(values.description).trim() : '';
+                const fromRow = typeof row.description === 'string' ? row.description.trim() : '';
+                const curDesc = fromRules || fromRow;
+                const chunk = nb.length > DESC_RULE_MAX_CHARS - 200 ? nb.slice(0, DESC_RULE_MAX_CHARS - 200) : nb;
+                const merged = curDesc
+                    ? `${curDesc}\n\n[Neighborhood note moved from field]\n${chunk}`.slice(0, DESC_RULE_MAX_CHARS)
+                    : chunk.slice(0, DESC_RULE_MAX_CHARS);
+                values.neighborhood = est;
+                values.description = merged;
+                extraFields.push('description');
+            } else {
+                skipped.push({
+                    field: 'neighborhood',
+                    reason: 'Neighborhood looks like prose but no short estate label could be extracted from title or estate_name.',
+                });
+            }
+        } else if (!looksBlob && textEmpty(row.neighborhood) && title) {
+            const est = (typeof row.estate_name === 'string' && row.estate_name.trim()) || estateFromTitle();
+            if (est) values.neighborhood = est;
+            else skipped.push({ field: 'neighborhood', reason: 'Cannot infer a short neighborhood label from existing row data.' });
+        }
+    }
+
+    return { values, skipped, extraFields };
+}
+
 /**
  * @param {{ field: string, message?: string }[]} issues
  */
@@ -311,36 +748,63 @@ function parseIssueRef(ref) {
     return { auditId: s };
 }
 
-async function aiAutofixSuggest(row, targetFields) {
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) return { error: 'GEMINI_API_KEY not configured' };
-
+async function aiAutofixSuggest(row, targetFields, userContext) {
+    if (!getGeminiApiKey()) {
+        return {
+            ok: false,
+            message: 'Neither GOOGLE_API_KEY nor GEMINI_API_KEY is configured on this gateway.',
+            provider_detail: undefined,
+        };
+    }
+    const model = geminiPropertyAutofixModel();
+    const uc = userContext && String(userContext).trim() ? String(userContext).trim().slice(0, 2000) : '';
+    const payload = {
+        row: rowJsonForAutofixAi(row),
+        targetFields,
+    };
+    if (uc) payload.user_context = uc;
+    const userText = `Return ONLY raw JSON (no markdown).\n${JSON.stringify(payload)}`;
     try {
-        const genAI = new GoogleGenerativeAI(apiKey);
-        const model = genAI.getGenerativeModel({
-            model: GEMINI_MODEL,
-            systemInstruction: AI_AUTOFIX_SYSTEM,
+        const out = await geminiGenerateContent({
+            model,
+            systemInstruction: `${AI_AUTOFIX_SYSTEM}\n\nYou must return ONLY raw JSON with no markdown fences.`,
+            userText,
+            maxOutputTokens: 8192,
         });
-
-        const prompt = JSON.stringify({
-            row: rowJsonForAutofixAi(row),
-            targetFields,
-        });
-
-        const result = await model.generateContent(prompt);
-        const response = await result.response;
-        const text = response.text().trim();
-
-        // Remove potential markdown blocks
-        const jsonStr = text.replace(/^```json/, '').replace(/```$/, '').trim();
-        const m = jsonStr.match(/\{[\s\S]*\}/);
-        if (!m) return { error: 'AI returned no JSON object' };
-        
-        const parsed = JSON.parse(m[0]);
-        return { parsed };
+        if (!out.ok) {
+            const t = String(out.bodyText || '');
+            console.warn('[property-audit autofix ai] Gemini unavailable; using rule fallback.', out.status, t.slice(0, 280));
+            let provider_detail;
+            try {
+                const j = JSON.parse(t);
+                provider_detail = truncateProviderDetail(j.error?.message || j.message || t);
+            } catch {
+                provider_detail = truncateProviderDetail(t);
+            }
+            return {
+                ok: false,
+                message: humanGeminiFailureMessage(out.status, t),
+                provider_detail,
+            };
+        }
+        const jsonStr = extractJsonObjectString(out.text);
+        if (!jsonStr) {
+            console.warn('[property-audit autofix ai] Unparseable AI body; using rule fallback.');
+            return {
+                ok: false,
+                message: 'Gemini returned a response that did not include usable JSON.',
+                provider_detail: truncateProviderDetail(out.text.slice(0, 300)),
+            };
+        }
+        const parsed = JSON.parse(jsonStr);
+        return { ok: true, parsed };
     } catch (e) {
-        console.error('[property-audit ai-autofix] failed:', e.message);
-        return { error: e.message };
+        console.warn('[property-audit autofix ai] request failed; using rule fallback:', e.message);
+        return {
+            ok: false,
+            message: e.message || 'Gemini request failed',
+            provider_detail: undefined,
+        };
     }
 }
 
@@ -362,6 +826,7 @@ async function runScanSingleProperty(propertyId, { useAi = true } = {}) {
                         severity: ['low', 'medium', 'high'].includes(issue.severity) ? issue.severity : 'low',
                         message: String(issue.message),
                         suggestion: issue.suggestion ? String(issue.suggestion) : undefined,
+                        issue_type: issue.issueType ? String(issue.issueType) : 'ai_anomaly',
                         source: 'ai',
                     });
                 }
@@ -452,6 +917,7 @@ async function runPropertyAutofixJob({
     propertyId,
     issueIds = null,
     dryRun = false,
+    userContext = null,
 }) {
     const pid = String(propertyId || '').trim();
     if (!pid) {
@@ -514,22 +980,36 @@ async function runPropertyAutofixJob({
         };
     }
 
-    const ai = await aiAutofixSuggest(row, targetFields);
-    if (ai.error) {
-        const err = new Error(ai.error);
-        err.statusCode = 503;
-        throw err;
+    const ai = await aiAutofixSuggest(row, targetFields, userContext);
+    /** @type {Record<string, unknown>} */
+    let values = {};
+    /** @type {{ field: string, reason: string }[]} */
+    let ruleSkipped = [];
+    /** @type {string[]} */
+    let ruleExtraFields = [];
+    /** @type {{ message: string, provider_detail?: unknown } | null} */
+    let geminiFallbackMeta = null;
+
+    if (ai.ok) {
+        values = ai.parsed?.values || {};
+    } else {
+        geminiFallbackMeta = { message: ai.message, provider_detail: ai.provider_detail };
+        const rule = await applyRuleBasedFixes(pid, row, targetFields);
+        values = rule.values;
+        ruleSkipped = rule.skipped;
+        ruleExtraFields = rule.extraFields || [];
     }
-    const { values = {} } = ai.parsed || {};
+
+    const fieldOrder = [...new Set([...targetFields, ...ruleExtraFields])];
 
     /** @type {Record<string, unknown>} */
     const proposed = {};
     /** @type {{ field: string, reason: string }[]} */
-    const skipped = [];
+    const skipped = [...ruleSkipped];
     /** @type {Record<string, unknown>} */
     const before = {};
 
-    for (const field of targetFields) {
+    for (const field of fieldOrder) {
         const raw = values[field];
         if (raw && typeof raw === 'object' && !Array.isArray(raw) && raw.skipped) {
             skipped.push({ field, reason: String(raw.reason || 'skipped') });
@@ -561,15 +1041,27 @@ async function runPropertyAutofixJob({
                 skipped.push({ field, reason: 'No slug string from model' });
                 continue;
             }
-            let base = slugifyBase(raw, null);
-            if (!base) base = slugifyBase(row.title, row.city);
-            const finalSlug = await uniqueSlug(pid, base);
+            const trimmed = raw.trim();
+            let finalSlug;
+            if (ai.ok) {
+                let base = slugifyBase(trimmed, null);
+                if (!base) base = slugifyBase(row.title, row.city);
+                finalSlug = await uniqueSlug(pid, base);
+            } else {
+                finalSlug = trimmed;
+            }
             if (finalSlug === row.slug) continue;
             proposed[field] = finalSlug;
             before[field] = row.slug;
             continue;
         }
-        if (field === 'description' || field === 'summary' || field === 'city' || field === 'property_type') {
+        if (
+            field === 'description' ||
+            field === 'summary' ||
+            field === 'city' ||
+            field === 'property_type' ||
+            field === 'neighborhood'
+        ) {
             if (typeof raw !== 'string' || !raw.trim()) {
                 skipped.push({ field, reason: 'Empty value' });
                 continue;
@@ -581,6 +1073,20 @@ async function runPropertyAutofixJob({
         }
     }
 
+    const geminiUnavailableNote = 'gemini_unavailable; rule_fallback_applied_partially';
+    /** @type {Record<string, unknown>} */
+    const geminiFallbackPayload =
+        geminiFallbackMeta !== null
+            ? {
+                  error: 'gemini_unavailable',
+                  message: geminiFallbackMeta.message,
+                  ...(geminiFallbackMeta.provider_detail != null
+                      ? { provider_detail: geminiFallbackMeta.provider_detail }
+                      : {}),
+                  note: geminiUnavailableNote,
+              }
+            : {};
+
     const patchedKeys = Object.keys(proposed);
     if (patchedKeys.length === 0) {
         return {
@@ -590,6 +1096,8 @@ async function runPropertyAutofixJob({
             patchedFields: [],
             skipped,
             dryRun: !!dryRun,
+            ...geminiFallbackPayload,
+            __httpStatus: geminiFallbackMeta ? 422 : 200,
         };
     }
     if (dryRun) {
@@ -600,6 +1108,8 @@ async function runPropertyAutofixJob({
             patchedFields: patchedKeys,
             skipped,
             dryRun: true,
+            ...geminiFallbackPayload,
+            __httpStatus: 200,
         };
     }
 
@@ -630,6 +1140,7 @@ async function runPropertyAutofixJob({
         patchedFields: patchedKeys,
         proposed,
         skipped,
+        ...(geminiFallbackMeta ? { rule_fallback: true, gemini_unavailable: true } : {}),
     };
 
     const refreshed = await runScanSingleProperty(pid, { useAi: true });
@@ -644,6 +1155,8 @@ async function runPropertyAutofixJob({
         patchedFields: patchedKeys,
         skipped,
         dryRun: false,
+        ...geminiFallbackPayload,
+        __httpStatus: 200,
     };
 }
 
@@ -709,21 +1222,24 @@ router.post('/dispatch', verifyAdminRole, express.json(), async (req, res) => {
 
 /**
  * POST /admin/property-audit/autofix
- * Body: { propertyId, issueIds?: string[], dryRun?: boolean }
+ * Body: { propertyId, issueIds?: string[], dryRun?: boolean, user_context?: string }
  * issueIds format: "<auditRowUuid>:<issueIndex>" (index in stored issues array)
  *
  * Contributors: read recent `git log` and match the property-audit + listings
- * admin PATCH patterns before adding fields or changing Anthropic contracts.
+ * admin PATCH patterns before adding fields or changing Gemini JSON contracts.
  */
 router.post('/autofix', verifyAdminRole, express.json(), async (req, res) => {
     try {
         const body = req.body || {};
-        const out = await runPropertyAutofixJob({
+        const raw = await runPropertyAutofixJob({
             propertyId: body.propertyId,
             issueIds: Array.isArray(body.issueIds) ? body.issueIds : null,
             dryRun: Boolean(body.dryRun),
+            userContext: typeof body.user_context === 'string' ? body.user_context : null,
         });
-        res.json(out);
+        const code = raw.__httpStatus ?? 200;
+        delete raw.__httpStatus;
+        res.status(code).json(raw);
     } catch (err) {
         const code = err.statusCode || 500;
         console.error('[property-audit autofix]', err.message);
@@ -756,6 +1272,7 @@ router.post('/autofix-batch', verifyAdminRole, express.json(), async (req, res) 
                     issueIds: null,
                     dryRun: false,
                 });
+                delete out.__httpStatus;
                 results.push({ propertyId: r.property_id, ...out });
             } catch (e) {
                 results.push({ propertyId: r.property_id, error: e.message });
@@ -831,56 +1348,5 @@ router.get('/results', verifyAdminRole, async (req, res) => {
         res.status(500).json({ error: err.message });
     }
 });
-
-function compactRow(p) {
-    return {
-        id: String(p.id),
-        title: p.title,
-        city: p.city,
-        neighborhood: p.neighborhood,
-        listing_type: p.listing_type,
-        property_type: p.property_type,
-        bedrooms: p.bedrooms,
-        bathrooms: p.bathrooms,
-        size_sqm: p.size_sqm,
-        price: p.price,
-        currency: p.currency,
-        construction_status: p.construction_status,
-        condition: p.condition,
-        description: typeof p.description === 'string' ? p.description.slice(0, 600) : null,
-        amenities: Array.isArray(p.amenities) ? p.amenities.slice(0, 20) : null,
-    };
-}
-
-// ─── AI Auto-Fix ─────────────────────────────────────────────────────────────
-async function generateAiFix(property, issues) {
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) throw new Error('GEMINI_API_KEY not set');
-
-    const genAI = new GoogleGenerativeAI(apiKey);
-    const model = genAI.getGenerativeModel({ model: GEMINI_MODEL });
-
-    const prompt = `You are a data-quality bot. Fix this Nigerian real estate listing.
-Property Data: ${JSON.stringify(compactRow(property))}
-Issues Detected: ${JSON.stringify(issues)}
-
-RULES:
-1. Return ONLY a JSON object of fields to update in the 'properties' table.
-2. If listing_type is 'rent' but price > 10,000,000, it's likely 'sale'.
-3. For neighborhood sentences, extract the actual location name.
-4. If property_type is empty but title says 'Terrace', set to 'terrace'.
-5. NEVER recommend or change a price if the current price is '0'.
-6. Do NOT invent new descriptions; only fix structural metadata.
-
-Example response: {"property_type": "terrace", "listing_type": "sale"}`;
-
-    const result = await model.generateContent(prompt);
-    const response = await result.response;
-    const text = response.text().trim();
-    
-    const m = text.match(/\{[\s\S]*\}/);
-    if (!m) throw new Error('AI returned invalid fix format');
-    return JSON.parse(m[0]);
-}
 
 module.exports = router;

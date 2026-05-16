@@ -394,8 +394,10 @@ function mapPropertyRow(row, media = null) {
     let transaction_type = "For Sale";
     if (row.listing_type === 'rent') transaction_type = "For Rent";
     
-    // Normalize category from the joined taxonomy
-    let category = row.category_name || row.property_type || "Property";
+    // Normalize category from cache first, then any joined/raw fallback.
+    const categoryName = taxonomyCache.map.get(row.property_type)
+        || row.category_name
+        || (row.property_type ? row.property_type.charAt(0).toUpperCase() + row.property_type.slice(1) : "Property");
     
     // Use price_label from details if present, else format numeric price
     const priceLabel = (row.details && row.details.price_label) 
@@ -415,38 +417,36 @@ function mapPropertyRow(row, media = null) {
         ? row.details.external_property_id 
         : `PB-${cityCode}-${String(row.id).padStart(4, '0')}`;
 
-    // Map display name from cache (production hardening: no JOIN required)
+    // Spread the raw row first so every DB column (year_built, title_issued_date,
+    // construction_status, address, neighborhood, polygon_geojson, …) is returned.
+    // The admin dashboard reads these fields directly when populating the EditDrawer.
+    // Computed/legacy fields below override the raw values where shape differs.
+    //
+    // Description preference: prefer the freshly-edited `description` column.
+    // Old listings only have content in `overview`, so fall back to it.
     return {
-        id: row.id,
-        property_id: row.details?.external_property_id || `PB-${row.id}`,
-        slug: row.slug,
-        title: row.title,
-        description: row.overview || row.description,
-        price: row.price,
-        priceLabel: row.price ? `₦${Number(row.price).toLocaleString()}` : null,
-        type: row.property_type,
-        category: row.property_type,
-        listing_type: row.listing_type,
-        property_type: row.property_type,
-        location: row.neighborhood ? `${row.neighborhood}, ${row.city}` : row.address,
-        neighborhood: row.neighborhood,
-        city: row.city,
-        beds: row.bedrooms,
-        bedrooms: row.bedrooms,
-        bathrooms: row.bathrooms,
-        area: row.details?.land_area || row.details?.built_up_area_sqm,
-        status: row.status ? row.status.toUpperCase() : 'ACTIVE',
-        verification_status: row.verification_status,
-        featured: !!row.featured,
-        images: [], // Placeholder for resolver
+        ...row,
+        property_id: property_id,
+        category: categoryName,
+        type: categoryName,
+        priceLabel: priceLabel,
+        areaLabel: row.details?.area_label || null,
+        landArea: row.lot_size || row.details?.lot_size || null,
+        location: row.address,
+        neighbourhood: row.neighborhood || row.area,
+        finishing: row.condition || row.construction_status || "Fully Finished",
+        transaction_type: transaction_type,
+        agent: row.agent?.name || "Propabridge",
+        verified: row.verification_status === 'verified',
+        featured: row.featured || false,
+        description: row.description || row.overview,
+        images,
         amenities: row.amenities || [],
-        cover_image_url: row.cover_image_url,
-        size_sqm: row.size_sqm,
-        currency: row.currency,
-        construction_status: row.construction_status,
-        condition: row.condition,
-        created_at: row.created_at,
-        updated_at: row.updated_at
+        views: row.views || 0,
+        listing_type: row.listing_type || null,
+        intent: row.intent || null,
+        plan_url: row.plan_url || null,
+        plan_file_name: row.plan_file_name || null,
     };
 }
 
@@ -696,6 +696,21 @@ async function saveAppointment(appt) {
     return result.rows[0];
 }
 
+/** Resolve appointment row by id (UUID), optional legacy ``appt_<uuid>`` prefix. */
+async function getAppointmentById(rawId) {
+    const raw = rawId == null ? '' : String(rawId).trim();
+    if (!raw) return null;
+    const variants = new Set([raw]);
+    if (raw.toLowerCase().startsWith('appt_')) {
+        variants.add(raw.slice(5));
+    }
+    const result = await pool.query(
+        `SELECT * FROM appointments WHERE id::text = ANY($1::text[]) LIMIT 1`,
+        [[...variants]]
+    );
+    return result.rows[0] || null;
+}
+
 async function getAppointments({ leadId, status } = {}) {
     let query = `SELECT * FROM appointments ORDER BY created_at DESC`;
     let params = [];
@@ -825,7 +840,7 @@ module.exports = {
     getProperties, getProperty, createProperty, updateProperty, deleteProperty, 
     getPropertyMedia, syncPropertyMedia, resolvePropertyMedia,
     // Appointments
-    saveAppointment, getAppointments, updateAppointment, checkAppointmentConflict,
+    saveAppointment, getAppointmentById, getAppointments, updateAppointment, checkAppointmentConflict,
     // Subscriptions
     saveSubscription,
     // Filters

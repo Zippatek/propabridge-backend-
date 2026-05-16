@@ -26,6 +26,8 @@ spec:
             cpu: "1"
             memory: "512Mi"
         env:
+        - name: JSON_BODY_LIMIT
+          value: "15mb"
         - name: NODE_ENV
           value: production
         - name: ADMIN_BACKEND_TOKEN

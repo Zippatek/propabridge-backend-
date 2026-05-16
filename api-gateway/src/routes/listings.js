@@ -9,6 +9,126 @@ const { parseSearchQuery } = require('../services/gemini');
 const vertex = require('../services/vertex');
 const { normalizeListingType } = require('../utils/normalizeListingType');
 
+const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Admin multipart uploads — MUST be registered before GET /:id so paths like
+// /uploads/plan are never mistaken for a listing id (defensive; also matches
+// Express best practice: static / literal segments before parametric routes).
+// ─────────────────────────────────────────────────────────────────────────────
+
+const GCS_BUCKET = process.env.GCS_BUCKET || 'propabridge-listings-us';
+
+let _gcsClient = null;
+function _getGcsBucket() {
+    if (!_gcsClient) _gcsClient = new Storage();
+    return _gcsClient.bucket(GCS_BUCKET);
+}
+
+/** Turn low-level GCS / gRPC errors into something operators can act on. */
+function formatGcsUploadError(err) {
+    const m = err && err.message ? err.message : String(err);
+    const credHints =
+        /Could not load the default credentials|The file at .* does not exist, or it is not a file|Could not refresh access token|invalid_grant|Application Default Credentials|ENOENT.*\.json|metadata\.google\.internal|ENOTFOUND.*googleapis|GaxiosError: unable|does not have any credentials/i.test(
+            m,
+        );
+    const networkHints =
+        /system error occurred|uv_interface_addresses|EAI_AGAIN|socket hang up|ECONNRESET|UNAVAILABLE|14 UNAUTHENTICATED|ENOTFOUND/i.test(
+            m,
+        );
+    if (credHints) {
+        return `Listing uploads use Google Cloud Storage. For local dev, set GOOGLE_APPLICATION_CREDENTIALS to a service account JSON key with permission to create objects in bucket "${GCS_BUCKET}" (e.g. Storage Object Admin on that bucket). Original error: ${m}`;
+    }
+    if (networkHints) {
+        return `Google Cloud Storage request failed (${m}). Check network, VPN, firewall, and credentials.`;
+    }
+    return process.env.NODE_ENV === 'production' ? 'Upload failed' : m;
+}
+
+const _adminImageUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 8 * 1024 * 1024 },
+    fileFilter: (_req, file, cb) => {
+        if (!/^image\/(jpeg|png|webp|gif)$/.test(file.mimetype)) {
+            return cb(new Error('Only JPEG, PNG, WebP, or GIF images are allowed.'));
+        }
+        cb(null, true);
+    },
+});
+
+router.post('/uploads/image', (req, res) => {
+    if (req.headers['x-admin-token'] !== ADMIN_TOKEN) {
+        return res.status(401).json({ error: 'Unauthorized — admin token required' });
+    }
+    _adminImageUpload.single('file')(req, res, async (err) => {
+        if (err) return res.status(400).json({ error: err.message });
+        if (!req.file) return res.status(400).json({ error: 'No file uploaded.' });
+        try {
+            const ext = (req.file.originalname.split('.').pop() || 'jpg').toLowerCase();
+            const objectName = `admin-listings/${uuidv4()}.${ext}`;
+            const bucket = _getGcsBucket();
+            const file = bucket.file(objectName);
+            await file.save(req.file.buffer, {
+                metadata: { contentType: req.file.mimetype },
+                resumable: false,
+                public: true,
+            });
+            const url = `https://storage.googleapis.com/${GCS_BUCKET}/${objectName}`;
+            return res.status(201).json({ url, path: objectName });
+        } catch (e) {
+            console.error('[admin upload]', e.message);
+            return res.status(500).json({ error: formatGcsUploadError(e) });
+        }
+    });
+});
+
+const _adminPlanUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 20 * 1024 * 1024 },
+    fileFilter: (_req, file, cb) => {
+        const ok = /^image\/(jpeg|png|webp|gif)$/.test(file.mimetype)
+            || file.mimetype === 'application/pdf';
+        if (!ok) return cb(new Error('Only JPEG, PNG, WebP, GIF, or PDF files are allowed.'));
+        cb(null, true);
+    },
+});
+
+router.post('/uploads/plan', (req, res) => {
+    if (req.headers['x-admin-token'] !== ADMIN_TOKEN) {
+        return res.status(401).json({ error: 'Unauthorized — admin token required' });
+    }
+    _adminPlanUpload.single('file')(req, res, async (err) => {
+        if (err) return res.status(400).json({ error: err.message });
+        if (!req.file) return res.status(400).json({ error: 'No file uploaded.' });
+        try {
+            const originalName = req.file.originalname || 'plan';
+            const ext = (originalName.split('.').pop() || (req.file.mimetype === 'application/pdf' ? 'pdf' : 'bin')).toLowerCase();
+            const objectName = `admin-plans/${uuidv4()}.${ext}`;
+            const bucket = _getGcsBucket();
+            const file = bucket.file(objectName);
+            await file.save(req.file.buffer, {
+                metadata: {
+                    contentType: req.file.mimetype,
+                    contentDisposition: `inline; filename="${originalName.replace(/"/g, '')}"`,
+                },
+                resumable: false,
+                public: true,
+            });
+            const url = `https://storage.googleapis.com/${GCS_BUCKET}/${objectName}`;
+            return res.status(201).json({
+                url,
+                path: objectName,
+                fileName: originalName,
+                contentType: req.file.mimetype,
+                size: req.file.size,
+            });
+        } catch (e) {
+            console.error('[admin plan upload]', e.message);
+            return res.status(500).json({ error: formatGcsUploadError(e) });
+        }
+    });
+});
+
 /**
  * GET /listings - List all verified listings with optional filters
  */
@@ -123,7 +243,6 @@ router.get('/:id', async (req, res) => {
 //      future re-introduction of session-based JWTs. Currently no middleware
 //      mounts /listings, so this branch only runs if some upstream layer
 //      decorates the request.
-const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
 
 router.post('/', async (req, res) => {
     const b = req.body || {};
@@ -177,6 +296,8 @@ router.post('/', async (req, res) => {
                     cadastral_zone, plot_number, polygon_geojson,
                     latitude, longitude, built_up_area_sqm, declared_plot_size_sqm,
                     units_available,
+                    year_built,
+                    plan_url, plan_file_name,
                     created_at, updated_at
                  ) VALUES (
                     $1, $2, $3, $4,
@@ -246,6 +367,9 @@ router.post('/', async (req, res) => {
                     num(b.built_up_area_sqm),
                     num(b.declared_plot_size_sqm),
                     b.units_available != null ? parseInt(b.units_available, 10) : null,
+                    b.year_built != null ? parseInt(b.year_built, 10) : null,
+                    b.plan_url || null,
+                    b.plan_file_name || null,
                 ]
             );
             const created = rows[0];
@@ -288,62 +412,8 @@ router.post('/', async (req, res) => {
     }
 });
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Admin image upload — same GCS bucket as the agency-scoped endpoint.
-// ─────────────────────────────────────────────────────────────────────────────
-// Mirrors POST /agency/uploads/listing-image but gated by x-admin-token so the
-// admin AI Listing Creator drawer can attach photos to a listing it just
-// created. Files land under admin-listings/{uuid}.{ext} so we can tell admin-
-// originated uploads apart from agency-originated ones.
-
-const GCS_BUCKET = process.env.GCS_BUCKET || 'propabridge-listings-us';
-
-let _gcsClient = null;
-function _getGcsBucket() {
-    if (!_gcsClient) _gcsClient = new Storage();
-    return _gcsClient.bucket(GCS_BUCKET);
-}
-
-const _adminImageUpload = multer({
-    storage: multer.memoryStorage(),
-    limits: { fileSize: 8 * 1024 * 1024 },
-    fileFilter: (_req, file, cb) => {
-        if (!/^image\/(jpeg|png|webp|gif)$/.test(file.mimetype)) {
-            return cb(new Error('Only JPEG, PNG, WebP, or GIF images are allowed.'));
-        }
-        cb(null, true);
-    },
-});
-
-router.post('/uploads/image', (req, res) => {
-    if (req.headers['x-admin-token'] !== ADMIN_TOKEN) {
-        return res.status(401).json({ error: 'Unauthorized — admin token required' });
-    }
-    _adminImageUpload.single('file')(req, res, async (err) => {
-        if (err) return res.status(400).json({ error: err.message });
-        if (!req.file) return res.status(400).json({ error: 'No file uploaded.' });
-        try {
-            const ext = (req.file.originalname.split('.').pop() || 'jpg').toLowerCase();
-            const objectName = `admin-listings/${uuidv4()}.${ext}`;
-            const bucket = _getGcsBucket();
-            const file = bucket.file(objectName);
-            await file.save(req.file.buffer, {
-                metadata: { contentType: req.file.mimetype },
-                resumable: false,
-                public: true,
-            });
-            const url = `https://storage.googleapis.com/${GCS_BUCKET}/${objectName}`;
-            return res.status(201).json({ url, path: objectName });
-        } catch (e) {
-            console.error('[admin upload]', e.message);
-            const detail = process.env.NODE_ENV === 'production' ? 'Upload failed' : e.message;
-            return res.status(500).json({ error: detail });
-        }
-    });
-});
-
 // Attach images to an existing listing (admin only).
-router.post('/:id/images', express.json(), async (req, res) => {
+router.post('/:id/images', async (req, res) => {
     if (req.headers['x-admin-token'] !== ADMIN_TOKEN) {
         return res.status(401).json({ error: 'Unauthorized — admin token required' });
     }
@@ -394,7 +464,7 @@ const requireAdmin = (req, res, next) => {
 };
 
 // PATCH /listings/order — body: { ids: [uuid, ...] } (top-first ordering)
-router.patch('/order', express.json(), requireAdmin, async (req, res) => {
+router.patch('/order', requireAdmin, async (req, res) => {
     const ids = Array.isArray(req.body && req.body.ids) ? req.body.ids : [];
     if (ids.length === 0) return res.status(400).json({ error: 'ids[] required' });
     const client = await pool.connect();
@@ -442,11 +512,15 @@ const ADMIN_PATCH_FIELDS = [
     'agency_id',
     'summary',
     'units_available',
+    'year_built',
+    'plan_url', 'plan_file_name',
 ];
+// JSONB columns — must be JSON.stringify'd and cast with ::jsonb so node-postgres
+// doesn't serialise JS arrays as PostgreSQL array literals {…} which JSONB rejects.
 const ADMIN_PATCH_JSON_FIELDS = new Set(['amenities', 'images']);
 const ADMIN_PATCH_TEXT_ARRAY_FIELDS = new Set(['search_keywords']);
 
-router.patch('/:id', express.json(), requireAdmin, async (req, res) => {
+router.patch('/:id', requireAdmin, async (req, res) => {
     const b = req.body || {};
     const sets = [];
     const values = [];
@@ -457,6 +531,12 @@ router.patch('/:id', express.json(), requireAdmin, async (req, res) => {
             sets.push(`${k} = $${i++}`);
             values.push(k === 'listing_type' ? normalizeListingType(b[k]) : b[k]);
         }
+    }
+    // Mirror description → overview so the legacy `overview` column (read by
+    // public site, search, and `mapPropertyRow` fallback) stays in sync with edits.
+    if (b.description !== undefined && b.overview === undefined) {
+        sets.push(`overview = $${i++}`);
+        values.push(b.description);
     }
     for (const k of ADMIN_PATCH_JSON_FIELDS) {
         if (b[k] !== undefined) {
@@ -515,7 +595,7 @@ router.delete('/:id', requireAdmin, async (req, res) => {
 
 // PUT /listings/:id/images — replace the entire ordered image list.
 // Body: { images: [{ url, is_cover? }, ...] }  (order = display order)
-router.put('/:id/images', express.json(), requireAdmin, async (req, res) => {
+router.put('/:id/images', requireAdmin, async (req, res) => {
     const items = Array.isArray(req.body && req.body.images) ? req.body.images : [];
     const norm = items
         .map((it) => (typeof it === 'string' ? { url: it, is_cover: false } : it))

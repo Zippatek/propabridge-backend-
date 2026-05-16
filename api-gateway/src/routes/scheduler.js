@@ -5,7 +5,7 @@
 
 const router = require('express').Router();
 const { createViewingEvent, cancelViewingEvent, getAvailableSlots } = require('../services/calendar');
-const { saveAppointment, getAppointments, updateAppointment, getProperty, checkAppointmentConflict } = require('../services/db');
+const { saveAppointment, getAppointmentById, getAppointments, updateAppointment, getProperty, checkAppointmentConflict } = require('../services/db');
 const { sendWhatsApp, templates } = require('../services/twilio');
 
 /**
@@ -158,19 +158,46 @@ router.get('/appointments', async (req, res) => {
  */
 router.post('/remind/:appointment_id', async (req, res) => {
     try {
-        const { type } = req.body || {};
-        const appts = await getAppointments();
-        const appt = appts.find(a => String(a.id) === req.params.appointment_id);
-        if (!appt) return res.status(404).json({ error: 'Appointment not found' });
+        const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+        const rawType = body.type;
+        const type = rawType === '1h' ? '1h' : 'reminder';
+
+        const appt = await getAppointmentById(req.params.appointment_id);
+        if (!appt) {
+            return res.status(404).json({ error: 'Appointment not found' });
+        }
+
+        const phone = appt.lead_phone;
+        if (!phone || !String(phone).trim()) {
+            return res.status(400).json({ error: 'Appointment has no lead_phone; cannot send reminder' });
+        }
+
+        const safeName = appt.lead_name || 'there';
+        const propTitle = appt.property_title || 'Property';
+        const addr = appt.property_address || '';
+        const tm = appt.time || '';
 
         const message = type === '1h'
-            ? templates.viewingReminder1h(appt.lead_name, appt.property_title, appt.time, appt.property_address)
-            : templates.viewingReminder24h(appt.lead_name, { title: appt.property_title }, appt.time, appt.property_address);
+            ? templates.viewingReminder1h(safeName, propTitle, tm, addr)
+            : templates.viewingReminder24h(safeName, { title: propTitle }, tm, addr);
 
-        await sendWhatsApp(appt.lead_phone, message);
-        res.json({ success: true, reminder_type: type, sent_to: appt.lead_phone });
+        try {
+            await sendWhatsApp(phone, message);
+        } catch (err) {
+            return res.status(502).json({ error: err.message || 'Failed to send WhatsApp reminder' });
+        }
+
+        try {
+            await updateAppointment(appt.id, type === '1h'
+                ? { reminder_1h_sent: true }
+                : { reminder_sent: true });
+        } catch (e) {
+            console.warn('[scheduler/remind] reminder flag update failed:', e.message);
+        }
+
+        return res.json({ success: true, reminder_type: type, sent_to: phone });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        return res.status(500).json({ error: err.message || 'Unexpected error' });
     }
 });
 
