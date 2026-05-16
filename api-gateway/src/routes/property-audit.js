@@ -13,15 +13,12 @@
  *
  *   • Rule-based  — exact, cheap; field-level checks (missing required, absurd
  *                   values, slug duplicates, etc).
- *   • AI-based    — Google Gemini (default gemini-2.5-flash; override via env)
- *                   called in batches of 5, strictly told to never fabricate facts.
+ *   • AI-based    — Gemini Flash (gemini-2.5-flash) called in batches of 5,
+ *                   strictly told to never fabricate facts.
+
  *
- * The AI layer is best-effort: if GOOGLE_API_KEY / GEMINI_API_KEY is not set or
- * the call fails, we still return rule findings.
- *
- * 🧠 HARD ARCHITECTURAL RULE:
- * Audit system MUST NOT depend on raw database schema for property metadata.
- * Audit system ONLY consumes the standardized Property DTO (from db.js services).
+ * The AI layer is best-effort: if ANTHROPIC_API_KEY is not set or the call
+ * fails, we still return rule findings.
  */
 
 const express = require('express');
@@ -749,63 +746,47 @@ function parseIssueRef(ref) {
     return { auditId: s };
 }
 
-async function aiAutofixSuggest(row, targetFields, userContext) {
-    if (!getGeminiApiKey()) {
-        return {
-            ok: false,
-            message: 'Neither GOOGLE_API_KEY nor GEMINI_API_KEY is configured on this gateway.',
-            provider_detail: undefined,
-        };
-    }
-    const model = geminiPropertyAutofixModel();
-    const uc = userContext && String(userContext).trim() ? String(userContext).trim().slice(0, 2000) : '';
-    const payload = {
-        row: rowJsonForAutofixAi(row),
-        targetFields,
+async function aiAutofixSuggest(row, targetFields) {
+    const apiKey = process.env.ANTHROPIC_API_KEY;
+    if (!apiKey) return { error: 'ANTHROPIC_API_KEY not configured' };
+    const body = {
+        model: ANTHROPIC_MODEL,
+        max_tokens: 2500,
+        system: AI_AUTOFIX_SYSTEM,
+        messages: [
+            {
+                role: 'user',
+                content: JSON.stringify({
+                    row: rowJsonForAutofixAi(row),
+                    targetFields,
+                }),
+            },
+        ],
     };
-    if (uc) payload.user_context = uc;
-    const userText = `Return ONLY raw JSON (no markdown).\n${JSON.stringify(payload)}`;
     try {
-        const out = await geminiGenerateContent({
-            model,
-            systemInstruction: `${AI_AUTOFIX_SYSTEM}\n\nYou must return ONLY raw JSON with no markdown fences.`,
-            userText,
-            maxOutputTokens: 8192,
+        const res = await fetch(ANTHROPIC_URL, {
+            method: 'POST',
+            headers: {
+                'content-type': 'application/json',
+                'x-api-key': apiKey,
+                'anthropic-version': '2023-06-01',
+            },
+            body: JSON.stringify(body),
         });
-        if (!out.ok) {
-            const t = String(out.bodyText || '');
-            console.warn('[property-audit autofix ai] Gemini unavailable; using rule fallback.', out.status, t.slice(0, 280));
-            let provider_detail;
-            try {
-                const j = JSON.parse(t);
-                provider_detail = truncateProviderDetail(j.error?.message || j.message || t);
-            } catch {
-                provider_detail = truncateProviderDetail(t);
-            }
-            return {
-                ok: false,
-                message: humanGeminiFailureMessage(out.status, t),
-                provider_detail,
-            };
+        if (!res.ok) {
+            const t = await res.text().catch(() => '');
+            console.error('[property-audit autofix ai]', res.status, t);
+            return { error: `Anthropic error (${res.status})` };
         }
-        const jsonStr = extractJsonObjectString(out.text);
-        if (!jsonStr) {
-            console.warn('[property-audit autofix ai] Unparseable AI body; using rule fallback.');
-            return {
-                ok: false,
-                message: 'Gemini returned a response that did not include usable JSON.',
-                provider_detail: truncateProviderDetail(out.text.slice(0, 300)),
-            };
-        }
-        const parsed = JSON.parse(jsonStr);
-        return { ok: true, parsed };
+        const json = await res.json();
+        const text = (json.content || []).filter(c => c.type === 'text').map(c => c.text).join('').trim();
+        const m = text.match(/\{[\s\S]*\}/);
+        if (!m) return { error: 'AI returned no JSON object' };
+        const parsed = JSON.parse(m[0]);
+        return { parsed };
     } catch (e) {
-        console.warn('[property-audit autofix ai] request failed; using rule fallback:', e.message);
-        return {
-            ok: false,
-            message: e.message || 'Gemini request failed',
-            provider_detail: undefined,
-        };
+        console.error('[property-audit autofix ai] failed:', e.message);
+        return { error: e.message };
     }
 }
 
@@ -880,7 +861,7 @@ async function replaceAuditsForProperty(propertyId, scanItem, fixLogAppend) {
     try {
         const scanId = crypto.randomUUID();
         await client.query('BEGIN');
-        
+
         // 1. Upsert new findings
         if (scanItem.issues && scanItem.issues.length > 0) {
             for (const issue of scanItem.issues) {
@@ -1079,13 +1060,13 @@ async function runPropertyAutofixJob({
     const geminiFallbackPayload =
         geminiFallbackMeta !== null
             ? {
-                  error: 'gemini_unavailable',
-                  message: geminiFallbackMeta.message,
-                  ...(geminiFallbackMeta.provider_detail != null
-                      ? { provider_detail: geminiFallbackMeta.provider_detail }
-                      : {}),
-                  note: geminiUnavailableNote,
-              }
+                error: 'gemini_unavailable',
+                message: geminiFallbackMeta.message,
+                ...(geminiFallbackMeta.provider_detail != null
+                    ? { provider_detail: geminiFallbackMeta.provider_detail }
+                    : {}),
+                note: geminiUnavailableNote,
+            }
             : {};
 
     const patchedKeys = Object.keys(proposed);
@@ -1203,11 +1184,11 @@ router.post('/dispatch', verifyAdminRole, express.json(), async (req, res) => {
             }
 
             await client.query('COMMIT');
-            res.json({ 
-                scanned: result.scanned, 
-                flagged: result.flagged, 
-                persisted, 
-                resolved: resolvedCount 
+            res.json({
+                scanned: result.scanned,
+                flagged: result.flagged,
+                persisted,
+                resolved: resolvedCount
             });
         } catch (e) {
             await client.query('ROLLBACK');
@@ -1291,22 +1272,22 @@ router.get('/results', verifyAdminRole, async (req, res) => {
         const limit = Math.min(parseInt(req.query.limit) || 100, 500);
         const severity = req.query.severity || null;
         const status = req.query.status || 'OPEN'; // Default to OPEN issues
-        
+
         const params = [limit];
         let whereClauses = [];
-        
+
         if (severity) {
             whereClauses.push(`pa.severity = $${params.length + 1}`);
             params.push(severity);
         }
-        
+
         if (status && status !== 'all') {
             whereClauses.push(`pa.status = $${params.length + 1}`);
             params.push(status.toUpperCase());
         }
 
         const where = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
-        
+
         const { rows } = await pool.query(
             `SELECT 
                 pa.property_id,
