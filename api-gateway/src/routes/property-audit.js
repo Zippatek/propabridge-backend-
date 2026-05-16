@@ -18,12 +18,29 @@
  *
  * The AI layer is best-effort: if GOOGLE_API_KEY / GEMINI_API_KEY is not set or
  * the call fails, we still return rule findings.
+ *
+ * 🧠 HARD ARCHITECTURAL RULE:
+ * Audit system MUST NOT depend on raw database schema for property metadata.
+ * Audit system ONLY consumes the standardized Property DTO (from db.js services).
  */
 
 const express = require('express');
 const router = express.Router();
+const crypto = require('crypto');
 const { pool } = require('../config/database');
+const { getProperties, getProperty } = require('../services/db');
+const quality = require('../services/quality');
 const { normalizeListingType } = require('../utils/normalizeListingType');
+
+/**
+ * @param {string} propertyId
+ * @param {string} field
+ * @param {string} issueType
+ * @returns {string}
+ */
+function getFindingHash(propertyId, field, issueType) {
+    return crypto.createHash('md5').update(`${propertyId}|${field}|${issueType}`).digest('hex');
+}
 
 const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
 function verifyAdminRole(req, res, next) {
@@ -126,11 +143,11 @@ function ruleCheck(p, duplicateSlugs) {
     for (const f of REQUIRED_FIELDS) {
         const v = p[f];
         if (v === null || v === undefined || v === '' || (typeof v === 'number' && Number.isNaN(v))) {
-            issues.push({ field: f, severity: 'high', message: `Missing required field: ${f}` });
+            issues.push({ field: f, severity: 'high', message: `Missing required field: ${f}`, issue_type: 'missing_field' });
         }
     }
     if (typeof p.description === 'string' && p.description.trim().length > 0 && p.description.trim().length < 60) {
-        issues.push({ field: 'description', severity: 'medium', message: `Description too short (${p.description.trim().length} chars; min 60)` });
+        issues.push({ field: 'description', severity: 'medium', message: `Description too short (${p.description.trim().length} chars; min 60)`, issue_type: 'too_short' });
     }
     const price = Number(p.price);
     const ltNorm = normalizeListingType(p.listing_type);
@@ -144,10 +161,10 @@ function ruleCheck(p, duplicateSlugs) {
                 field: 'price',
                 severity: 'low',
                 message: 'Price is zero or unset while copy documents per-sqm or per-period pricing — confirm stored total vs rate',
-                issueType: 'informational_price_per_sqm',
+                issue_type: 'informational_price_per_sqm',
             });
         } else {
-            issues.push({ field: 'price', severity: 'high', message: 'Price is zero or negative' });
+            issues.push({ field: 'price', severity: 'high', message: 'Price is zero or negative', issue_type: 'invalid_price' });
         }
     } else if (
         Number.isFinite(price) &&
@@ -165,7 +182,7 @@ function ruleCheck(p, duplicateSlugs) {
                 severity: 'low',
                 message:
                     'Rent listing: headline price is small vs size — may be per-sqm/month rate in the price field (check description for per-sqm / per annum per sqm)',
-                issueType: 'informational_price_per_sqm',
+                issue_type: 'informational_price_per_sqm',
             });
         }
     }
@@ -176,38 +193,38 @@ function ruleCheck(p, duplicateSlugs) {
             field: 'price',
             severity: 'low',
             message: `${landHint.reason}; low headline vs plot context — not treating as missing total price`,
-            issueType: 'informational_price_per_sqm',
+            issue_type: 'informational_price_per_sqm',
         });
     }
     const beds = Number(p.bedrooms);
     if (Number.isFinite(beds) && beds > 15) {
-        issues.push({ field: 'bedrooms', severity: 'medium', message: `Bedrooms count looks absurd (${beds})` });
+        issues.push({ field: 'bedrooms', severity: 'medium', message: `Bedrooms count looks absurd (${beds})`, issue_type: 'absurd_value' });
     }
     const baths = Number(p.bathrooms);
     if (Number.isFinite(baths) && baths > 15) {
-        issues.push({ field: 'bathrooms', severity: 'medium', message: `Bathrooms count looks absurd (${baths})` });
+        issues.push({ field: 'bathrooms', severity: 'medium', message: `Bathrooms count looks absurd (${baths})`, issue_type: 'absurd_value' });
     }
     const imgs = Array.isArray(p.images) ? p.images : [];
     if (imgs.length === 0 && !p.cover_image_url) {
-        issues.push({ field: 'images', severity: 'high', message: 'No images on listing' });
+        issues.push({ field: 'images', severity: 'high', message: 'No images on listing', issue_type: 'missing_images' });
     }
     if (!p.slug || String(p.slug).trim() === '') {
-        issues.push({ field: 'slug', severity: 'medium', message: 'Slug is missing' });
+        issues.push({ field: 'slug', severity: 'medium', message: 'Slug is missing', issue_type: 'missing_slug' });
     } else if (duplicateSlugs.has(String(p.slug))) {
-        issues.push({ field: 'slug', severity: 'high', message: `Slug "${p.slug}" is duplicated across multiple listings` });
+        issues.push({ field: 'slug', severity: 'high', message: `Slug "${p.slug}" is duplicated across multiple listings`, issue_type: 'duplicate_slug' });
     }
     if (p.currency && !['NGN', 'USD'].includes(String(p.currency).toUpperCase())) {
-        issues.push({ field: 'currency', severity: 'low', message: `Unusual currency: ${p.currency}` });
+        issues.push({ field: 'currency', severity: 'low', message: `Unusual currency: ${p.currency}`, issue_type: 'unusual_currency' });
     }
     if (p.construction_status) {
         const VALID = ['finished', 'semi_finished', 'under_construction', 'off_plan', 'plots'];
         if (!VALID.includes(String(p.construction_status))) {
-            issues.push({ field: 'construction_status', severity: 'low', message: `Invalid construction_status: ${p.construction_status}` });
+            issues.push({ field: 'construction_status', severity: 'low', message: `Invalid construction_status: ${p.construction_status}`, issue_type: 'invalid_value' });
         }
     }
     const size = Number(p.size_sqm);
     if (Number.isFinite(size) && size > 0 && size < 10) {
-        issues.push({ field: 'size_sqm', severity: 'medium', message: `size_sqm suspiciously small (${size})` });
+        issues.push({ field: 'size_sqm', severity: 'medium', message: `size_sqm suspiciously small (${size})`, issue_type: 'suspicious_value' });
     }
     return issues;
 }
@@ -322,9 +339,10 @@ HARD RULES — NEVER VIOLATE:
 - If a field is plausible given the other fields, do not flag it.
 - Do NOT comment on missing fields — those are handled by the rule checker.
 - Be concise and specific. Each message must reference an actual value from the row.
+- You MUST provide a stable issueType for each finding (e.g., 'contradiction', 'suspicious_value', 'formatting_issue').
 
 Respond with ONLY a JSON object of shape:
-{"results":[{"propertyId":"<id>","issues":[{"field":"<col>","severity":"low|medium|high","message":"<short>","suggestion":"<optional>"}]}]}
+{"results":[{"propertyId":"<id>","issues":[{"field":"<col>","severity":"low|medium|high","message":"<short>","suggestion":"<optional>","issueType":"<slug>"}]}]}
 If a row has no issues, return an empty issues array for it. Do not wrap in markdown.`;
 
 function compactRow(p) {
@@ -383,20 +401,7 @@ async function aiBatchCheck(batch) {
 // ─── Core scan ───────────────────────────────────────────────────────────────
 
 async function fetchProperties(limit) {
-    const { rows } = await pool.query(
-        `SELECT id::text AS id, title, slug, city, neighborhood, address,
-                listing_type, property_type, intent, bedrooms, bathrooms, size_sqm,
-                declared_plot_size_sqm, built_up_area_sqm,
-                price, currency, cover_image_url, description, overview, amenities,
-                construction_status, condition, images
-         FROM properties
-         WHERE COALESCE(deleted_at::text, '') = ''
-            OR deleted_at IS NULL
-         ORDER BY created_at DESC NULLS LAST
-         LIMIT $1`,
-        [limit]
-    );
-    return rows;
+    return await getProperties({ limit });
 }
 
 async function findDuplicateSlugs() {
@@ -433,6 +438,7 @@ async function runScan(limit, { useAi = true } = {}) {
                         severity: ['low', 'medium', 'high'].includes(issue.severity) ? issue.severity : 'low',
                         message: String(issue.message),
                         suggestion: issue.suggestion ? String(issue.suggestion) : undefined,
+                        issue_type: issue.issueType ? String(issue.issueType) : 'ai_anomaly',
                         source: 'ai',
                     });
                 }
@@ -492,17 +498,7 @@ function slugifyBase(title, city) {
  * @param {string} propertyId
  */
 async function fetchFullPropertyRow(propertyId) {
-    const { rows } = await pool.query(
-        `SELECT id::text AS id, title, slug, city, neighborhood, address, estate_name,
-                listing_type, property_type, intent, bedrooms, bathrooms, size_sqm,
-                declared_plot_size_sqm, built_up_area_sqm,
-                price, currency, cover_image_url, description, overview, summary, search_keywords,
-                amenities, construction_status, condition, images
-         FROM properties
-         WHERE id::text = $1 AND (deleted_at IS NULL)`,
-        [propertyId]
-    );
-    return rows[0] || null;
+    return await getProperty(propertyId);
 }
 
 function rowJsonForAutofixAi(p) {
@@ -747,13 +743,9 @@ function targetFieldsFromIssues(issues) {
 }
 
 function parseIssueRef(ref) {
-    const s = String(ref);
-    const idx = s.lastIndexOf(':');
-    if (idx <= 0) return null;
-    const auditId = s.slice(0, idx);
-    const index = parseInt(s.slice(idx + 1), 10);
-    if (!/^[0-9a-f-]{36}$/i.test(auditId) || !Number.isFinite(index)) return null;
-    return { auditId, index };
+    const s = String(ref || '').trim();
+    if (!/^[0-9a-f]{32}$/i.test(s)) return null;
+    return { auditId: s };
 }
 
 async function aiAutofixSuggest(row, targetFields, userContext) {
@@ -834,6 +826,7 @@ async function runScanSingleProperty(propertyId, { useAi = true } = {}) {
                         severity: ['low', 'medium', 'high'].includes(issue.severity) ? issue.severity : 'low',
                         message: String(issue.message),
                         suggestion: issue.suggestion ? String(issue.suggestion) : undefined,
+                        issue_type: issue.issueType ? String(issue.issueType) : 'ai_anomaly',
                         source: 'ai',
                     });
                 }
@@ -847,19 +840,74 @@ async function runScanSingleProperty(propertyId, { useAi = true } = {}) {
     };
 }
 
-async function replaceAuditsForProperty(propertyId, scanItem, fixLogAppend) {
-    await pool.query(`DELETE FROM property_audits WHERE property_id = $1`, [propertyId]);
-    if (!scanItem.issues || scanItem.issues.length === 0) return;
-    const sev = highestSeverity(scanItem.issues);
-    let fixLogJson = '[]';
-    if (fixLogAppend && fixLogAppend.length > 0) {
-        fixLogJson = JSON.stringify(fixLogAppend);
-    }
-    await pool.query(
-        `INSERT INTO property_audits (property_id, issues, severity, fix_log)
-         VALUES ($1, $2::jsonb, $3, $4::jsonb)`,
-        [propertyId, JSON.stringify(scanItem.issues), sev, fixLogJson]
+async function upsertIssue(client, propertyId, issue, scanId) {
+    const hash = getFindingHash(propertyId, issue.field, issue.issue_type);
+    await client.query(
+        `INSERT INTO property_audits (
+            finding_hash, property_id, field, issue_type, severity, message, suggestion, status, scan_id, last_seen_at, source
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, 'OPEN', $8, NOW(), $9)
+        ON CONFLICT (finding_hash)
+        DO UPDATE SET
+            severity = EXCLUDED.severity,
+            message = EXCLUDED.message,
+            suggestion = EXCLUDED.suggestion,
+            status = 'OPEN',
+            scan_id = EXCLUDED.scan_id,
+            last_seen_at = NOW(),
+            source = EXCLUDED.source,
+            occurrence_count = property_audits.occurrence_count + 1`,
+        [hash, propertyId, issue.field, issue.issue_type, issue.severity, issue.message, issue.suggestion, scanId, issue.source || 'rule']
     );
+}
+
+async function resolveStaleIssues(client, propertyIds, scanId) {
+    // Mark as RESOLVED any 'OPEN' issues for the scanned properties that were NOT seen in this scan
+    const result = await client.query(
+        `UPDATE property_audits
+         SET status = 'RESOLVED', resolved_at = NOW()
+         WHERE property_id = ANY($1)
+           AND status = 'OPEN'
+           AND scan_id <> $2`,
+        [propertyIds, scanId]
+    );
+    return result.rowCount || 0;
+}
+
+async function replaceAuditsForProperty(propertyId, scanItem, fixLogAppend) {
+    const client = await pool.connect();
+    try {
+        const scanId = crypto.randomUUID();
+        await client.query('BEGIN');
+        
+        // 1. Upsert new findings
+        if (scanItem.issues && scanItem.issues.length > 0) {
+            for (const issue of scanItem.issues) {
+                await upsertIssue(client, propertyId, issue, scanId);
+            }
+        }
+
+        // 2. Resolve missing findings for this property
+        await resolveStaleIssues(client, [propertyId], scanId);
+
+        // 3. Append to fix log if provided
+        if (fixLogAppend && fixLogAppend.length > 0) {
+            await client.query(
+                `UPDATE property_audits 
+                 SET fix_log = fix_log || $1::jsonb
+                 WHERE property_id = $2`,
+                [JSON.stringify(fixLogAppend), propertyId]
+            );
+        }
+
+        await client.query('COMMIT');
+    } catch (e) {
+        await client.query('ROLLBACK');
+        console.error('[property-audit replaceAudits] failed:', e.message);
+        throw e;
+    } finally {
+        client.release();
+    }
 }
 
 /**
@@ -897,7 +945,7 @@ async function runPropertyAutofixJob({
         }
         const auditId = refs[0].auditId;
         const { rows: arows } = await pool.query(
-            `SELECT id, property_id, issues FROM property_audits WHERE id = $1`,
+            `SELECT finding_hash as id, property_id, field, issue_type, message, severity, suggestion FROM property_audits WHERE finding_hash = $1`,
             [auditId]
         );
         if (arows.length === 0 || String(arows[0].property_id) !== pid) {
@@ -905,20 +953,14 @@ async function runPropertyAutofixJob({
             err.statusCode = 400;
             throw err;
         }
-        const issues = Array.isArray(arows[0].issues) ? arows[0].issues : [];
-        const idxSet = new Set(refs.map(r => r.index));
-        scopedIssues = issues.filter((_, i) => idxSet.has(i));
+        scopedIssues = [arows[0]];
     } else {
         const { rows } = await pool.query(
-            `SELECT issues FROM property_audits
-             WHERE property_id = $1
-             ORDER BY created_at DESC
-             LIMIT 1`,
+            `SELECT field, issue_type, message, severity, suggestion FROM property_audits
+             WHERE property_id = $1 AND status = 'OPEN'`,
             [pid]
         );
-        if (rows.length > 0 && Array.isArray(rows[0].issues)) {
-            scopedIssues = rows[0].issues;
-        }
+        scopedIssues = rows;
     }
 
     const dupes = await findDuplicateSlugs();
@@ -1138,21 +1180,40 @@ router.post('/dispatch', verifyAdminRole, express.json(), async (req, res) => {
         const useAi = (req.body && req.body.ai) !== false && req.query.ai !== '0';
         const result = await runScan(limit, { useAi });
 
+        const scanId = crypto.randomUUID();
+        const client = await pool.connect();
         let persisted = 0;
-        for (const item of result.items) {
-            const sev = highestSeverity(item.issues);
-            try {
-                await pool.query(
-                    `INSERT INTO property_audits (property_id, issues, severity)
-                     VALUES ($1, $2::jsonb, $3)`,
-                    [item.propertyId, JSON.stringify(item.issues), sev]
-                );
-                persisted += 1;
-            } catch (e) {
-                console.error('[property-audit dispatch] insert failed:', e.message);
+        let resolvedCount = 0;
+
+        try {
+            await client.query('BEGIN');
+            const propertyIds = result.items.map(it => it.propertyId);
+
+            for (const item of result.items) {
+                for (const issue of item.issues) {
+                    await upsertIssue(client, item.propertyId, issue, scanId);
+                    persisted += 1;
+                }
             }
+
+            // Reconciliation Pass: Resolve issues that were NOT seen in this scan for these properties
+            if (propertyIds.length > 0) {
+                resolvedCount = await resolveStaleIssues(client, propertyIds, scanId);
+            }
+
+            await client.query('COMMIT');
+            res.json({ 
+                scanned: result.scanned, 
+                flagged: result.flagged, 
+                persisted, 
+                resolved: resolvedCount 
+            });
+        } catch (e) {
+            await client.query('ROLLBACK');
+            throw e;
+        } finally {
+            client.release();
         }
-        res.json({ scanned: result.scanned, flagged: result.flagged, persisted });
     } catch (err) {
         console.error('[property-audit dispatch]', err);
         res.status(500).json({ error: err.message });
@@ -1194,12 +1255,10 @@ router.post('/autofix-batch', verifyAdminRole, express.json(), async (req, res) 
     try {
         const limit = Math.min(Math.max(parseInt((req.body && req.body.limit) || 10, 10) || 10, 1), 50);
         const { rows } = await pool.query(
-            `SELECT property_id FROM (
-                 SELECT DISTINCT ON (property_id) property_id, created_at AS ca
-                 FROM property_audits
-                 WHERE jsonb_array_length(COALESCE(issues, '[]'::jsonb)) > 0
-                 ORDER BY property_id, created_at DESC
-             ) x
+            `SELECT property_id, MAX(last_seen_at) as ca
+             FROM property_audits
+             WHERE status = 'OPEN'
+             GROUP BY property_id
              ORDER BY ca DESC
              LIMIT $1`,
             [limit]
@@ -1230,59 +1289,60 @@ router.get('/results', verifyAdminRole, async (req, res) => {
     try {
         const limit = Math.min(parseInt(req.query.limit) || 100, 500);
         const severity = req.query.severity || null;
-        const where = severity ? 'WHERE pa.severity = $1' : '';
-        const countParams = severity ? [severity] : [];
-        const { rows: countRows } = await pool.query(
-            `SELECT COUNT(*)::int AS c FROM property_audits pa ${where}`,
-            countParams
-        );
-        const flaggedTotal = countRows[0] && Number.isFinite(countRows[0].c) ? countRows[0].c : 0;
+        const status = req.query.status || 'OPEN'; // Default to OPEN issues
+        
+        const params = [limit];
+        let whereClauses = [];
+        
+        if (severity) {
+            whereClauses.push(`pa.severity = $${params.length + 1}`);
+            params.push(severity);
+        }
+        
+        if (status && status !== 'all') {
+            whereClauses.push(`pa.status = $${params.length + 1}`);
+            params.push(status.toUpperCase());
+        }
 
-        const params = severity ? [severity, limit] : [limit];
-        const limPlaceholder = severity ? '$2' : '$1';
+        const where = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+        
         const { rows } = await pool.query(
-            `SELECT pa.id, pa.property_id, pa.issues, pa.severity, pa.created_at, pa.fix_log,
-                    p.title AS property_title,
-                    p.listing_type AS _listing_type, p.intent AS _intent, p.property_type AS _property_type,
-                    p.price AS _price, p.currency AS _currency, p.size_sqm AS _size_sqm,
-                    p.description AS _description, p.overview AS _overview, p.summary AS _summary,
-                    p.construction_status AS _construction_status,
-                    p.declared_plot_size_sqm AS _declared_plot_size_sqm, p.built_up_area_sqm AS _built_up_area_sqm
+            `SELECT 
+                pa.property_id,
+                p.title AS property_title,
+                pa.property_id as id, -- For React key if needed
+                JSON_AGG(JSON_BUILD_OBJECT(
+                    'id', pa.finding_hash,
+                    'field', pa.field,
+                    'message', pa.message,
+                    'severity', pa.severity,
+                    'suggestion', pa.suggestion,
+                    'issueType', pa.issue_type,
+                    'status', pa.status,
+                    'source', pa.source,
+                    'last_seen_at', pa.last_seen_at,
+                    'created_at', pa.first_seen_at
+                )) AS issues,
+                MAX(pa.severity) as severity,
+                MAX(pa.last_seen_at) as created_at
              FROM property_audits pa
              LEFT JOIN properties p ON p.id::text = pa.property_id
              ${where}
-             ORDER BY pa.created_at DESC
-             LIMIT ${limPlaceholder}`,
+             GROUP BY pa.property_id, p.title
+             ORDER BY created_at DESC
+             LIMIT $1`,
             params
         );
-        const items = rows.map(r => {
-            const pricing_hint = inferPricingModelNotes({
-                listing_type: r._listing_type,
-                intent: r._intent,
-                property_type: r._property_type,
-                description: r._description,
-                overview: r._overview,
-                summary: r._summary,
-                title: r.property_title,
-                price: r._price,
-                currency: r._currency,
-                size_sqm: r._size_sqm,
-                construction_status: r._construction_status,
-                declared_plot_size_sqm: r._declared_plot_size_sqm,
-                built_up_area_sqm: r._built_up_area_sqm,
-            });
-            return {
-                id: r.id,
-                property_id: r.property_id,
-                issues: r.issues,
-                severity: r.severity,
-                created_at: r.created_at,
-                fix_log: r.fix_log,
-                property_title: r.property_title,
-                pricing_hint,
-            };
-        });
-        res.json({ items, count: items.length, flagged_total: flaggedTotal });
+
+        // Attach health scores
+        const pids = rows.map(r => r.property_id);
+        const scores = await quality.getBatchHealthScores(pids);
+        const items = rows.map(r => ({
+            ...r,
+            health_score: scores[r.property_id] || 100
+        }));
+
+        res.json({ items, count: items.length });
     } catch (err) {
         console.error('[property-audit results]', err);
         res.status(500).json({ error: err.message });

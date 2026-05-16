@@ -32,6 +32,7 @@ const {
     revokeSession,
     verifyAgencyToken,
 } = require('../services/agency-auth');
+const { getPropertyMedia, syncPropertyMedia, resolvePropertyMedia } = require('../services/db');
 const verification = require('../services/verification');
 
 const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
@@ -280,17 +281,26 @@ router.get('/listings', verifyAgencyToken, async (req, res) => {
         const { rows } = await pool.query(
             `SELECT l.id, l.details->>'external_property_id' as property_id, l.title, l.status, l.listing_type AS type, l.price,
                     l.city, l.neighborhood AS neighborhood, l.bedrooms, l.bathrooms,
-                    l.images, l.verification_status, l.featured,
+                    l.verification_status, l.featured,
                     l.views, l.favorites AS leads, l.created_at,
                     (SELECT COUNT(*) FROM verification_findings vf
                        JOIN listing_verifications lv ON lv.id = vf.verification_id
-                      WHERE lv.listing_id::text = l.id::text AND vf.state = 'open' AND vf.severity = 'block') AS open_blocks
+                      WHERE lv.listing_id::text = l.id::text AND vf.state = 'open' AND vf.severity = 'block') AS open_blocks,
+                    (SELECT COUNT(*) FROM property_audits pa
+                      WHERE pa.property_id = l.id::text AND pa.status = 'OPEN') AS open_audits
              FROM properties l ${where}
              ORDER BY l.created_at DESC
              LIMIT $${limitIdx}`,
             params
         );
-        res.json({ items: rows });
+
+        // Use the Single Media Resolver (Phase 3)
+        const finalRows = await resolvePropertyMedia(rows.map(r => ({
+            ...r,
+            images: [] // Placeholder for resolver
+        })));
+
+        res.json({ items: finalRows });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -307,9 +317,9 @@ router.post('/listings', verifyAgencyToken, async (req, res) => {
         const { rows: listingRows } = await client.query(
             `INSERT INTO properties (
                 agency_id, title, listing_type, price, address, neighborhood, city,
-                bedrooms, bathrooms, overview, images, amenities,
+                bedrooms, bathrooms, overview, amenities,
                 status, verification_status, created_at, updated_at
-             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'pending','submitted',NOW(),NOW())
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'pending','submitted',NOW(),NOW())
              RETURNING *`,
             [
                 req.agency.agency_id,
@@ -322,11 +332,15 @@ router.post('/listings', verifyAgencyToken, async (req, res) => {
                 b.bedrooms != null ? String(b.bedrooms) : null,
                 b.bathrooms != null ? String(b.bathrooms) : null,
                 b.description || null,
-                JSON.stringify(b.images || []),
                 JSON.stringify(b.amenities || []),
             ]
         );
         const listing = listingRows[0];
+
+        // Sync media to the new relational table
+        if (Array.isArray(b.images) && b.images.length > 0) {
+            await syncPropertyMedia(client, listing.id, b.images);
+        }
 
         // 2. The verification record + anomaly checks.
         const { verification: ver, findings } = await verification.createSubmission(client, {
@@ -404,7 +418,7 @@ router.patch('/listings/:id', verifyAgencyToken, async (req, res) => {
             if (b[key] !== undefined) {
                 sets.push(`${key} = $${idx++}`);
                 values.push(
-                    key === 'images' || key === 'amenities'
+                    key === 'amenities'
                         ? JSON.stringify(b[key])
                         : b[key]
                 );
@@ -433,6 +447,11 @@ router.patch('/listings/:id', verifyAgencyToken, async (req, res) => {
                  WHERE id::text = $${idx++} AND agency_id = $${idx}`,
                 values
             );
+        }
+
+        // Sync media if provided
+        if (Array.isArray(b.images)) {
+            await syncPropertyMedia(client, req.params.id, b.images);
         }
 
         // 3. Update the verification record + re-run anomaly checks if any

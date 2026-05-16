@@ -84,6 +84,15 @@ if (hasCredentials && unixSocket) {
                     rowCount: 2
                 });
             }
+            if (text.toLowerCase().includes('from property_media')) {
+                return Promise.resolve({
+                    rows: [
+                        { property_id: 'mock-1', url: 'https://images.unsplash.com/photo-1613490493576-7fde63acd811?auto=format&fit=crop&q=80&w=800' },
+                        { property_id: 'mock-2', url: 'https://images.unsplash.com/photo-1600596542815-ffad4c1539a9?auto=format&fit=crop&q=80&w=800' }
+                    ],
+                    rowCount: 2
+                });
+            }
             if (text.toLowerCase().startsWith('select')) {
                 return Promise.resolve({ rows: [], rowCount: 0 });
             }

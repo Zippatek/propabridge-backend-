@@ -4,7 +4,7 @@ const multer = require('multer');
 const { v4: uuidv4 } = require('uuid');
 const { Storage } = require('@google-cloud/storage');
 const { pool } = require('../config/database');
-const { getProperties, getProperty } = require('../services/db');
+const { getProperties, getProperty, syncPropertyMedia } = require('../services/db');
 const { parseSearchQuery } = require('../services/gemini');
 const vertex = require('../services/vertex');
 const { normalizeListingType } = require('../utils/normalizeListingType');
@@ -166,18 +166,11 @@ router.get('/filters', async (req, res) => {
         res.json({ success: true, data: filters });
     } catch (err) {
         console.error('GET /listings/filters error:', err.message);
+        // Safe-fail: Return success: false but do not crash or 500 the listings page
         res.json({ 
-            success: true, 
-            data: [
-                { name: 'Apartment', slug: 'apartment' },
-                { name: 'House', slug: 'house' },
-                { name: 'Duplex', slug: 'duplex' },
-                { name: 'Bungalow', slug: 'bungalow' },
-                { name: 'Land', slug: 'land' },
-                { name: 'Commercial', slug: 'commercial' },
-                { name: 'Villa', slug: 'villa' },
-                { name: 'Penthouse', slug: 'penthouse' }
-            ]
+            success: false, 
+            error: 'taxonomy_unavailable',
+            data: [] 
         });
     }
 });
@@ -273,7 +266,17 @@ router.post('/', async (req, res) => {
             // without having to dig into the description string.
             const num = (v) => (v === undefined || v === null || v === '' ? null : Number(v));
             const str = (v) => (v === undefined || v === null || v === '' ? null : String(v));
-            const images = Array.isArray(b.images) ? b.images : [];
+            const rawImages = Array.isArray(b.images) ? b.images : [];
+            
+            // Phase 0: Freeze damage — block base64 uploads
+            const hasBase64 = rawImages.some(img => typeof img === 'string' && img.startsWith('data:image'));
+            if (hasBase64) {
+                return res.status(400).json({ 
+                    success: false, 
+                    error: 'Base64 uploads are disabled. Use CDN upload pipeline.' 
+                });
+            }
+            const images = rawImages;
             const amenities = Array.isArray(b.amenities) ? b.amenities : [];
             const { rows } = await pool.query(
                 `INSERT INTO properties (
@@ -282,7 +285,7 @@ router.post('/', async (req, res) => {
                     bedrooms, bathrooms, size_sqm,
                     city, neighborhood, address,
                     featured, verification_status, status,
-                    agency_id, images, amenities, cover_image_url,
+                    agency_id, amenities, cover_image_url,
                     currency, payment_plan, service_charge_ngn_per_year,
                     propabridge_commission_pct, attribution_window_months,
                     selling_entity_type, selling_entity_legal_name, cac_rc_number,
@@ -302,19 +305,17 @@ router.post('/', async (req, res) => {
                     $9, $10, $11,
                     $12, $13, $14,
                     COALESCE($15, FALSE), COALESCE($16, 'draft'), 'pending',
-                    $17, $18, $19, $20,
-                    COALESCE($21,'NGN'), $22, $23,
-                    $24, $25,
-                    $26, $27, $28,
-                    $29, $30, $31, $32,
-                    COALESCE($33, FALSE), $34, $35, $36,
-                    $37, $38, $39,
-                    $40, $41,
-                    $42, $43, $44,
-                    $45, $46, $47, $48,
-                    $49,
-                    $50,
-                    $51, $52,
+                    $17, $18, $19,
+                    COALESCE($20,'NGN'), $21, $22,
+                    $23, $24,
+                    $25, $26, $27,
+                    $28, $29, $30, $31,
+                    COALESCE($32, FALSE), $33, $34, $35,
+                    $36, $37, $38,
+                    $39, $40,
+                    $41, $42, $43,
+                    $44, $45, $46, $47,
+                    $48,
                     NOW(), NOW()
                  ) RETURNING *`,
                 [
@@ -335,7 +336,6 @@ router.post('/', async (req, res) => {
                     b.featured,
                     b.verification_status,
                     b.agency_id || null,
-                    JSON.stringify(images),
                     JSON.stringify(amenities),
                     b.cover_image_url || images[0] || null,
                     b.currency,
@@ -373,14 +373,11 @@ router.post('/', async (req, res) => {
                 ]
             );
             const created = rows[0];
-            // Mirror images into property_images so the normalised table stays
-            // populated. JSONB images column remains the fast read path.
+            
+            // Mirror images into property_media so the normalised table stays populated.
             if (images.length > 0) {
-                const values = images.map((_, i) => `($1, $${i + 2}, ${i}, ${i === 0})`).join(',');
-                await pool.query(
-                    `INSERT INTO property_images (listing_id, url, sort_order, is_cover) VALUES ${values}`,
-                    [created.id, ...images]
-                ).catch(err => console.error('[admin POST /listings] property_images insert failed:', err.message));
+                await syncPropertyMedia(pool, created.id, images)
+                    .catch(err => console.error('[admin POST /listings] property_media sync failed:', err.message));
             }
             return res.status(201).json({ success: true, listing: created });
         }
@@ -423,28 +420,31 @@ router.post('/:id/images', async (req, res) => {
     const urls = Array.isArray(req.body && req.body.urls) ? req.body.urls.filter(u => typeof u === 'string' && u) : [];
     if (urls.length === 0) return res.status(400).json({ error: 'urls[] required' });
     try {
-        const { rows } = await pool.query(
-            `SELECT images FROM properties WHERE id::text = $1`,
-            [req.params.id]
+        const pid = req.params.id;
+        
+        // Sync to relational media (source of truth)
+        const { rows: existingMedia } = await pool.query(
+            `SELECT url FROM property_media WHERE property_id::text = $1 ORDER BY position ASC`,
+            [pid]
         );
-        if (rows.length === 0) return res.status(404).json({ error: 'Listing not found' });
-        const existing = Array.isArray(rows[0].images) ? rows[0].images : [];
-        const merged = [...existing, ...urls];
+        const existing = existingMedia.map(m => m.url);
+        
+        // Update properties table for cover_image_url only
         await pool.query(
             `UPDATE properties
-             SET images = $1::jsonb,
-                 cover_image_url = COALESCE(cover_image_url, $2),
+             SET cover_image_url = COALESCE(cover_image_url, $1),
                  updated_at = NOW()
-             WHERE id::text = $3`,
-            [JSON.stringify(merged), merged[0] || null, req.params.id]
+             WHERE id::text = $2`,
+            [urls[0] || null, pid]
         );
         const startSort = existing.length;
-        const values = urls.map((_, i) => `($1, $${i + 2}, ${startSort + i}, ${startSort + i === 0})`).join(',');
+        const valuesArr = urls.map((_, i) => `($1, $${i + 2}, ${startSort + i})`).join(',');
         await pool.query(
-            `INSERT INTO property_images (listing_id, url, sort_order, is_cover) VALUES ${values}`,
-            [req.params.id, ...urls]
-        ).catch(err => console.error('[admin POST /listings/:id/images] property_images insert failed:', err.message));
-        return res.status(201).json({ success: true, images: merged });
+            `INSERT INTO property_media (property_id, url, position) VALUES ${valuesArr}`,
+            [pid, ...urls]
+        ).catch(err => console.error('[admin POST /listings/:id/images] property_media insert failed:', err.message));
+        
+        return res.status(201).json({ success: true, images: [...existing, ...urls] });
     } catch (err) {
         return res.status(500).json({ error: err.message });
     }
@@ -584,7 +584,7 @@ router.delete('/:id', requireAdmin, async (req, res) => {
         }
 
         // Fallback: hard delete (column missing, or already soft-deleted).
-        await pool.query(`DELETE FROM property_images WHERE listing_id::text = $1`, [req.params.id]).catch(() => {});
+        await pool.query(`DELETE FROM property_media WHERE property_id::text = $1`, [req.params.id]).catch(() => {});
         const hard = await pool.query(`DELETE FROM properties WHERE id::text = $1`, [req.params.id]);
         if (hard.rowCount === 0) return res.status(404).json({ error: 'Listing not found' });
         res.json({ ok: true, mode: 'hard' });
@@ -606,20 +606,16 @@ router.put('/:id/images', requireAdmin, async (req, res) => {
     try {
         const { rowCount } = await pool.query(
             `UPDATE properties
-             SET images = $1::jsonb, cover_image_url = $2, updated_at = NOW()
-             WHERE id::text = $3`,
-            [JSON.stringify(norm.map((it) => it.url)), cover, req.params.id]
+             SET cover_image_url = $1, updated_at = NOW()
+             WHERE id::text = $2`,
+            [cover, req.params.id]
         );
         if (rowCount === 0) return res.status(404).json({ error: 'Listing not found' });
 
-        await pool.query(`DELETE FROM property_images WHERE listing_id::text = $1`, [req.params.id]).catch(() => {});
-        if (norm.length > 0) {
-            const placeholders = norm.map((_, i) => `($1, $${i + 2}, ${i}, ${i === (coverIdx >= 0 ? coverIdx : 0)})`).join(',');
-            await pool.query(
-                `INSERT INTO property_images (listing_id, url, sort_order, is_cover) VALUES ${placeholders}`,
-                [req.params.id, ...norm.map((it) => it.url)]
-            ).catch((err) => console.error('[admin PUT /listings/:id/images] insert failed:', err.message));
-        }
+        // Sync media to relational table
+        await syncPropertyMedia(pool, req.params.id, norm.map((it) => it.url))
+            .catch((err) => console.error('[admin PUT /listings/:id/images] sync failed:', err.message));
+
         res.json({ ok: true, images: norm.map((it) => it.url), cover_image_url: cover });
     } catch (err) {
         res.status(500).json({ error: err.message });

@@ -8,6 +8,196 @@
 
 const { pool } = require('../config/database');
 
+// Taxonomy cache to avoid repeated joins and provide failure isolation
+let taxonomyCache = {
+    map: new Map(),
+    list: [],
+    lastUpdated: 0
+};
+
+async function refreshTaxonomy() {
+    try {
+        console.log('[DB] refreshing taxonomy...');
+        const start = Date.now();
+        const result = await pool.query(
+            `SELECT name, slug FROM property_categories WHERE is_active = true ORDER BY display_order`
+        );
+        console.log(`[DB] taxonomy refreshed in ${Date.now() - start}ms (rows: ${result.rowCount})`);
+        const newMap = new Map();
+        result.rows.forEach(row => newMap.set(row.slug, row.name));
+        
+        taxonomyCache.map = newMap;
+        taxonomyCache.list = result.rows;
+        taxonomyCache.lastUpdated = Date.now();
+        return true;
+    } catch (err) {
+        console.error('[DB] Failed to refresh taxonomy cache:', err.message);
+        return false;
+    }
+}
+
+/**
+ * PHASE 6 — HARD VALIDATION LAYER
+ * Ensures that the final response contract is strictly followed.
+ */
+function assertValidImages(properties) {
+    const list = Array.isArray(properties) ? properties : [properties];
+    for (const p of list) {
+        if (!p) continue;
+        if (!Array.isArray(p.images)) {
+            throw new Error(`Invalid images type for property ${p.id}: expected array, got ${typeof p.images}`);
+        }
+        const invalid = p.images.find(img => typeof img !== 'string' || !img.startsWith('https://'));
+        if (invalid) {
+            throw new Error(`Invalid image URL for property ${p.id}: "${invalid}". Must be absolute HTTPS CDN URL.`);
+        }
+    }
+}
+
+/**
+ * PHASE 3 — SINGLE MEDIA RESOLVER
+ * Batch-resolves media for properties and attaches them to the images key.
+ * This is the SOLE authority for property images.
+ */
+async function resolvePropertyMedia(properties) {
+    if (!properties) return properties;
+    const isArray = Array.isArray(properties);
+    const list = isArray ? properties : [properties];
+    if (list.length === 0) return properties;
+
+    const ids = list.map(p => p.id);
+    
+    // Fetch from property_media (source of truth)
+    const { rows } = await pool.query(
+        `SELECT property_id, url FROM property_media 
+         WHERE property_id = ANY($1::integer[]) 
+         ORDER BY property_id, position ASC`,
+        [ids]
+    );
+
+    const map = {};
+    rows.forEach(r => {
+        if (!map[r.property_id]) map[r.property_id] = [];
+        // Strict runtime filtering to guarantee the contract
+        if (typeof r.url === 'string' && r.url.startsWith('https://')) {
+            map[r.property_id].push(r.url);
+        }
+    });
+
+    for (const p of list) {
+        p.images = map[p.id] || [];
+    }
+
+    assertValidImages(list);
+    return isArray ? list : list[0];
+}
+
+/**
+ * Fetch media for one or more property IDs.
+ * Returns a map of propertyId -> string[] (URLs).
+ * No JSON parsing required as results come from a dedicated table.
+ */
+async function getPropertyMedia(propertyIds) {
+    if (!propertyIds || propertyIds.length === 0) return {};
+    
+    // Support single ID or array
+    const ids = Array.isArray(propertyIds) ? propertyIds : [propertyIds];
+    
+    try {
+        const { rows } = await pool.query(
+            `SELECT property_id, url FROM property_media 
+             WHERE property_id = ANY($1::integer[]) 
+             ORDER BY property_id, position ASC`,
+            [ids]
+        );
+        
+        const map = {};
+        rows.forEach(r => {
+            if (!map[r.property_id]) map[r.property_id] = [];
+            map[r.property_id].push(r.url);
+        });
+        return map;
+    } catch (err) {
+        console.error('[DB] Failed to fetch property media:', err.message);
+        return {};
+    }
+}
+
+/**
+ * Diff and sync media for a property within a transaction.
+ * Avoids full delete+reinsert churn by only inserting/deleting what changed.
+ */
+async function syncPropertyMedia(client, propertyId, newUrls) {
+    if (!propertyId) return;
+    
+    // 1. Get current URLs
+    const { rows: currentRows } = await client.query(
+        'SELECT url FROM property_media WHERE property_id = $1',
+        [propertyId]
+    );
+    const currentUrls = currentRows.map(r => r.url);
+    
+    // 2. Identify changes
+    const urlsToInsert = newUrls.filter(url => !currentUrls.includes(url));
+    const urlsToDelete = currentUrls.filter(url => !newUrls.includes(url));
+    
+    // 3. Delete removed
+    if (urlsToDelete.length > 0) {
+        await client.query(
+            'DELETE FROM property_media WHERE property_id = $1 AND url = ANY($2::text[])',
+            [propertyId, urlsToDelete]
+        );
+    }
+    
+    // 4. Insert new
+    for (let i = 0; i < urlsToInsert.length; i++) {
+        const url = urlsToInsert[i];
+        // Position is calculated based on its index in the newUrls array
+        const position = newUrls.indexOf(url);
+        await client.query(
+            'INSERT INTO property_media (property_id, url, position) VALUES ($1, $2, $3)',
+            [propertyId, url, position]
+        );
+    }
+    
+    // 5. Update positions for existing ones if they moved
+    const urlsToKeep = newUrls.filter(url => currentUrls.includes(url));
+    for (const url of urlsToKeep) {
+        const position = newUrls.indexOf(url);
+        await client.query(
+            'UPDATE property_media SET position = $1 WHERE property_id = $2 AND url = $3',
+            [position, propertyId, url]
+        );
+    }
+}
+
+/**
+ * FAIL-SAFE VALIDATION: Ensures the images contract is never broken.
+ * Throws an error if any property lacks a clean string[] for images.
+ * Only absolute HTTPS URLs are allowed.
+ */
+function validateImagesContract(properties) {
+    const list = Array.isArray(properties) ? properties : [properties];
+    for (const p of list) {
+        if (!p) continue;
+        if (!Array.isArray(p.images)) {
+            throw new Error(`[CONTRACT BREAK] Invalid images array for property ${p.id || 'unknown'}`);
+        }
+        
+        const invalidImages = p.images.filter(i => 
+            typeof i !== 'string' || 
+            !i.startsWith('https://')
+        );
+        
+        if (invalidImages.length > 0) {
+            console.error(`[CONTRACT BREAK] Invalid image(s) detected for property ${p.id}:`, 
+                invalidImages.map(img => (typeof img === 'string' ? img.substring(0, 50) + '...' : typeof img))
+            );
+            throw new Error(`[CONTRACT BREAK] Invalid image contract for property ${p.id}. ONLY absolute HTTPS URLs allowed.`);
+        }
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // SESSIONS
 // ─────────────────────────────────────────────────────────────────────────────
@@ -194,16 +384,20 @@ function formatNaira(amount) {
 }
 
 /** Map db row from 'properties' table to frontend-compatible 'listing' object */
-function mapPropertyRow(row) {
+function mapPropertyRow(row, media = null) {
     if (!row) return null;
+    
+    // Prioritize relational media, fallback to legacy images column
+    const images = media || (Array.isArray(row.images) ? row.images : []);
     
     // Normalize transaction type
     let transaction_type = "For Sale";
     if (row.listing_type === 'rent') transaction_type = "For Rent";
     
-    // Normalize category
-    let category = (row.property_type || "Property").charAt(0).toUpperCase() + (row.property_type || "").slice(1);
-    if (category === "Shop") category = "Commercial Shop";
+    // Normalize category from cache first, then any joined/raw fallback.
+    const categoryName = taxonomyCache.map.get(row.property_type)
+        || row.category_name
+        || (row.property_type ? row.property_type.charAt(0).toUpperCase() + row.property_type.slice(1) : "Property");
     
     // Use price_label from details if present, else format numeric price
     const priceLabel = (row.details && row.details.price_label) 
@@ -233,8 +427,8 @@ function mapPropertyRow(row) {
     return {
         ...row,
         property_id: property_id,
-        category: category,
-        type: category,
+        category: categoryName,
+        type: categoryName,
         priceLabel: priceLabel,
         areaLabel: row.details?.area_label || null,
         landArea: row.lot_size || row.details?.lot_size || null,
@@ -246,7 +440,7 @@ function mapPropertyRow(row) {
         verified: row.verification_status === 'verified',
         featured: row.featured || false,
         description: row.description || row.overview,
-        images: row.images || [],
+        images,
         amenities: row.amenities || [],
         views: row.views || 0,
         listing_type: row.listing_type || null,
@@ -268,13 +462,18 @@ async function getProperties(filters = {}) {
 
     if (filters.transaction_type || filters.type) {
         const typeStr = (filters.transaction_type || filters.type).toLowerCase();
-        const dbType = typeStr.includes('rent') ? 'rent' : 'sale';
-        conditions.push(`listing_type = $${idx++}`);
-        values.push(dbType);
+        if (typeStr !== 'all') {
+            const dbType = typeStr.includes('rent') ? 'rent' : 'sale';
+            conditions.push(`listing_type = $${idx++}`);
+            values.push(dbType);
+        }
     }
     if (filters.status) {
-        conditions.push(`LOWER(status) = $${idx++}`);
-        values.push(filters.status.toLowerCase());
+        const statusStr = filters.status.toLowerCase();
+        if (statusStr !== 'all') {
+            conditions.push(`LOWER(status) = $${idx++}`);
+            values.push(statusStr);
+        }
     }
     if (filters.bedrooms) {
         conditions.push(`bedrooms = $${idx++}`);
@@ -301,8 +500,8 @@ async function getProperties(filters = {}) {
     if (filters.category || filters.property_type) {
         const cat = (filters.category || filters.property_type).toLowerCase();
         
-        if (cat !== 'all') {
-            conditions.push(`LOWER(property_type) = $${idx++}`);
+        if (cat && cat !== 'all' && cat !== 'undefined' && cat !== 'null') {
+            conditions.push(`property_type = $${idx++}`);
             values.push(cat);
         }
     }
@@ -330,7 +529,9 @@ async function getProperties(filters = {}) {
     `;
 
     const result = await pool.query(query, values);
-    return result.rows.map(mapPropertyRow);
+    
+    const properties = result.rows.map(row => mapPropertyRow(row));
+    return await resolvePropertyMedia(properties);
 }
 
 async function getProperty(propertyId) {
@@ -338,7 +539,22 @@ async function getProperty(propertyId) {
         `SELECT * FROM properties WHERE details->>'external_property_id' = $1 OR id::text = $1 OR slug = $1`,
         [propertyId]
     );
-    return mapPropertyRow(result.rows[0]);
+    if (!result.rows[0]) return null;
+    
+    const property = mapPropertyRow(result.rows[0]);
+    return await resolvePropertyMedia(property);
+}
+
+/**
+ * PHASE 2 — HARD CDN ENFORCEMENT (WRITE TIME)
+ * Normalizes and validates URLs to enforce the HTTPS-only contract.
+ */
+function normalizeImageUrls(urls) {
+    if (!Array.isArray(urls)) return [];
+    return urls
+        .filter(url => typeof url === 'string' && url.trim().length > 0)
+        .map(url => url.trim())
+        .filter(url => url.startsWith('https://'));
 }
 
 async function createProperty(payload) {
@@ -348,54 +564,109 @@ async function createProperty(payload) {
         fraud_score, fraud_flags, images, amenities
     } = payload;
 
-    const query = `
-        INSERT INTO properties 
-        (title, overview, price, property_type, bedrooms, bathrooms, neighborhood, city, address, owner_id, agency_id, status, fraud_score, fraud_flags, images, amenities, created_at, updated_at)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, NOW(), NOW())
-        RETURNING *
-    `;
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
 
-    const result = await pool.query(query, [
-        title, description, price, property_type, bedrooms, bathrooms,
-        neighborhood, city, address, owner_id, agency_id, status || 'active',
-        fraud_score || 0, JSON.stringify(fraud_flags || []),
-        JSON.stringify(images || []), JSON.stringify(amenities || [])
-    ]);
+        const query = `
+            INSERT INTO properties 
+            (title, overview, price, property_type, bedrooms, bathrooms, neighborhood, city, address, owner_id, agency_id, status, fraud_score, fraud_flags, amenities, created_at, updated_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, NOW(), NOW())
+            RETURNING *
+        `;
 
-    return mapPropertyRow(result.rows[0]);
+        const cleanImages = normalizeImageUrls(images);
+        
+        const result = await client.query(query, [
+            title, description, price, property_type, bedrooms, bathrooms,
+            neighborhood, city, address, owner_id, agency_id, status || 'active',
+            fraud_score || 0, JSON.stringify(fraud_flags || []),
+            JSON.stringify(amenities || [])
+        ]);
+
+        const newProperty = result.rows[0];
+        
+        // Relational media is the sole source of truth
+        if (cleanImages.length > 0) {
+            await syncPropertyMedia(client, newProperty.id, cleanImages);
+        }
+
+        await client.query('COMMIT');
+        
+        const property = mapPropertyRow(newProperty);
+        return await resolvePropertyMedia(property);
+    } catch (err) {
+        await client.query('ROLLBACK');
+        console.error('[DB] createProperty failed:', err.message);
+        throw err;
+    } finally {
+        client.release();
+    }
 }
 
 async function updateProperty(propertyId, updates) {
-    const setClauses = ['updated_at = NOW()'];
-    const values = [];
-    let idx = 1;
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
 
-    const allowedFields = [
-        'title', 'overview', 'description', 'price', 'property_type', 'bedrooms', 'bathrooms',
-        'neighborhood', 'city', 'address', 'status', 'featured', 'fraud_score', 'fraud_flags',
-        'images', 'amenities', 'verification_status'
-    ];
+        const setClauses = ['updated_at = NOW()'];
+        const values = [];
+        let idx = 1;
 
-    for (const [key, val] of Object.entries(updates)) {
-        if (allowedFields.includes(key)) {
-            const dbKey = key === 'description' ? 'overview' : key;
-            setClauses.push(`${dbKey} = $${idx++}`);
-            values.push(Array.isArray(val) || typeof val === 'object' ? JSON.stringify(val) : val);
+        const allowedFields = [
+            'title', 'overview', 'description', 'price', 'property_type', 'bedrooms', 'bathrooms',
+            'neighborhood', 'city', 'address', 'status', 'featured', 'fraud_score', 'fraud_flags',
+            'amenities', 'verification_status'
+        ];
+
+        let cleanImages = null;
+
+        for (const [key, val] of Object.entries(updates)) {
+            if (key === 'images') {
+                cleanImages = normalizeImageUrls(val);
+                continue;
+            }
+            if (allowedFields.includes(key)) {
+                const dbKey = key === 'description' ? 'overview' : key;
+                setClauses.push(`${dbKey} = $${idx++}`);
+                values.push(Array.isArray(val) || typeof val === 'object' ? JSON.stringify(val) : val);
+            }
         }
+
+        if (values.length > 0) {
+            values.push(propertyId);
+            const query = `
+                UPDATE properties 
+                SET ${setClauses.join(', ')} 
+                WHERE id::text = $${idx} OR details->>'external_property_id' = $${idx}
+                RETURNING *
+            `;
+
+            const result = await client.query(query, values);
+            const updatedProperty = result.rows[0];
+
+            if (updatedProperty) {
+                // Sync media if provided
+                if (cleanImages !== null) {
+                    await syncPropertyMedia(client, updatedProperty.id, cleanImages);
+                }
+
+                await client.query('COMMIT');
+                
+                const property = mapPropertyRow(updatedProperty);
+                return await resolvePropertyMedia(property);
+            }
+        }
+        
+        await client.query('ROLLBACK');
+        return null;
+    } catch (err) {
+        await client.query('ROLLBACK');
+        console.error('[DB] updateProperty failed:', err.message);
+        throw err;
+    } finally {
+        client.release();
     }
-
-    if (values.length === 0) return null;
-
-    values.push(propertyId);
-    const query = `
-        UPDATE properties 
-        SET ${setClauses.join(', ')} 
-        WHERE id::text = $${idx} OR details->>'external_property_id' = $${idx}
-        RETURNING *
-    `;
-
-    const result = await pool.query(query, values);
-    return mapPropertyRow(result.rows[0]);
 }
 
 async function deleteProperty(propertyId) {
@@ -550,27 +821,24 @@ async function saveSubscription(email) {
 }
 
 async function getPropertyFilters() {
-    // Mirror the 8 categories from the Admin Dashboard
-    return [
-        { name: 'Apartment', slug: 'apartment' },
-        { name: 'House', slug: 'house' },
-        { name: 'Duplex', slug: 'duplex' },
-        { name: 'Bungalow', slug: 'bungalow' },
-        { name: 'Land', slug: 'land' },
-        { name: 'Commercial', slug: 'commercial' },
-        { name: 'Villa', slug: 'villa' },
-        { name: 'Penthouse', slug: 'penthouse' }
-    ];
+    // Refresh cache if empty or older than 5 minutes (lazy loading)
+    if (taxonomyCache.list.length === 0 || (Date.now() - taxonomyCache.lastUpdated > 300000)) {
+        await refreshTaxonomy();
+    }
+    return taxonomyCache.list;
 }
 
 module.exports = {
+    taxonomyCache,
+    refreshTaxonomy,
     // Sessions
     createSession, getSession, updateSession, addMessageToSession, getSessions,
     updateSessionSummary, pruneExpiredSessions,
     // Leads
     saveLead, getLeads, getLead, updateLead,
     // Properties
-    getProperties, getProperty, createProperty, updateProperty, deleteProperty,
+    getProperties, getProperty, createProperty, updateProperty, deleteProperty, 
+    getPropertyMedia, syncPropertyMedia, resolvePropertyMedia,
     // Appointments
     saveAppointment, getAppointmentById, getAppointments, updateAppointment, checkAppointmentConflict,
     // Subscriptions

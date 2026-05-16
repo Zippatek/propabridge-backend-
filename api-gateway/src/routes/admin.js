@@ -610,18 +610,17 @@ router.patch('/mous/:id', verifyAdminRole, async (req, res) => {
 
 /** @returns {Promise<boolean>} */
 async function bucketObjectUrlLinked(url) {
-    const { rows } = await pool.query(
-        `SELECT 1 FROM properties
-         WHERE cover_image_url = $1 OR images::text LIKE '%' || $1 || '%'
-         LIMIT 1`,
+    const { rows: pm } = await pool.query(
+        `SELECT 1 FROM property_media WHERE url = $1 LIMIT 1`,
         [url]
     );
-    if (rows.length > 0) return true;
-    const { rows: pi } = await pool.query(
-        `SELECT 1 FROM property_images WHERE url = $1 LIMIT 1`,
+    if (pm.length > 0) return true;
+
+    const { rows: p } = await pool.query(
+        `SELECT 1 FROM properties WHERE cover_image_url = $1 LIMIT 1`,
         [url]
     );
-    return pi.length > 0;
+    return p.length > 0;
 }
 
 /** Scan agency-listings/** ; orphans = objects not referenced on any property row or property_images.url */
@@ -748,8 +747,8 @@ router.post('/orphan-bucket-images/attach', verifyAdminRole, express.json(), asy
 
     try {
         const { rows } = await pool.query(
-            `SELECT id::text AS id, images FROM properties
-             WHERE id::text = $1 OR property_id::text = $1
+            `SELECT id::text AS id FROM properties
+             WHERE id::text = $1 OR details->>'external_property_id' = $1
              LIMIT 1`,
             [String(propertyId)]
         );
@@ -758,38 +757,30 @@ router.post('/orphan-bucket-images/attach', verifyAdminRole, express.json(), asy
         }
 
         const pid = rows[0].id;
-        const urls = imageUrlsFromRow(rows[0].images);
-        if (!urls.includes(url)) urls.push(url);
+        
+        // Sync to relational media (source of truth)
+        const { rows: existingMedia } = await pool.query(
+            `SELECT url FROM property_media WHERE property_id::text = $1 ORDER BY position ASC`,
+            [pid]
+        );
+        const urls = existingMedia.map(m => m.url);
+        if (!urls.includes(url)) {
+            await pool.query(
+                `INSERT INTO property_media (property_id, url, position)
+                 VALUES ($1, $2, (SELECT COALESCE(MAX(position)+1, 0) FROM property_media WHERE property_id::text = $1))`,
+                [pid, url]
+            );
+        }
 
         await pool.query(
             `UPDATE properties
-             SET images = $1::jsonb,
-                 cover_image_url = COALESCE(cover_image_url, $2),
+             SET cover_image_url = COALESCE(cover_image_url, $1),
                  updated_at = NOW()
-             WHERE id::text = $3`,
-            [JSON.stringify(urls), urls[0] || null, pid]
+             WHERE id::text = $2`,
+            [url, pid]
         );
 
-        const { rows: existingPi } = await pool.query(
-            `SELECT 1 FROM property_images WHERE listing_id::text = $1 AND url = $2 LIMIT 1`,
-            [pid, url]
-        );
-        if (existingPi.length === 0) {
-            const { rows: hasCover } = await pool.query(
-                `SELECT 1 FROM property_images
-                 WHERE listing_id::text = $1 AND is_cover = TRUE LIMIT 1`,
-                [pid]
-            );
-            const { rows: countRows } = await pool.query(
-                `SELECT COUNT(*)::int AS n FROM property_images WHERE listing_id::text = $1`,
-                [pid]
-            );
-            await pool.query(
-                `INSERT INTO property_images (listing_id, url, sort_order, is_cover)
-                 VALUES ($1, $2, $3, $4)`,
-                [pid, url, countRows[0].n, hasCover.length === 0]
-            );
-        }
+        // (Legacy property_images sync removed as it is superseded by property_media)
 
         res.json({ ok: true, url, path: objectPath, propertyId: pid });
     } catch (err) {
@@ -840,32 +831,38 @@ router.post('/import-bucket-images', verifyAdminRole, async (req, res) => {
                 const url = `${PUBLIC}${f.name}`;
 
                 // Try to find a properties row that already references this URL.
-                // Match against images JSONB (array of strings or objects with
-                // .url) and cover_image_url. id::text keeps INTEGER + UUID
-                // deployments both happy.
-                const { rows: matches } = await pool.query(
-                    `SELECT id::text AS id, agency_id
-                     FROM properties
-                     WHERE cover_image_url = $1
-                        OR images::text LIKE '%' || $1 || '%'
-                     LIMIT 1`,
+                // Priority 1: property_media (the source of truth)
+                const { rows: mediaMatches } = await pool.query(
+                    `SELECT property_id::text AS id FROM property_media WHERE url = $1 LIMIT 1`,
                     [url]
                 );
 
-                if (matches.length === 0) {
+                let listingId = null;
+                if (mediaMatches.length > 0) {
+                    listingId = mediaMatches.rows[0]?.id || mediaMatches[0].id;
+                } else {
+                    // Priority 2: cover_image_url
+                    const { rows: coverMatches } = await pool.query(
+                        `SELECT id::text AS id FROM properties WHERE cover_image_url = $1 LIMIT 1`,
+                        [url]
+                    );
+                    if (coverMatches.length > 0) {
+                        listingId = coverMatches[0].id;
+                    }
+                }
+
+                if (!listingId) {
                     stats.orphaned += 1;
                     if (orphans.length < 25) orphans.push(url);
                     continue;
                 }
 
                 stats.already_linked += 1;
-                const listingId = matches[0].id;
 
-                // Make sure property_images has a row too. UNIQUE on (listing_id,url)
-                // would be ideal but isn't declared, so we check first.
+                // Make sure property_media has a row too. 
                 const { rows: existing } = await pool.query(
-                    `SELECT 1 FROM property_images
-                     WHERE listing_id::text = $1 AND url = $2 LIMIT 1`,
+                    `SELECT 1 FROM property_media
+                     WHERE property_id::text = $1 AND url = $2 LIMIT 1`,
                     [listingId, url]
                 );
                 if (existing.length > 0) {
@@ -873,34 +870,23 @@ router.post('/import-bucket-images', verifyAdminRole, async (req, res) => {
                     continue;
                 }
 
-                // Determine if this is the cover (first image for the listing).
-                const { rows: hasCover } = await pool.query(
-                    `SELECT 1 FROM property_images
-                     WHERE listing_id::text = $1 AND is_cover = TRUE LIMIT 1`,
-                    [listingId]
-                );
                 const { rows: countRows } = await pool.query(
-                    `SELECT COUNT(*)::int AS n FROM property_images WHERE listing_id::text = $1`,
+                    `SELECT COUNT(*)::int AS n FROM property_media WHERE property_id::text = $1`,
                     [listingId]
                 );
 
-                // property_images.listing_id is UUID. If properties.id is INTEGER
-                // we can't insert an integer into a UUID column — guard and skip.
                 let inserted = null;
                 try {
                     const { rows: ins } = await pool.query(
-                        `INSERT INTO property_images (listing_id, url, sort_order, is_cover)
-                         VALUES ($1, $2, $3, $4)
-                         RETURNING id, listing_id, url, sort_order, is_cover`,
-                        [listingId, url, countRows[0].n, hasCover.length === 0]
+                        `INSERT INTO property_media (property_id, url, position)
+                         VALUES ($1, $2, $3)
+                         RETURNING id, property_id, url, position`,
+                        [listingId, url, countRows[0].n]
                     );
                     inserted = ins[0];
                     stats.newly_inserted += 1;
                     if (sample_rows.length < 5) sample_rows.push(inserted);
                 } catch (e) {
-                    // Most likely 22P02 invalid input syntax for type uuid — the
-                    // matched row's id isn't a UUID. Count it as still-linked
-                    // (the URL is on the properties row already) and move on.
                     stats.skipped_duplicate_image_row += 1;
                 }
             }
