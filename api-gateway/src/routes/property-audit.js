@@ -159,7 +159,7 @@ async function fetchProperties(limit) {
         `SELECT id::text AS id, title, slug, city, neighborhood, address,
                 listing_type, property_type, bedrooms, bathrooms, size_sqm,
                 price, currency, cover_image_url, description, amenities,
-                construction_status, condition, images
+                construction_status, condition
          FROM properties
          WHERE COALESCE(deleted_at::text, '') = ''
             OR deleted_at IS NULL
@@ -258,7 +258,7 @@ async function fetchFullPropertyRow(propertyId) {
         `SELECT id::text AS id, title, slug, city, neighborhood, address,
                 listing_type, property_type, bedrooms, bathrooms, size_sqm,
                 price, currency, cover_image_url, description, overview, summary, search_keywords,
-                amenities, construction_status, condition, images
+                amenities, construction_status, condition
          FROM properties
          WHERE id::text = $1 AND (deleted_at IS NULL)`,
         [propertyId]

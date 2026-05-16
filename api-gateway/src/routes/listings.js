@@ -4,7 +4,7 @@ const multer = require('multer');
 const { v4: uuidv4 } = require('uuid');
 const { Storage } = require('@google-cloud/storage');
 const { pool } = require('../config/database');
-const { getProperties, getProperty } = require('../services/db');
+const { getProperties, getProperty, syncPropertyMedia } = require('../services/db');
 const { parseSearchQuery } = require('../services/gemini');
 const vertex = require('../services/vertex');
 const { normalizeListingType } = require('../utils/normalizeListingType');
@@ -147,7 +147,17 @@ router.post('/', async (req, res) => {
             // without having to dig into the description string.
             const num = (v) => (v === undefined || v === null || v === '' ? null : Number(v));
             const str = (v) => (v === undefined || v === null || v === '' ? null : String(v));
-            const images = Array.isArray(b.images) ? b.images : [];
+            const rawImages = Array.isArray(b.images) ? b.images : [];
+            
+            // Phase 0: Freeze damage — block base64 uploads
+            const hasBase64 = rawImages.some(img => typeof img === 'string' && img.startsWith('data:image'));
+            if (hasBase64) {
+                return res.status(400).json({ 
+                    success: false, 
+                    error: 'Base64 uploads are disabled. Use CDN upload pipeline.' 
+                });
+            }
+            const images = rawImages;
             const amenities = Array.isArray(b.amenities) ? b.amenities : [];
             const { rows } = await pool.query(
                 `INSERT INTO properties (
@@ -156,7 +166,7 @@ router.post('/', async (req, res) => {
                     bedrooms, bathrooms, size_sqm,
                     city, neighborhood, address,
                     featured, verification_status, status,
-                    agency_id, images, amenities, cover_image_url,
+                    agency_id, amenities, cover_image_url,
                     currency, payment_plan, service_charge_ngn_per_year,
                     propabridge_commission_pct, attribution_window_months,
                     selling_entity_type, selling_entity_legal_name, cac_rc_number,
@@ -174,17 +184,17 @@ router.post('/', async (req, res) => {
                     $9, $10, $11,
                     $12, $13, $14,
                     COALESCE($15, FALSE), COALESCE($16, 'draft'), 'pending',
-                    $17, $18, $19, $20,
-                    COALESCE($21,'NGN'), $22, $23,
-                    $24, $25,
-                    $26, $27, $28,
-                    $29, $30, $31, $32,
-                    COALESCE($33, FALSE), $34, $35, $36,
-                    $37, $38, $39,
-                    $40, $41,
-                    $42, $43, $44,
-                    $45, $46, $47, $48,
-                    $49,
+                    $17, $18, $19,
+                    COALESCE($20,'NGN'), $21, $22,
+                    $23, $24,
+                    $25, $26, $27,
+                    $28, $29, $30, $31,
+                    COALESCE($32, FALSE), $33, $34, $35,
+                    $36, $37, $38,
+                    $39, $40,
+                    $41, $42, $43,
+                    $44, $45, $46, $47,
+                    $48,
                     NOW(), NOW()
                  ) RETURNING *`,
                 [
@@ -205,7 +215,6 @@ router.post('/', async (req, res) => {
                     b.featured,
                     b.verification_status,
                     b.agency_id || null,
-                    JSON.stringify(images),
                     JSON.stringify(amenities),
                     b.cover_image_url || images[0] || null,
                     b.currency,
@@ -240,14 +249,11 @@ router.post('/', async (req, res) => {
                 ]
             );
             const created = rows[0];
-            // Mirror images into property_images so the normalised table stays
-            // populated. JSONB images column remains the fast read path.
+            
+            // Mirror images into property_media so the normalised table stays populated.
             if (images.length > 0) {
-                const values = images.map((_, i) => `($1, $${i + 2}, ${i}, ${i === 0})`).join(',');
-                await pool.query(
-                    `INSERT INTO property_images (listing_id, url, sort_order, is_cover) VALUES ${values}`,
-                    [created.id, ...images]
-                ).catch(err => console.error('[admin POST /listings] property_images insert failed:', err.message));
+                await syncPropertyMedia(pool, created.id, images)
+                    .catch(err => console.error('[admin POST /listings] property_media sync failed:', err.message));
             }
             return res.status(201).json({ success: true, listing: created });
         }
@@ -523,14 +529,10 @@ router.put('/:id/images', express.json(), requireAdmin, async (req, res) => {
         );
         if (rowCount === 0) return res.status(404).json({ error: 'Listing not found' });
 
-        await pool.query(`DELETE FROM property_images WHERE listing_id::text = $1`, [req.params.id]).catch(() => {});
-        if (norm.length > 0) {
-            const placeholders = norm.map((_, i) => `($1, $${i + 2}, ${i}, ${i === (coverIdx >= 0 ? coverIdx : 0)})`).join(',');
-            await pool.query(
-                `INSERT INTO property_images (listing_id, url, sort_order, is_cover) VALUES ${placeholders}`,
-                [req.params.id, ...norm.map((it) => it.url)]
-            ).catch((err) => console.error('[admin PUT /listings/:id/images] insert failed:', err.message));
-        }
+        // Sync media to relational table
+        await syncPropertyMedia(pool, req.params.id, norm.map((it) => it.url))
+            .catch((err) => console.error('[admin PUT /listings/:id/images] sync failed:', err.message));
+
         res.json({ ok: true, images: norm.map((it) => it.url), cover_image_url: cover });
     } catch (err) {
         res.status(500).json({ error: err.message });
