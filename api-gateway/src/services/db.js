@@ -396,12 +396,13 @@ function mapPropertyRow(row, media = null) {
     let transaction_type = "For Sale";
     if (row.listing_type === 'rent') transaction_type = "For Rent";
 
-    // IMAGE GUARD RAIL: Ensure images is ALWAYS a string array of HTTPS URLs.
-    // This prevents frontend crashes from base64, objects, or invalid formats.
+    // IMAGE GUARD RAIL (PRODUCTION LOCK): Ensure images is ALWAYS a string array of CDN URLs.
+    // This permanently eliminates external leaks, base64, and Next/Image 400 errors.
     const rawImages = media || (Array.isArray(row.images) ? row.images : []);
+    const CDN_DOMAIN = process.env.CDN_DOMAIN || 'cdn.propabridge.com';
     const images = rawImages
         .map(img => (typeof img === 'string' ? img : img?.url))
-        .filter(url => typeof url === 'string' && url.startsWith('https://'));
+        .filter(url => typeof url === 'string' && url.startsWith(`https://${CDN_DOMAIN}/`));
     
     // Use price_label from details if present, else format numeric price
     const priceLabel = (row.details && row.details.price_label) 

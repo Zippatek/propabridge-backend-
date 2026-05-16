@@ -4,6 +4,7 @@ const { Storage } = require('@google-cloud/storage');
 const { pool } = require('../config/database');
 const { normalizeListingType } = require('../utils/normalizeListingType');
 const verification = require('../services/verification');
+const { CDN_DOMAIN } = require('../services/media/uploadToCDN');
 
 /** Accepts property id (including PB- prefixed) or listing_verifications.id UUID in the URL. */
 async function resolveListingIdForVerificationParam(db, rawParam) {
@@ -627,7 +628,7 @@ async function bucketObjectUrlLinked(url) {
 async function scanAgencyListingOrphans(maxScan) {
     const bucketName = process.env.GCS_BUCKET || 'propabridge-listings-us';
     const prefix = 'agency-listings/';
-    const PUBLIC = `https://storage.googleapis.com/${bucketName}/`;
+    const PUBLIC = `https://${CDN_DOMAIN}/`;
     const storage = new Storage();
     const bucket = storage.bucket(bucketName);
     const [files] = await bucket.getFiles({ prefix });
@@ -732,7 +733,7 @@ router.post('/orphan-bucket-images/delete', verifyAdminRole, express.json(), asy
 // POST /admin/orphan-bucket-images/attach — body: { path, propertyId }
 router.post('/orphan-bucket-images/attach', verifyAdminRole, express.json(), async (req, res) => {
     const bucketName = process.env.GCS_BUCKET || 'propabridge-listings-us';
-    const PUBLIC = `https://storage.googleapis.com/${bucketName}/`;
+    const PUBLIC = `https://${CDN_DOMAIN}/`;
 
     const objectPath = req.body && req.body.path;
     const propertyId = req.body && req.body.propertyId;

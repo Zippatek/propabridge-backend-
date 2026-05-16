@@ -29,7 +29,7 @@ if (hasCredentials && unixSocket) {
         password: process.env.DB_PASS || process.env.DB_PASSWORD,
         database: process.env.DB_NAME,
         ssl: { rejectUnauthorized: false },
-        connectionTimeoutMillis: 20000,
+        connectionTimeoutMillis: 60000,
     });
     console.log(`✅ Database connecting via ${dbHost} (SSL)`);
 
