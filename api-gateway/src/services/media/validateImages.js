@@ -39,11 +39,11 @@ function validateImages(input) {
         if (!item) continue;
         const imgs = item.images || [];
         const cover = item.cover_image_url || item.image;
-        
+
         if (cover && !cover.startsWith(CDN_PREFIX)) {
             throw new Error(`[CDN_VIOLATION] Cover image leaked: ${cover}`);
         }
-        
+
         for (const img of imgs) {
             if (typeof img === 'string' && !img.startsWith(CDN_PREFIX)) {
                 throw new Error(`[CDN_VIOLATION] Media image leaked: ${img}`);

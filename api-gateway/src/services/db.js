@@ -9,25 +9,24 @@
 const { pool } = require('../config/database');
 
 // Taxonomy cache to avoid repeated joins and provide failure isolation
-let taxonomyCache = {
+const taxonomyCache = {
     map: new Map(),
     list: [],
     lastUpdated: 0
 };
 
+/**
+ * Refreshes the in-memory taxonomy cache from the property_categories table.
+ * This is called on boot and periodically by filter endpoints.
+ */
 async function refreshTaxonomy() {
     try {
-        console.log('[DB] refreshing taxonomy...');
-        const start = Date.now();
-        const result = await pool.query(
+        const { rows } = await pool.query(
             `SELECT name, slug FROM property_categories WHERE is_active = true ORDER BY display_order`
         );
-        console.log(`[DB] taxonomy refreshed in ${Date.now() - start}ms (rows: ${result.rowCount})`);
-        const newMap = new Map();
-        result.rows.forEach(row => newMap.set(row.slug, row.name));
-        
-        taxonomyCache.map = newMap;
-        taxonomyCache.list = result.rows;
+        taxonomyCache.list = [...rows];
+        taxonomyCache.map.clear();
+        rows.forEach(r => taxonomyCache.map.set(r.slug, r.name));
         taxonomyCache.lastUpdated = Date.now();
         return true;
     } catch (err) {
@@ -396,17 +395,23 @@ function formatNaira(amount) {
 function mapPropertyRow(row, media = null) {
     if (!row) return null;
     
-    // Prioritize relational media, fallback to legacy images column
-    const images = media || (Array.isArray(row.images) ? row.images : []);
+    // Normalize category from cache first, then any joined/raw fallback.
+    // If the cache is cold, it will fall back to title-case until the first /listings/filters call.
+    const categoryName = taxonomyCache.map.get(row.property_type)
+        || row.category_name
+        || (row.property_type ? row.property_type.charAt(0).toUpperCase() + row.property_type.slice(1) : "Property");
     
     // Normalize transaction type
     let transaction_type = "For Sale";
     if (row.listing_type === 'rent') transaction_type = "For Rent";
-    
-    // Normalize category from cache first, then any joined/raw fallback.
-    const categoryName = taxonomyCache.map.get(row.property_type)
-        || row.category_name
-        || (row.property_type ? row.property_type.charAt(0).toUpperCase() + row.property_type.slice(1) : "Property");
+
+    // IMAGE GUARD RAIL (PRODUCTION LOCK): Ensure images is ALWAYS a string array of CDN URLs.
+    // This permanently eliminates external leaks, base64, and Next/Image 400 errors.
+    const rawImages = media || (Array.isArray(row.images) ? row.images : []);
+    const CDN_DOMAIN = process.env.CDN_DOMAIN || 'cdn.propabridge.com';
+    const images = rawImages
+        .map(img => (typeof img === 'string' ? img : img?.url))
+        .filter(url => typeof url === 'string' && url.startsWith(`https://${CDN_DOMAIN}/`));
     
     // Use price_label from details if present, else format numeric price
     const priceLabel = (row.details && row.details.price_label) 
@@ -517,7 +522,8 @@ async function getProperties(filters = {}) {
     if (filters.category || filters.property_type) {
         const cat = (filters.category || filters.property_type).toLowerCase();
         
-        if (cat && cat !== 'all' && cat !== 'undefined' && cat !== 'null') {
+        if (cat && cat !== 'all') {
+            // Note: Migration 026 guarantees lowercase slugs in the DB.
             conditions.push(`property_type = $${idx++}`);
             values.push(cat);
         }
@@ -846,7 +852,7 @@ async function getPropertyFilters() {
 }
 
 module.exports = {
-    taxonomyCache,
+    getTaxonomy: () => ({ ...taxonomyCache }),
     refreshTaxonomy,
     // Sessions
     createSession, getSession, updateSession, addMessageToSession, getSessions,

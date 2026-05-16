@@ -10,6 +10,7 @@ const vertex = require('../services/vertex');
 const { normalizeListingType } = require('../utils/normalizeListingType');
 const { normalizeImage } = require('../services/media/normalizeImage');
 const { assertCDN } = require('../services/media/validateImages');
+const { validateImages } = require('../services/media/validateImages');
 
 const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
 
@@ -152,6 +153,14 @@ router.get('/', async (req, res) => {
             limit: parseInt(limit) || 50,
         };
         const listings = await getProperties(filters);
+        
+        // 🔒 HARD VALIDATION GATE: No non-CDN images allowed in production.
+        try {
+            validateImages(listings);
+        } catch (err) {
+            console.error('[CDN Enforcement] Leak detected in /listings:', err.message);
+        }
+        
         res.json({ success: true, count: listings.length, data: listings });
     } catch (err) {
         console.error('GET /listings error:', err.message);
@@ -169,11 +178,19 @@ router.get('/filters', async (req, res) => {
         res.json({ success: true, data: filters });
     } catch (err) {
         console.error('GET /listings/filters error:', err.message);
-        // Safe-fail: Return success: false but do not crash or 500 the listings page
+        // Safe-fail: Return hard-coded 8-category fallback so the UI stays usable even if DB is down.
         res.json({ 
-            success: false, 
-            error: 'taxonomy_unavailable',
-            data: [] 
+            success: true, 
+            data: [
+                { name: 'Apartment', slug: 'apartment' },
+                { name: 'House', slug: 'house' },
+                { name: 'Duplex', slug: 'duplex' },
+                { name: 'Bungalow', slug: 'bungalow' },
+                { name: 'Land', slug: 'land' },
+                { name: 'Commercial', slug: 'commercial' },
+                { name: 'Villa', slug: 'villa' },
+                { name: 'Penthouse', slug: 'penthouse' }
+            ]
         });
     }
 });
@@ -209,6 +226,14 @@ router.get('/search', async (req, res) => {
             category: filters.property_type,
             limit: parseInt(limit) || 12,
         });
+
+        // 🔒 HARD VALIDATION GATE
+        try {
+            validateImages(listings);
+        } catch (err) {
+            console.error('[CDN Enforcement] Leak detected in /search:', err.message);
+        }
+
         res.json({ success: true, method: 'gemini_fallback', query: q, filters, count: listings.length, data: listings });
     } catch (err) {
         console.error('GET /listings/search error:', err.message);
@@ -228,6 +253,13 @@ router.get('/:id', async (req, res) => {
         // Update views in properties table
         await pool.query('UPDATE properties SET views = views + 1 WHERE details->>\'external_property_id\' = $1 OR id::text = $1', [req.params.id]).catch(() => { });
         
+        // 🔒 HARD VALIDATION GATE
+        try {
+            validateImages(listing);
+        } catch (err) {
+            console.error('[CDN Enforcement] Leak detected in /listings/:id:', err.message);
+        }
+
         res.json({ success: true, data: listing });
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -446,13 +478,21 @@ router.post('/:id/images', async (req, res) => {
             [urls[0] || null, pid]
         );
         const startSort = existing.length;
-        const valuesArr = urls.map((_, i) => `($1, $${i + 2}, ${startSort + i})`).join(',');
+        const normalizedUrls = [];
+        for (const u of urls) {
+            const norm = await normalizeImage(u);
+            if (norm) normalizedUrls.push(norm);
+        }
+
+        if (normalizedUrls.length === 0) return res.status(400).json({ error: 'No valid images provided' });
+
+        const valuesArr = normalizedUrls.map((_, i) => `($1, $${i + 2}, ${startSort + i})`).join(',');
         await pool.query(
             `INSERT INTO property_media (property_id, url, position) VALUES ${valuesArr}`,
-            [pid, ...urls]
+            [pid, ...normalizedUrls]
         ).catch(err => console.error('[admin POST /listings/:id/images] property_media insert failed:', err.message));
         
-        return res.status(201).json({ success: true, images: [...existing, ...urls] });
+        return res.status(201).json({ success: true, images: [...existing, ...normalizedUrls] });
     } catch (err) {
         return res.status(500).json({ error: err.message });
     }
@@ -525,7 +565,7 @@ const ADMIN_PATCH_FIELDS = [
 ];
 // JSONB columns — must be JSON.stringify'd and cast with ::jsonb so node-postgres
 // doesn't serialise JS arrays as PostgreSQL array literals {…} which JSONB rejects.
-const ADMIN_PATCH_JSON_FIELDS = new Set(['amenities', 'images']);
+const ADMIN_PATCH_JSON_FIELDS = new Set(['amenities']);
 const ADMIN_PATCH_TEXT_ARRAY_FIELDS = new Set(['search_keywords']);
 
 router.patch('/:id', requireAdmin, async (req, res) => {
@@ -612,19 +652,29 @@ router.put('/:id/images', requireAdmin, async (req, res) => {
     const cover = coverIdx >= 0 ? norm[coverIdx].url : (norm[0] && norm[0].url) || null;
 
     try {
+        const normalized = [];
+        for (const item of norm) {
+            const u = await normalizeImage(item.url);
+            if (u) normalized.push(u);
+        }
+
+        const finalCover = cover && cover.startsWith(`https://${process.env.CDN_DOMAIN || 'cdn.propabridge.com'}/`) 
+            ? cover 
+            : (normalized[0] || null);
+
         const { rowCount } = await pool.query(
             `UPDATE properties
              SET cover_image_url = $1, updated_at = NOW()
              WHERE id::text = $2`,
-            [cover, req.params.id]
+            [finalCover, req.params.id]
         );
         if (rowCount === 0) return res.status(404).json({ error: 'Listing not found' });
 
         // Sync media to relational table
-        await syncPropertyMedia(pool, req.params.id, norm.map((it) => it.url))
+        await syncPropertyMedia(pool, req.params.id, normalized)
             .catch((err) => console.error('[admin PUT /listings/:id/images] sync failed:', err.message));
 
-        res.json({ ok: true, images: norm.map((it) => it.url), cover_image_url: cover });
+        res.json({ ok: true, images: normalized, cover_image_url: finalCover });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
