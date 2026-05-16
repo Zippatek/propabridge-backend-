@@ -3,12 +3,12 @@
  * Enforces the strict CDN-only contract for all property objects.
  */
 
-const { CDN_DOMAIN } = require('./uploadToCDN');
+const { GCS_PUBLIC_BASE, CDN_DOMAIN } = require('./publicMediaUrl');
 
 /**
  * Validates that all images in a list of properties (or a single property)
- * conform to the strict CDN-only contract.
- * 
+ * are absolute HTTPS URLs suitable for browsers (post publicMediaUrl resolution).
+ *
  * @param {Object|Object[]} input - Property or array of properties
  * @throws {Error} - If any image violates the contract
  */
@@ -17,14 +17,21 @@ function validateImages(input) {
 
     for (const p of items) {
         if (!p) continue;
-        
+
         if (!Array.isArray(p.images)) {
             throw new Error(`Invalid images format for property ${p.id || p.property_id}: expected array.`);
         }
 
         for (const img of p.images) {
-            if (!img.startsWith(`https://${CDN_DOMAIN}/`)) {
-                throw new Error(`Non-CDN image blocked for property ${p.id || p.property_id}: ${img}. System requires https://${CDN_DOMAIN}/ prefix.`);
+            if (typeof img !== 'string' || !img.startsWith('https://')) {
+                throw new Error(`Invalid image URL for property ${p.id || p.property_id}: ${img}`);
+            }
+            const allowed =
+                img.startsWith(`${GCS_PUBLIC_BASE}/`) ||
+                img.startsWith('https://storage.googleapis.com/') ||
+                img.startsWith(`https://${CDN_DOMAIN}/`);
+            if (!allowed) {
+                throw new Error(`Non-public media URL for property ${p.id || p.property_id}: ${img}`);
             }
         }
     }

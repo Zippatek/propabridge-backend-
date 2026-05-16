@@ -5,6 +5,7 @@ const { pool } = require('../config/database');
 const { normalizeListingType } = require('../utils/normalizeListingType');
 const verification = require('../services/verification');
 const { CDN_DOMAIN } = require('../services/media/uploadToCDN');
+const { toPublicMediaUrl } = require('../services/media/publicMediaUrl');
 
 /** Accepts property id (including PB- prefixed) or listing_verifications.id UUID in the URL. */
 async function resolveListingIdForVerificationParam(db, rawParam) {
@@ -259,7 +260,12 @@ router.get('/listings', verifyAdminRole, async (req, res) => {
             params.slice(0, -2)
         );
 
-        res.json({ items: rows, total: parseInt(countRows[0].count) });
+        const items = rows.map((row) => ({
+            ...row,
+            cover_image_url: toPublicMediaUrl(row.cover_image_url) || row.cover_image_url,
+        }));
+
+        res.json({ items, total: parseInt(countRows[0].count) });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }

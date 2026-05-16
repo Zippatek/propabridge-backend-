@@ -6,6 +6,11 @@
 require('dotenv').config();
 const { pool } = require('../src/config/database');
 const { normalizeImage } = require('../src/services/media/normalizeImage');
+const {
+    objectPathFromUrl,
+    gcsPublicUrl,
+    toPublicMediaUrl,
+} = require('../src/services/media/publicMediaUrl');
 
 const BATCH_SIZE = 5; 
 const MAX_PER_RUN = 50; // Total to process in this specific execution
@@ -30,11 +35,25 @@ async function migrate() {
             const batch = mediaItems.slice(i, i + BATCH_SIZE);
             const promises = batch.map(async (item) => {
                 try {
+                    // Fast path: same object already on GCS — rewrite URL without re-downloading
+                    const path = objectPathFromUrl(item.url);
+                    if (path) {
+                        const gcsUrl = gcsPublicUrl(path);
+                        if (gcsUrl !== item.url) {
+                            await pool.query(
+                                `UPDATE property_media SET url = $1 WHERE id = $2`,
+                                [gcsUrl, item.id]
+                            );
+                            process.stdout.write('.');
+                            return true;
+                        }
+                    }
                     const normalized = await normalizeImage(item.url);
-                    if (normalized && normalized !== item.url) {
+                    const stored = normalized ? toPublicMediaUrl(normalized) || normalized : null;
+                    if (stored && stored !== item.url) {
                         await pool.query(
                             `UPDATE property_media SET url = $1 WHERE id = $2`,
-                            [normalized, item.id]
+                            [stored, item.id]
                         );
                         process.stdout.write('.');
                         return true;
@@ -68,11 +87,24 @@ async function migrate() {
                 const batch = properties.slice(i, i + BATCH_SIZE);
                 const promises = batch.map(async (p) => {
                     try {
+                        const path = objectPathFromUrl(p.cover_image_url);
+                        if (path) {
+                            const gcsUrl = gcsPublicUrl(path);
+                            if (gcsUrl !== p.cover_image_url) {
+                                await pool.query(
+                                    `UPDATE properties SET cover_image_url = $1 WHERE id = $2`,
+                                    [gcsUrl, p.id]
+                                );
+                                process.stdout.write('.');
+                                return true;
+                            }
+                        }
                         const normalized = await normalizeImage(p.cover_image_url);
-                        if (normalized && normalized !== p.cover_image_url) {
+                        const stored = normalized ? toPublicMediaUrl(normalized) || normalized : null;
+                        if (stored && stored !== p.cover_image_url) {
                             await pool.query(
                                 `UPDATE properties SET cover_image_url = $1 WHERE id = $2`,
-                                [normalized, p.id]
+                                [stored, p.id]
                             );
                             process.stdout.write('.');
                             return true;

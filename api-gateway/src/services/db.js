@@ -7,6 +7,12 @@
  */
 
 const { pool } = require('../config/database');
+const {
+    toPublicMediaUrl,
+    toPublicMediaUrls,
+    resolveCoverImageUrl,
+    applyPublicMediaToProperty,
+} = require('./media/publicMediaUrl');
 
 // Taxonomy cache to avoid repeated joins and provide failure isolation
 const taxonomyCache = {
@@ -84,7 +90,8 @@ async function resolvePropertyMedia(properties) {
     });
 
     for (const p of list) {
-        p.images = map[p.id] || [];
+        p.images = toPublicMediaUrls(map[p.id] || []);
+        p.cover_image_url = resolveCoverImageUrl(p);
     }
 
     assertValidImages(list);
@@ -396,13 +403,11 @@ function mapPropertyRow(row, media = null) {
     let transaction_type = "For Sale";
     if (row.listing_type === 'rent') transaction_type = "For Rent";
 
-    // IMAGE GUARD RAIL (PRODUCTION LOCK): Ensure images is ALWAYS a string array of CDN URLs.
-    // This permanently eliminates external leaks, base64, and Next/Image 400 errors.
+    // Resolve gallery URLs to browser-loadable public URLs (GCS until CDN DNS is live).
     const rawImages = media || (Array.isArray(row.images) ? row.images : []);
-    const CDN_DOMAIN = process.env.CDN_DOMAIN || 'cdn.propabridge.com';
-    const images = rawImages
-        .map(img => (typeof img === 'string' ? img : img?.url))
-        .filter(url => typeof url === 'string' && url.startsWith(`https://${CDN_DOMAIN}/`));
+    const images = toPublicMediaUrls(
+        rawImages.map((img) => (typeof img === 'string' ? img : img?.url)),
+    );
     
     // Use price_label from details if present, else format numeric price
     const priceLabel = (row.details && row.details.price_label) 
@@ -452,6 +457,10 @@ function mapPropertyRow(row, media = null) {
         intent: row.intent || null,
         plan_url: row.plan_url || null,
         plan_file_name: row.plan_file_name || null,
+        cover_image_url: resolveCoverImageUrl({
+            cover_image_url: row.cover_image_url,
+            images,
+        }),
     };
 }
 
