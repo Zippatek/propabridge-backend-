@@ -137,9 +137,18 @@ async function syncPropertyMedia(client, propertyId, newUrls) {
     );
     const currentUrls = currentRows.map(r => r.url);
     
+    // 🔥 HARD CDN LOCK: Normalize and Assert before any DB operation
+    const { normalizeImage } = require('./media/normalizeImage');
+    const { assertCDN } = require('./media/validateImages');
+    
+    const normalizedUrls = await Promise.all(
+        newUrls.map(url => normalizeImage(url))
+    );
+    normalizedUrls.forEach(assertCDN);
+
     // 2. Identify changes
-    const urlsToInsert = newUrls.filter(url => !currentUrls.includes(url));
-    const urlsToDelete = currentUrls.filter(url => !newUrls.includes(url));
+    const urlsToInsert = normalizedUrls.filter(url => !currentUrls.includes(url));
+    const urlsToDelete = currentUrls.filter(url => !normalizedUrls.includes(url));
     
     // 3. Delete removed
     if (urlsToDelete.length > 0) {
@@ -152,8 +161,8 @@ async function syncPropertyMedia(client, propertyId, newUrls) {
     // 4. Insert new
     for (let i = 0; i < urlsToInsert.length; i++) {
         const url = urlsToInsert[i];
-        // Position is calculated based on its index in the newUrls array
-        const position = newUrls.indexOf(url);
+        // Position is calculated based on its index in the normalizedUrls array
+        const position = normalizedUrls.indexOf(url);
         await client.query(
             'INSERT INTO property_media (property_id, url, position) VALUES ($1, $2, $3)',
             [propertyId, url, position]
@@ -424,6 +433,13 @@ function mapPropertyRow(row, media = null) {
     //
     // Description preference: prefer the freshly-edited `description` column.
     // Old listings only have content in `overview`, so fall back to it.
+    // 🔒 FINAL CDN GUARD: No external images allowed in output.
+    const { sanitizeImages, CDN_PREFIX } = require('./media/validateImages');
+    const finalImages = sanitizeImages(images);
+    const finalCover = (row.cover_image_url && row.cover_image_url.startsWith(CDN_PREFIX))
+        ? row.cover_image_url
+        : (finalImages[0] || null);
+
     return {
         ...row,
         property_id: property_id,
@@ -440,7 +456,8 @@ function mapPropertyRow(row, media = null) {
         verified: row.verification_status === 'verified',
         featured: row.featured || false,
         description: row.description || row.overview,
-        images,
+        images: finalImages,
+        cover_image_url: finalCover,
         amenities: row.amenities || [],
         views: row.views || 0,
         listing_type: row.listing_type || null,

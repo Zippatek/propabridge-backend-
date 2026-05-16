@@ -8,6 +8,8 @@ const { getProperties, getProperty, syncPropertyMedia } = require('../services/d
 const { parseSearchQuery } = require('../services/gemini');
 const vertex = require('../services/vertex');
 const { normalizeListingType } = require('../utils/normalizeListingType');
+const { normalizeImage } = require('../services/media/normalizeImage');
+const { assertCDN } = require('../services/media/validateImages');
 
 const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
 
@@ -73,7 +75,8 @@ router.post('/uploads/image', (req, res) => {
                 resumable: false,
                 public: true,
             });
-            const url = `https://storage.googleapis.com/${GCS_BUCKET}/${objectName}`;
+            const CDN_DOMAIN = process.env.CDN_DOMAIN || 'cdn.propabridge.com';
+            const url = `https://${CDN_DOMAIN}/${objectName}`;
             return res.status(201).json({ url, path: objectName });
         } catch (e) {
             console.error('[admin upload]', e.message);
@@ -267,16 +270,21 @@ router.post('/', async (req, res) => {
             const num = (v) => (v === undefined || v === null || v === '' ? null : Number(v));
             const str = (v) => (v === undefined || v === null || v === '' ? null : String(v));
             const rawImages = Array.isArray(b.images) ? b.images : [];
+            // 🔥 HARD CDN LOCK: Normalize all incoming images
+            const normalizedImages = await Promise.all(
+                rawImages.map(img => normalizeImage(typeof img === 'string' ? img : img.url))
+            );
             
-            // Phase 0: Freeze damage — block base64 uploads
-            const hasBase64 = rawImages.some(img => typeof img === 'string' && img.startsWith('data:image'));
-            if (hasBase64) {
-                return res.status(400).json({ 
-                    success: false, 
-                    error: 'Base64 uploads are disabled. Use CDN upload pipeline.' 
-                });
+            let cover_url = b.cover_image_url || normalizedImages[0] || null;
+            if (cover_url) {
+                cover_url = await normalizeImage(cover_url);
             }
-            const images = rawImages;
+
+            // Final assertion gate
+            normalizedImages.forEach(assertCDN);
+            if (cover_url) assertCDN(cover_url);
+
+            const images = normalizedImages;
             const amenities = Array.isArray(b.amenities) ? b.amenities : [];
             const { rows } = await pool.query(
                 `INSERT INTO properties (
