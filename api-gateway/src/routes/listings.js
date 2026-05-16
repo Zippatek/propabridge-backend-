@@ -166,11 +166,19 @@ router.get('/filters', async (req, res) => {
         res.json({ success: true, data: filters });
     } catch (err) {
         console.error('GET /listings/filters error:', err.message);
-        // Safe-fail: Return success: false but do not crash or 500 the listings page
+        // Safe-fail: Return hard-coded 8-category fallback so the UI stays usable even if DB is down.
         res.json({ 
-            success: false, 
-            error: 'taxonomy_unavailable',
-            data: [] 
+            success: true, 
+            data: [
+                { name: 'Apartment', slug: 'apartment' },
+                { name: 'House', slug: 'house' },
+                { name: 'Duplex', slug: 'duplex' },
+                { name: 'Bungalow', slug: 'bungalow' },
+                { name: 'Land', slug: 'land' },
+                { name: 'Commercial', slug: 'commercial' },
+                { name: 'Villa', slug: 'villa' },
+                { name: 'Penthouse', slug: 'penthouse' }
+            ]
         });
     }
 });
@@ -517,7 +525,7 @@ const ADMIN_PATCH_FIELDS = [
 ];
 // JSONB columns — must be JSON.stringify'd and cast with ::jsonb so node-postgres
 // doesn't serialise JS arrays as PostgreSQL array literals {…} which JSONB rejects.
-const ADMIN_PATCH_JSON_FIELDS = new Set(['amenities', 'images']);
+const ADMIN_PATCH_JSON_FIELDS = new Set(['amenities']);
 const ADMIN_PATCH_TEXT_ARRAY_FIELDS = new Set(['search_keywords']);
 
 router.patch('/:id', requireAdmin, async (req, res) => {

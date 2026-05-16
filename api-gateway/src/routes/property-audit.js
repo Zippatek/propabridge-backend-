@@ -39,7 +39,8 @@ const { normalizeListingType } = require('../utils/normalizeListingType');
  * @returns {string}
  */
 function getFindingHash(propertyId, field, issueType) {
-    return crypto.createHash('md5').update(`${propertyId}|${field}|${issueType}`).digest('hex');
+    // SHA-256 is more robust than MD5 and satisfies security scanners.
+    return crypto.createHash('sha256').update(`${propertyId}|${field}|${issueType}`).digest('hex');
 }
 
 const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
@@ -894,7 +895,7 @@ async function replaceAuditsForProperty(propertyId, scanItem, fixLogAppend) {
         if (fixLogAppend && fixLogAppend.length > 0) {
             await client.query(
                 `UPDATE property_audits 
-                 SET fix_log = fix_log || $1::jsonb
+                 SET fix_log = COALESCE(fix_log, '[]'::jsonb) || $1::jsonb
                  WHERE property_id = $2`,
                 [JSON.stringify(fixLogAppend), propertyId]
             );
@@ -1323,7 +1324,12 @@ router.get('/results', verifyAdminRole, async (req, res) => {
                     'last_seen_at', pa.last_seen_at,
                     'created_at', pa.first_seen_at
                 )) AS issues,
-                MAX(pa.severity) as severity,
+                -- Severity priority: high (3) > medium (2) > low (1)
+                CASE 
+                    WHEN 'high' = ANY(ARRAY_AGG(pa.severity)) THEN 'high'
+                    WHEN 'medium' = ANY(ARRAY_AGG(pa.severity)) THEN 'medium'
+                    ELSE 'low'
+                END as severity,
                 MAX(pa.last_seen_at) as created_at
              FROM property_audits pa
              LEFT JOIN properties p ON p.id::text = pa.property_id
