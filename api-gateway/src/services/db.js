@@ -426,10 +426,13 @@ function mapPropertyRow(row, media = null) {
         priceLabel: row.price ? `₦${Number(row.price).toLocaleString()}` : null,
         type: row.property_type,
         category: row.property_type,
+        listing_type: row.listing_type,
+        property_type: row.property_type,
         location: row.neighborhood ? `${row.neighborhood}, ${row.city}` : row.address,
         neighborhood: row.neighborhood,
         city: row.city,
         beds: row.bedrooms,
+        bedrooms: row.bedrooms,
         bathrooms: row.bathrooms,
         area: row.details?.land_area || row.details?.built_up_area_sqm,
         status: row.status ? row.status.toUpperCase() : 'ACTIVE',
@@ -437,6 +440,11 @@ function mapPropertyRow(row, media = null) {
         featured: !!row.featured,
         images: [], // Placeholder for resolver
         amenities: row.amenities || [],
+        cover_image_url: row.cover_image_url,
+        size_sqm: row.size_sqm,
+        currency: row.currency,
+        construction_status: row.construction_status,
+        condition: row.condition,
         created_at: row.created_at,
         updated_at: row.updated_at
     };

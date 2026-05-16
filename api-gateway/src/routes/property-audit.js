@@ -18,12 +18,17 @@
 
  * The AI layer is best-effort: if GEMINI_API_KEY is not set or the call
  * fails, we still return rule findings.
+ *
+ * 🧠 HARD ARCHITECTURAL RULE:
+ * Audit system MUST NOT depend on raw database schema for property metadata.
+ * Audit system ONLY consumes the standardized Property DTO (from db.js services).
  */
 
 const express = require('express');
 const router = express.Router();
 const crypto = require('crypto');
 const { pool } = require('../config/database');
+const { getProperties, getProperty } = require('../services/db');
 const quality = require('../services/quality');
 const { normalizeListingType } = require('../utils/normalizeListingType');
 
@@ -155,19 +160,7 @@ async function aiBatchCheck(batch) {
 // ─── Core scan ───────────────────────────────────────────────────────────────
 
 async function fetchProperties(limit) {
-    const { rows } = await pool.query(
-        `SELECT id::text AS id, title, slug, city, neighborhood, address,
-                listing_type, property_type, bedrooms, bathrooms, size_sqm,
-                price, currency, cover_image_url, description, amenities,
-                construction_status, condition
-         FROM properties
-         WHERE COALESCE(deleted_at::text, '') = ''
-            OR deleted_at IS NULL
-         ORDER BY created_at DESC NULLS LAST
-         LIMIT $1`,
-        [limit]
-    );
-    return rows;
+    return await getProperties({ limit });
 }
 
 async function findDuplicateSlugs() {
@@ -254,16 +247,7 @@ function slugifyBase(title, city) {
  * @param {string} propertyId
  */
 async function fetchFullPropertyRow(propertyId) {
-    const { rows } = await pool.query(
-        `SELECT id::text AS id, title, slug, city, neighborhood, address,
-                listing_type, property_type, bedrooms, bathrooms, size_sqm,
-                price, currency, cover_image_url, description, overview, summary, search_keywords,
-                amenities, construction_status, condition
-         FROM properties
-         WHERE id::text = $1 AND (deleted_at IS NULL)`,
-        [propertyId]
-    );
-    return rows[0] || null;
+    return await getProperty(propertyId);
 }
 
 function rowJsonForAutofixAi(p) {

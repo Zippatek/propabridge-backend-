@@ -350,28 +350,31 @@ router.post('/:id/images', express.json(), async (req, res) => {
     const urls = Array.isArray(req.body && req.body.urls) ? req.body.urls.filter(u => typeof u === 'string' && u) : [];
     if (urls.length === 0) return res.status(400).json({ error: 'urls[] required' });
     try {
-        const { rows } = await pool.query(
-            `SELECT images FROM properties WHERE id::text = $1`,
-            [req.params.id]
+        const pid = req.params.id;
+        
+        // Sync to relational media (source of truth)
+        const { rows: existingMedia } = await pool.query(
+            `SELECT url FROM property_media WHERE property_id::text = $1 ORDER BY position ASC`,
+            [pid]
         );
-        if (rows.length === 0) return res.status(404).json({ error: 'Listing not found' });
-        const existing = Array.isArray(rows[0].images) ? rows[0].images : [];
-        const merged = [...existing, ...urls];
+        const existing = existingMedia.map(m => m.url);
+        
+        // Update properties table for cover_image_url only
         await pool.query(
             `UPDATE properties
-             SET images = $1::jsonb,
-                 cover_image_url = COALESCE(cover_image_url, $2),
+             SET cover_image_url = COALESCE(cover_image_url, $1),
                  updated_at = NOW()
-             WHERE id::text = $3`,
-            [JSON.stringify(merged), merged[0] || null, req.params.id]
+             WHERE id::text = $2`,
+            [urls[0] || null, pid]
         );
         const startSort = existing.length;
-        const values = urls.map((_, i) => `($1, $${i + 2}, ${startSort + i}, ${startSort + i === 0})`).join(',');
+        const valuesArr = urls.map((_, i) => `($1, $${i + 2}, ${startSort + i})`).join(',');
         await pool.query(
-            `INSERT INTO property_images (listing_id, url, sort_order, is_cover) VALUES ${values}`,
-            [req.params.id, ...urls]
-        ).catch(err => console.error('[admin POST /listings/:id/images] property_images insert failed:', err.message));
-        return res.status(201).json({ success: true, images: merged });
+            `INSERT INTO property_media (property_id, url, position) VALUES ${valuesArr}`,
+            [pid, ...urls]
+        ).catch(err => console.error('[admin POST /listings/:id/images] property_media insert failed:', err.message));
+        
+        return res.status(201).json({ success: true, images: [...existing, ...urls] });
     } catch (err) {
         return res.status(500).json({ error: err.message });
     }
@@ -501,7 +504,7 @@ router.delete('/:id', requireAdmin, async (req, res) => {
         }
 
         // Fallback: hard delete (column missing, or already soft-deleted).
-        await pool.query(`DELETE FROM property_images WHERE listing_id::text = $1`, [req.params.id]).catch(() => {});
+        await pool.query(`DELETE FROM property_media WHERE property_id::text = $1`, [req.params.id]).catch(() => {});
         const hard = await pool.query(`DELETE FROM properties WHERE id::text = $1`, [req.params.id]);
         if (hard.rowCount === 0) return res.status(404).json({ error: 'Listing not found' });
         res.json({ ok: true, mode: 'hard' });
@@ -523,9 +526,9 @@ router.put('/:id/images', express.json(), requireAdmin, async (req, res) => {
     try {
         const { rowCount } = await pool.query(
             `UPDATE properties
-             SET images = $1::jsonb, cover_image_url = $2, updated_at = NOW()
-             WHERE id::text = $3`,
-            [JSON.stringify(norm.map((it) => it.url)), cover, req.params.id]
+             SET cover_image_url = $1, updated_at = NOW()
+             WHERE id::text = $2`,
+            [cover, req.params.id]
         );
         if (rowCount === 0) return res.status(404).json({ error: 'Listing not found' });
 
