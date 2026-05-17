@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const { pool } = require('../config/database');
+const { resolveBlogCoverUrl } = require('../services/media/blogCover');
 
 const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
 
@@ -20,7 +21,7 @@ function rowToBlog(r) {
         category: r.category,
         excerpt: r.excerpt,
         content_html: r.content_html,
-        cover_image: r.cover_image,
+        cover_image: resolveBlogCoverUrl(r.slug, r.cover_image),
         author_name: r.author_name,
         author_image: r.author_image,
         published: r.published,
