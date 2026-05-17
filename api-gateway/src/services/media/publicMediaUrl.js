@@ -19,8 +19,24 @@ const MEDIA_PUBLIC_MODE = (process.env.MEDIA_PUBLIC_MODE || 'gcs').toLowerCase()
 
 const GCS_HOST = 'storage.googleapis.com';
 
+/** Legacy hosts that must never be returned to clients or next/image. */
+const BLOCKED_MEDIA_HOSTS = new Set([
+    'framerusercontent.com',
+    'www.framerusercontent.com',
+]);
+
 /** Prefixes used in the listings bucket (keep in sync with upload routes). */
 const OBJECT_PREFIXES = ['properties/', 'admin-listings/', 'normalized/', 'admin-plans/', 'agency-listings/'];
+
+function isBlockedMediaUrl(url) {
+    if (!url || typeof url !== 'string') return false;
+    try {
+        const host = new URL(url.trim()).hostname.toLowerCase();
+        return BLOCKED_MEDIA_HOSTS.has(host) || host.endsWith('.framerusercontent.com');
+    } catch {
+        return false;
+    }
+}
 
 /**
  * Extract bucket object path from a CDN URL, GCS URL, or bare object path.
@@ -69,6 +85,7 @@ function toPublicMediaUrl(url) {
     if (!url || typeof url !== 'string') return null;
     const trimmed = url.trim();
     if (!trimmed) return null;
+    if (isBlockedMediaUrl(trimmed)) return null;
 
     let path = objectPathFromUrl(trimmed);
 
@@ -82,8 +99,6 @@ function toPublicMediaUrl(url) {
         return MEDIA_PUBLIC_MODE === 'cdn' ? cdnPublicUrl(path) : gcsPublicUrl(path);
     }
 
-    // Unknown external URL — pass through if already https
-    if (trimmed.startsWith('https://')) return trimmed;
     return null;
 }
 
@@ -97,13 +112,13 @@ function toPublicMediaUrls(urls) {
 }
 
 /**
- * Pick cover URL: resolved cover field, else first gallery image.
+ * Pick cover URL: canonical bucket/CDN cover, else first gallery image (skips Framer etc.).
  */
 function resolveCoverImageUrl(property) {
     if (!property) return null;
+    const imgs = toPublicMediaUrls(property.images || []);
     const fromCover = toPublicMediaUrl(property.cover_image_url);
     if (fromCover) return fromCover;
-    const imgs = toPublicMediaUrls(property.images);
     return imgs[0] || null;
 }
 
@@ -130,6 +145,8 @@ module.exports = {
     GCS_BUCKET,
     GCS_PUBLIC_BASE,
     MEDIA_PUBLIC_MODE,
+    BLOCKED_MEDIA_HOSTS,
+    isBlockedMediaUrl,
     objectPathFromUrl,
     gcsPublicUrl,
     cdnPublicUrl,

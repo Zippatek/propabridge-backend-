@@ -10,6 +10,7 @@ const {
     objectPathFromUrl,
     gcsPublicUrl,
     toPublicMediaUrl,
+    isBlockedMediaUrl,
 } = require('../src/services/media/publicMediaUrl');
 
 const BATCH_SIZE = 5; 
@@ -87,6 +88,24 @@ async function migrate() {
                 const batch = properties.slice(i, i + BATCH_SIZE);
                 const promises = batch.map(async (p) => {
                     try {
+                        if (isBlockedMediaUrl(p.cover_image_url)) {
+                            const { rows: pm } = await pool.query(
+                                `SELECT url FROM property_media
+                                 WHERE property_id = $1
+                                 ORDER BY position ASC NULLS LAST, id ASC
+                                 LIMIT 1`,
+                                [p.id]
+                            );
+                            const fromGallery = pm[0]?.url ? toPublicMediaUrl(pm[0].url) : null;
+                            if (fromGallery) {
+                                await pool.query(
+                                    `UPDATE properties SET cover_image_url = $1 WHERE id = $2`,
+                                    [fromGallery, p.id]
+                                );
+                                process.stdout.write('.');
+                                return true;
+                            }
+                        }
                         const path = objectPathFromUrl(p.cover_image_url);
                         if (path) {
                             const gcsUrl = gcsPublicUrl(path);
