@@ -11,7 +11,7 @@ const {
     toPublicMediaUrl,
     toPublicMediaUrls,
     resolveCoverImageUrl,
-    applyPublicMediaToProperty,
+    applyGalleryAndCover,
 } = require('./media/publicMediaUrl');
 
 // Taxonomy cache to avoid repeated joins and provide failure isolation
@@ -91,7 +91,7 @@ async function resolvePropertyMedia(properties) {
 
     for (const p of list) {
         p.images = toPublicMediaUrls(map[p.id] || []);
-        p.cover_image_url = resolveCoverImageUrl(p);
+        applyGalleryAndCover(p);
     }
 
     assertValidImages(list);

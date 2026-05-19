@@ -5,6 +5,7 @@ const { v4: uuidv4 } = require('uuid');
 const { Storage } = require('@google-cloud/storage');
 const { pool } = require('../config/database');
 const { getProperties, getProperty, syncPropertyMedia } = require('../services/db');
+const { resolveCoverImageUrl } = require('../services/media/publicMediaUrl');
 const { parseSearchQuery } = require('../services/gemini');
 const vertex = require('../services/vertex');
 const { normalizeListingType } = require('../utils/normalizeListingType');
@@ -639,20 +640,32 @@ router.put('/:id/images', requireAdmin, async (req, res) => {
     const items = Array.isArray(req.body && req.body.images) ? req.body.images : [];
     const norm = items
         .map((it) => (typeof it === 'string' ? { url: it, is_cover: false } : it))
-        .filter((it) => it && typeof it.url === 'string' && it.url);
+        .filter((it) => it && typeof it.url === 'string' && it.url.trim())
+        .filter((it) => !it.url.trim().startsWith('data:'))
+        .filter((it) => it.url.length <= 4096);
+    if (items.length > 0 && norm.length === 0) {
+        return res.status(400).json({
+            error: 'No valid image URLs. Upload files first (data URLs and oversized URLs are not allowed).',
+        });
+    }
     const coverIdx = norm.findIndex((it) => it.is_cover);
     const cover = coverIdx >= 0 ? norm[coverIdx].url : (norm[0] && norm[0].url) || null;
 
     try {
         const normalized = [];
         for (const item of norm) {
-            const u = await normalizeImage(item.url);
+            const u = await normalizeImage(item.url.trim());
             if (u) normalized.push(u);
         }
 
-        const finalCover = cover && cover.startsWith(`https://${process.env.CDN_DOMAIN || 'cdn.propabridge.com'}/`) 
-            ? cover 
-            : (normalized[0] || null);
+        if (norm.length > 0 && normalized.length === 0) {
+            return res.status(400).json({ error: 'Could not store any images. Check URLs and try uploading again.' });
+        }
+
+        const finalCover = resolveCoverImageUrl({
+            cover_image_url: cover,
+            images: normalized,
+        }) || normalized[0] || null;
 
         const { rowCount } = await pool.query(
             `UPDATE properties

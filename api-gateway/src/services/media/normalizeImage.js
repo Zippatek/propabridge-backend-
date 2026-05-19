@@ -5,6 +5,7 @@
 
 const axios = require('axios');
 const { uploadToCDN, CDN_DOMAIN } = require('./uploadToCDN');
+const { toPublicMediaUrl, isCanonicalMediaUrl } = require('./publicMediaUrl');
 
 /**
  * Normalizes an image URL or base64 string by moving it to the CDN.
@@ -14,16 +15,25 @@ const { uploadToCDN, CDN_DOMAIN } = require('./uploadToCDN');
  */
 async function normalizeImage(url) {
     if (!url || typeof url !== 'string') return null;
+    const trimmed = url.trim();
+    if (trimmed.startsWith('data:')) return null;
+    if (trimmed.length > 4096) return null;
+
+    // Already on bucket/CDN — keep URL (no re-download)
+    const existing = toPublicMediaUrl(trimmed);
+    if (existing && isCanonicalMediaUrl(existing)) {
+        return existing;
+    }
 
     // 1. Already on the CDN → pass through
-    if (url.startsWith(`https://${CDN_DOMAIN}/`)) {
-        return url;
+    if (trimmed.startsWith(`https://${CDN_DOMAIN}/`)) {
+        return trimmed;
     }
 
     // 2. Handle base64
-    if (url.startsWith('data:image')) {
+    if (trimmed.startsWith('data:image')) {
         try {
-            const matches = url.match(/^data:([A-Za-z-+\/]+);base64,(.+)$/);
+            const matches = trimmed.match(/^data:([A-Za-z-+\/]+);base64,(.+)$/);
             if (!matches || matches.length !== 3) throw new Error('Invalid base64 format');
             
             const contentType = matches[1];
@@ -36,9 +46,9 @@ async function normalizeImage(url) {
     }
 
     // 3. Handle external HTTP(S) URLs (Framer, old GCS links, etc.)
-    if (url.startsWith('http')) {
+    if (trimmed.startsWith('http')) {
         try {
-            const res = await axios.get(url, { responseType: 'arraybuffer', timeout: 10000 });
+            const res = await axios.get(trimmed, { responseType: 'arraybuffer', timeout: 10000 });
             const contentType = res.headers['content-type'] || 'image/jpeg';
             const buffer = Buffer.from(res.data);
             
@@ -52,7 +62,7 @@ async function normalizeImage(url) {
     }
 
     // 4. Block invalid formats
-    console.warn(`[media] rejected invalid image source: ${url.slice(0, 50)}...`);
+    console.warn(`[media] rejected invalid image source: ${trimmed.slice(0, 50)}...`);
     return null;
 }
 

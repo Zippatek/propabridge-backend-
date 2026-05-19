@@ -123,16 +123,28 @@ function resolveCoverImageUrl(property) {
 }
 
 /**
+ * Ensure images[] includes cover (first) when property_media is empty but cover_image_url is set.
+ */
+function applyGalleryAndCover(property) {
+    if (!property) return property;
+    let images = toPublicMediaUrls(property.images || []);
+    const cover = resolveCoverImageUrl({
+        cover_image_url: property.cover_image_url,
+        images,
+    });
+    property.cover_image_url = cover;
+    if (cover) {
+        images = [cover, ...images.filter((u) => u !== cover)];
+    }
+    property.images = images;
+    return property;
+}
+
+/**
  * Apply public URLs on a listing-shaped object (mutates in place).
  */
 function applyPublicMediaToProperty(property) {
-    if (!property) return property;
-    property.images = toPublicMediaUrls(property.images);
-    property.cover_image_url = resolveCoverImageUrl({
-        ...property,
-        images: property.images,
-    });
-    return property;
+    return applyGalleryAndCover(property);
 }
 
 function isCanonicalMediaUrl(url) {
@@ -154,5 +166,6 @@ module.exports = {
     toPublicMediaUrls,
     resolveCoverImageUrl,
     applyPublicMediaToProperty,
+    applyGalleryAndCover,
     isCanonicalMediaUrl,
 };
