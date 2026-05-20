@@ -1,11 +1,14 @@
+substitutions:
+  _COMMIT_SHA: ''
+
 steps:
   # Build the container image
   - name: 'gcr.io/cloud-builders/docker'
-    args: ['build', '-t', 'us-central1-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/propabridge-api-gateway:$COMMIT_SHA', '-f', 'Dockerfile', '.']
+    args: ['build', '-t', 'us-central1-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/propabridge-api-gateway:$_COMMIT_SHA', '-f', 'Dockerfile', '.']
   
   # Push the container image to Artifact Registry
   - name: 'gcr.io/cloud-builders/docker'
-    args: ['push', 'us-central1-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/propabridge-api-gateway:$COMMIT_SHA']
+    args: ['push', 'us-central1-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/propabridge-api-gateway:$_COMMIT_SHA']
   
   # Deploy container image to Cloud Run
   - name: 'gcr.io/cloud-builders/gcloud'
@@ -14,7 +17,7 @@ steps:
       - 'deploy'
       - 'propabridge-api-gateway'
       - '--image'
-      - 'us-central1-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/propabridge-api-gateway:$COMMIT_SHA'
+      - 'us-central1-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/propabridge-api-gateway:$_COMMIT_SHA'
       - '--region'
       - 'us-central1'
       - '--platform'
@@ -38,4 +41,4 @@ steps:
       - 'NODE_ENV=production,ADMIN_BACKEND_TOKEN=supersecret-admin-token,DB_USER=propabridge_user,DB_PASS=m4o.q-J%C1t-2`vM,DB_NAME=propabridge_db,DB_HOST=34.172.235.60,INSTANCE_UNIX_SOCKET=/cloudsql/studio-6084005125-75144:us-central1:propabridge-database,GEMINI_API_KEY=AIzaSyDEyz2sZ7MgKOLe1hHnrhUsOT9fKmQCT-g,GEMINI_PROPERTY_AUDIT_MODEL=gemini-2.5-flash,TWILIO_ACCOUNT_SID=AC8134c66896e58b91c21e7c0e9dff58a3,TWILIO_AUTH_TOKEN=c9a1c339f135a75b6ac4e93b0b24327f,TWILIO_WHATSAPP_FROM=whatsapp:+2348055551300,GOOGLE_CALENDAR_ID=primary,GOOGLE_CALENDAR_CLIENT_ID=480235407496-clsma3ccnpi0ki2djs72muuuhqdo44el.apps.googleusercontent.com,GOOGLE_CALENDAR_CLIENT_SECRET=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'
 
 images:
-  - 'us-central1-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/propabridge-api-gateway:$COMMIT_SHA'
+  - 'us-central1-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/propabridge-api-gateway:$_COMMIT_SHA'

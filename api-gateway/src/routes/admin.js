@@ -423,19 +423,43 @@ router.post('/verifications/:listingId/geospatial-recheck', verifyAdminRole, asy
     }
 });
 
-// Re-run anomaly checks for a listing (e.g. after the agency edits fields).
+// Re-run all automated checks for a listing (anomaly + Open Buildings footprint).
 router.post('/verifications/:listingId/recheck', verifyAdminRole, async (req, res) => {
+    const client = await pool.connect();
     try {
-        const listingId = await resolveListingIdForVerificationParam(pool, req.params.listingId);
-        if (!listingId) return res.status(404).json({ error: 'Property not found' });
+        await client.query('BEGIN');
 
-        const verificationId = await verification.ensureVerificationRow(pool, listingId);
-        if (!verificationId) return res.status(404).json({ error: 'Property not found' });
+        const listingId = await resolveListingIdForVerificationParam(client, req.params.listingId);
+        if (!listingId) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ error: 'Property not found' });
+        }
 
-        const findings = await verification.runAnomalyChecks(pool, verificationId);
-        res.json({ findings });
+        const verificationId = await verification.ensureVerificationRow(client, listingId);
+        if (!verificationId) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ error: 'Property not found' });
+        }
+
+        // Run existing anomaly checks (price/sqm, title evidence, duplicate plot, etc.).
+        const findings = await verification.runAnomalyChecks(client, verificationId);
+
+        // Run Google Open Buildings footprint check and persist findings.
+        // This is a best-effort addition — a failure here should not abort the recheck.
+        let footprintResult = null;
+        try {
+            footprintResult = await verification.runOpenBuildingsCheck(client, verificationId);
+        } catch (e) {
+            console.warn('[recheck] Open Buildings check failed (non-fatal):', e.message);
+        }
+
+        await client.query('COMMIT');
+        res.json({ findings, footprint_check: footprintResult });
     } catch (err) {
+        await client.query('ROLLBACK');
         res.status(500).json({ error: err.message });
+    } finally {
+        client.release();
     }
 });
 

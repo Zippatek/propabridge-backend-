@@ -558,8 +558,8 @@ const ADMIN_PATCH_FIELDS = [
 ];
 // JSONB columns — must be JSON.stringify'd and cast with ::jsonb so node-postgres
 // doesn't serialise JS arrays as PostgreSQL array literals {…} which JSONB rejects.
-const ADMIN_PATCH_JSON_FIELDS = new Set(['amenities']);
-const ADMIN_PATCH_TEXT_ARRAY_FIELDS = new Set(['search_keywords']);
+const ADMIN_PATCH_JSON_FIELDS = new Set(['amenities', 'images']);
+const ADMIN_PATCH_TEXT_ARRAY_FIELDS = new Set(['search_keywords', 'title_documents']);
 
 router.patch('/:id', requireAdmin, async (req, res) => {
     const b = req.body || {};
@@ -681,6 +681,243 @@ router.put('/:id/images', requireAdmin, async (req, res) => {
 
         res.json({ ok: true, images: normalized, cover_image_url: finalCover });
     } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// ── GET /listings/:id/footprint-check ─────────────────────────────────────────
+// Cross-checks the listing's drawn polygon (or a ~25 m buffer around lat/lng)
+// against building_footprints_abuja, populated from Google Open Buildings v3.
+// Returns counts, area stats, and a findings[] array ready for the dashboard.
+//
+// Returns 503 (not yet available) if the table is empty — lets the frontend
+// show the "pending backend" placeholder without an error.
+router.get('/:id/footprint-check', requireAdmin, async (req, res) => {
+    try {
+        // 1. Fetch listing geometry.
+        const { rows: lr } = await pool.query(
+            `SELECT polygon_geojson, latitude, longitude, property_type
+             FROM properties WHERE id::text = $1 LIMIT 1`,
+            [req.params.id]
+        );
+        if (lr.length === 0) return res.status(404).json({ error: 'Listing not found' });
+        const l = lr[0];
+
+        // Build a geography to intersect against. Prefer the drawn polygon;
+        // fall back to a 25 m buffer around lat/lng.
+        let queryGeog;
+        if (l.polygon_geojson) {
+            try {
+                JSON.parse(l.polygon_geojson); // validate
+                queryGeog = `ST_GeogFromText('SRID=4326;' || ST_AsText(
+                    ST_GeomFromGeoJSON($1::text)))`;
+            } catch {
+                l.polygon_geojson = null;
+            }
+        }
+        if (!l.polygon_geojson) {
+            if (!l.latitude || !l.longitude) {
+                return res.json({
+                    available: true,
+                    polygon_area_m2: null,
+                    buildings_inside_count: 0,
+                    total_footprint_area_m2: 0,
+                    coverage_ratio: null,
+                    findings: [{
+                        code: 'geo.no_geometry',
+                        severity: 'flag',
+                        state: 'fail',
+                        message: 'No polygon or coordinates on listing — cannot run footprint check.',
+                    }],
+                });
+            }
+            queryGeog = `ST_Buffer(
+                ST_GeogFromText('SRID=4326;POINT(' || $2 || ' ' || $3 || ')'),
+                25
+            )`;
+        }
+
+        // 2. Check if table has data.
+        const { rows: cnt } = await pool.query(
+            `SELECT COUNT(*)::int AS n FROM building_footprints_abuja LIMIT 1`
+        ).catch(() => ({ rows: [{ n: 0 }] }));
+
+        if (!cnt[0] || cnt[0].n === 0) {
+            return res.status(503).json({
+                error: 'Building footprints dataset not yet loaded.',
+                hint: 'Run scripts/export_open_buildings.py and then scripts/load_footprints.sh to populate building_footprints_abuja.',
+            });
+        }
+
+        // 3. Spatial query.
+        // include_geometries=true adds ST_AsGeoJSON per row so the map can
+        // render detected footprints. Capped at 200 buildings to keep payload
+        // reasonable (a single Abuja plot will rarely have more than a handful).
+        const includeGeometries = req.query.include_geometries === 'true';
+        const params = l.polygon_geojson
+            ? [l.polygon_geojson]
+            : [l.longitude, l.latitude];
+
+        const buildSearchGeog = l.polygon_geojson
+            ? `ST_GeogFromText('SRID=4326;' || ST_AsText(ST_GeomFromGeoJSON($1::text)))`
+            : `ST_Buffer(ST_GeogFromText('SRID=4326;POINT(' || $1 || ' ' || $2 || ')'), 25)`;
+
+        const spatialSql = `
+            WITH search_geog AS (SELECT ${buildSearchGeog} AS geog)
+            SELECT
+              COUNT(*)::int                                      AS buildings_inside_count,
+              COALESCE(SUM(bf.area_in_meters), 0)::numeric      AS total_footprint_area_m2,
+              ST_Area((SELECT geog FROM search_geog))::numeric  AS polygon_area_m2
+              ${includeGeometries ? `, json_agg(
+                  json_build_object(
+                    'type', 'Feature',
+                    'geometry', ST_AsGeoJSON(bf.geom::geometry)::json,
+                    'properties', json_build_object(
+                      'confidence', bf.confidence,
+                      'area_in_meters', bf.area_in_meters
+                    )
+                  ) ORDER BY bf.confidence DESC
+                ) FILTER (WHERE bf.id IS NOT NULL) AS building_features` : ''}
+            FROM (
+              SELECT bf.id, bf.geom, bf.confidence, bf.area_in_meters
+              FROM building_footprints_abuja bf, search_geog
+              WHERE ST_Intersects(bf.geom, search_geog.geog)
+                AND bf.confidence >= 0.7
+              LIMIT 200
+            ) bf, search_geog`;
+
+        const { rows } = await pool.query(spatialSql, params);
+        const r = rows[0] || {};
+        const buildingsInside = Number(r.buildings_inside_count) || 0;
+        const footprintArea = Number(r.total_footprint_area_m2) || 0;
+        const polygonArea = Number(r.polygon_area_m2) || null;
+        const coverageRatio = polygonArea && polygonArea > 0
+            ? footprintArea / polygonArea
+            : null;
+
+        // Parse the aggregated GeoJSON features if requested.
+        const buildingFeatures = includeGeometries
+            ? (r.building_features || [])
+            : undefined;
+
+        // 4. Derive findings.
+        const findings = [];
+        const propertyType = (l.property_type || '').toLowerCase();
+        const isLand = ['land', 'plots'].includes(propertyType);
+
+        if (!isLand && buildingsInside === 0) {
+            findings.push({
+                code: 'footprint.no_buildings_detected',
+                severity: 'block',
+                state: 'fail',
+                message: `No Google Open Buildings footprints detected inside the drawn polygon for a "${propertyType}" listing. The plot may be mislocated or the property may not exist as described.`,
+                details: { buildings_inside_count: buildingsInside, polygon_area_m2: polygonArea },
+            });
+        } else if (isLand && buildingsInside > 0) {
+            findings.push({
+                code: 'footprint.buildings_on_land_plot',
+                severity: 'flag',
+                state: 'fail',
+                message: `${buildingsInside} building(s) detected on a plot listed as vacant land. Verify whether structures are present.`,
+                details: { buildings_inside_count: buildingsInside },
+            });
+        } else if (buildingsInside > 0) {
+            findings.push({
+                code: 'footprint.buildings_detected',
+                severity: 'info',
+                state: 'pass',
+                message: `${buildingsInside} building footprint(s) detected — consistent with a developed "${propertyType}" listing. Total detected footprint: ${footprintArea.toFixed(0)} m².`,
+                details: { buildings_inside_count: buildingsInside, total_footprint_area_m2: footprintArea },
+            });
+        }
+
+        if (coverageRatio !== null && !isLand && buildingsInside > 0) {
+            if (coverageRatio < 0.01) {
+                findings.push({
+                    code: 'footprint.coverage_very_low',
+                    severity: 'flag',
+                    state: 'fail',
+                    message: `Footprint coverage is only ${(coverageRatio * 100).toFixed(1)}% of the drawn polygon — unusually low for a developed property.`,
+                    details: { coverage_ratio: coverageRatio, polygon_area_m2: polygonArea, footprint_area_m2: footprintArea },
+                });
+            } else if (coverageRatio > 0.95) {
+                findings.push({
+                    code: 'footprint.coverage_very_high',
+                    severity: 'flag',
+                    state: 'fail',
+                    message: `Footprint covers ${(coverageRatio * 100).toFixed(1)}% of the drawn polygon — the polygon may be drawn too tightly around the building rather than the actual plot boundary.`,
+                    details: { coverage_ratio: coverageRatio },
+                });
+            }
+        }
+
+        res.json({
+            available: true,
+            polygon_area_m2: polygonArea ? Number(polygonArea.toFixed(2)) : null,
+            buildings_inside_count: buildingsInside,
+            total_footprint_area_m2: Number(footprintArea.toFixed(2)),
+            coverage_ratio: coverageRatio !== null ? Number(coverageRatio.toFixed(4)) : null,
+            findings,
+            // Only present when ?include_geometries=true
+            ...(includeGeometries && {
+                listing_polygon: l.polygon_geojson ? JSON.parse(l.polygon_geojson) : null,
+                building_footprints: {
+                    type: 'FeatureCollection',
+                    features: buildingFeatures || [],
+                },
+            }),
+        });
+    } catch (err) {
+        console.error('[footprint-check]', err.message);
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// ── POST /listings/title-doc-hash ─────────────────────────────────────────────
+// Called by the dashboard's /api/admin/check-doc-duplicate proxy.
+// Checks whether a SHA-256 hash has been seen on a different listing.
+// On first-seen it records the hash. Returns:
+//   { duplicate: false } — hash is new, recorded.
+//   { duplicate: true, previous_listing_id, previous_url } — already on record.
+router.post('/title-doc-hash', requireAdmin, async (req, res) => {
+    const { sha256, listing_id, document_url } = req.body || {};
+    if (!sha256 || !listing_id || !document_url) {
+        return res.status(400).json({ error: 'sha256, listing_id, and document_url are required' });
+    }
+
+    try {
+        // Check for existing hash on a DIFFERENT listing.
+        const { rows: existing } = await pool.query(
+            `SELECT listing_id, document_url
+             FROM title_document_hashes
+             WHERE sha256 = $1
+             LIMIT 1`,
+            [sha256]
+        );
+
+        if (existing.length > 0 && existing[0].listing_id !== listing_id) {
+            return res.json({
+                duplicate: true,
+                previous_listing_id: existing[0].listing_id,
+                previous_url: existing[0].document_url,
+            });
+        }
+
+        // Insert if not already recorded for this listing.
+        await pool.query(
+            `INSERT INTO title_document_hashes (sha256, listing_id, document_url)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (sha256) DO NOTHING`,
+            [sha256, listing_id, document_url]
+        );
+
+        res.json({ duplicate: false });
+    } catch (err) {
+        // If table doesn't exist yet (migration hasn't run), degrade gracefully.
+        if (err.code === '42P01') {
+            return res.json({ duplicate: false, warning: 'Hash table not yet created; run migration 026.' });
+        }
+        console.error('[title-doc-hash]', err.message);
         res.status(500).json({ error: err.message });
     }
 });
