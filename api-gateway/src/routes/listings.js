@@ -339,6 +339,7 @@ router.post('/', async (req, res) => {
                     units_available,
                     year_built,
                     plan_url, plan_file_name,
+                    video_url,
                     created_at, updated_at
                  ) VALUES (
                     $1, $2, $3, $4,
@@ -357,6 +358,7 @@ router.post('/', async (req, res) => {
                     $41, $42, $43,
                     $44, $45, $46, $47,
                     $48,
+                    $49,
                     NOW(), NOW()
                  ) RETURNING *`,
                 [
@@ -411,6 +413,7 @@ router.post('/', async (req, res) => {
                     b.year_built != null ? parseInt(b.year_built, 10) : null,
                     b.plan_url || null,
                     b.plan_file_name || null,
+                    b.video_url || null,
                 ]
             );
             const created = rows[0];
@@ -563,6 +566,7 @@ const ADMIN_PATCH_FIELDS = [
     'units_available',
     'year_built',
     'plan_url', 'plan_file_name',
+    'video_url',
 ];
 // JSONB columns — must be JSON.stringify'd and cast with ::jsonb so node-postgres
 // doesn't serialise JS arrays as PostgreSQL array literals {…} which JSONB rejects.
@@ -571,6 +575,12 @@ const ADMIN_PATCH_TEXT_ARRAY_FIELDS = new Set(['search_keywords', 'title_documen
 
 router.patch('/:id', requireAdmin, async (req, res) => {
     const b = req.body || {};
+
+    // URL protocol validation for video_url
+    if (b.video_url && !b.video_url.startsWith('http')) {
+        return res.status(400).json({ success: false, error: 'Invalid video URL. Must start with http or https.' });
+    }
+
     const sets = [];
     const values = [];
     let i = 1;

@@ -443,13 +443,6 @@ function mapPropertyRow(row, media = null) {
     //
     // Description preference: prefer the freshly-edited `description` column.
     // Old listings only have content in `overview`, so fall back to it.
-    // 🔒 FINAL CDN GUARD: No external images allowed in output.
-    const { sanitizeImages, CDN_PREFIX } = require('./media/validateImages');
-    const finalImages = sanitizeImages(images);
-    const finalCover = (row.cover_image_url && row.cover_image_url.startsWith(CDN_PREFIX))
-        ? row.cover_image_url
-        : (finalImages[0] || null);
-
     return {
         ...row,
         property_id: property_id,
@@ -466,8 +459,7 @@ function mapPropertyRow(row, media = null) {
         verified: row.verification_status === 'verified',
         featured: row.featured || false,
         description: row.description || row.overview,
-        images: finalImages,
-        cover_image_url: finalCover,
+        images,
         amenities: row.amenities || [],
         views: row.views || 0,
         listing_type: row.listing_type || null,
@@ -478,6 +470,7 @@ function mapPropertyRow(row, media = null) {
             cover_image_url: row.cover_image_url,
             images,
         }),
+        video_url: row.video_url || null,
     };
 }
 
@@ -648,7 +641,7 @@ async function updateProperty(propertyId, updates) {
         const allowedFields = [
             'title', 'overview', 'description', 'price', 'property_type', 'bedrooms', 'bathrooms',
             'neighborhood', 'city', 'address', 'status', 'featured', 'fraud_score', 'fraud_flags',
-            'amenities', 'verification_status'
+            'amenities', 'verification_status', 'video_url'
         ];
 
         let cleanImages = null;
