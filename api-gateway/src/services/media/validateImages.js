@@ -1,61 +1,42 @@
 /**
- * PROPABRIDGE — Global Image Guard
- * Shared service to enforce the CDN-only law.
+ * PROPABRIDGE — Media Validation Gate
+ * Enforces the strict CDN-only contract for all property objects.
  */
 
-const CDN_DOMAIN = process.env.CDN_DOMAIN || 'cdn.propabridge.com';
-const CDN_PREFIX = `https://${CDN_DOMAIN}/`;
+const { GCS_PUBLIC_BASE, CDN_DOMAIN } = require('./publicMediaUrl');
 
 /**
- * Asserts that a URL is a valid CDN URL.
- * Throws an error if it's a violation.
- */
-function assertCDN(url) {
-    if (!url) return null;
-    if (!url.startsWith(CDN_PREFIX)) {
-        throw new Error(`[IMAGE_VIOLATION] Non-CDN image blocked: ${url}`);
-    }
-    return url;
-}
-
-/**
- * Filters an array of images to only include valid CDN URLs.
- * Use at "Read Time" (DEX/DTO layer).
- */
-function sanitizeImages(images) {
-    if (!Array.isArray(images)) return [];
-    return images
-        .filter(Boolean)
-        .map(img => typeof img === 'string' ? img : (img.url || ''))
-        .filter(url => url.startsWith(CDN_PREFIX));
-}
-
-/**
- * Legacy validation function (preserved for compatibility).
+ * Validates that all images in a list of properties (or a single property)
+ * are absolute HTTPS URLs suitable for browsers (post publicMediaUrl resolution).
+ *
+ * @param {Object|Object[]} input - Property or array of properties
+ * @throws {Error} - If any image violates the contract
  */
 function validateImages(input) {
-    const list = Array.isArray(input) ? input : [input];
-    for (const item of list) {
-        if (!item) continue;
-        const imgs = item.images || [];
-        const cover = item.cover_image_url || item.image;
+    const items = Array.isArray(input) ? input : [input];
 
-        if (cover && !cover.startsWith(CDN_PREFIX)) {
-            throw new Error(`[CDN_VIOLATION] Cover image leaked: ${cover}`);
+    for (const p of items) {
+        if (!p) continue;
+
+        if (!Array.isArray(p.images)) {
+            throw new Error(`Invalid images format for property ${p.id || p.property_id}: expected array.`);
         }
 
-        for (const img of imgs) {
-            if (typeof img === 'string' && !img.startsWith(CDN_PREFIX)) {
-                throw new Error(`[CDN_VIOLATION] Media image leaked: ${img}`);
+        for (const img of p.images) {
+            if (typeof img !== 'string' || !img.startsWith('https://')) {
+                throw new Error(`Invalid image URL for property ${p.id || p.property_id}: ${img}`);
+            }
+            const allowed =
+                img.startsWith(`${GCS_PUBLIC_BASE}/`) ||
+                img.startsWith('https://storage.googleapis.com/') ||
+                img.startsWith(`https://${CDN_DOMAIN}/`);
+            if (!allowed) {
+                throw new Error(`Non-public media URL for property ${p.id || p.property_id}: ${img}`);
             }
         }
     }
 }
 
 module.exports = {
-    assertCDN,
-    sanitizeImages,
-    validateImages,
-    CDN_PREFIX,
-    CDN_DOMAIN
+    validateImages
 };

@@ -23,8 +23,22 @@ router.post('/book', async (req, res) => {
             return res.status(400).json({ error: 'property_id, lead_name, lead_phone, and date are required' });
         }
 
-        const property = await getProperty(property_id);
-        if (!property) return res.status(404).json({ error: 'Property not found' });
+        // Try to resolve property from DB; if not found (e.g. external/mock listing),
+        // fall back to the data supplied in the request body so the booking still succeeds.
+        let property = null;
+        try { property = await getProperty(property_id); } catch { /* non-critical */ }
+
+        // Build a lightweight property object from request body when DB lookup misses
+        if (!property) {
+            property = {
+                property_id: property_id,
+                id: property_id,
+                title: req.body.property_title || 'Property Viewing',
+                location: req.body.property_address || req.body.location || null,
+                address: req.body.property_address || req.body.location || null,
+                agent: req.body.agent_name || 'Propabridge Agent',
+            };
+        }
 
         const apptDate = date;
         const apptTime = time || '10:00 AM';

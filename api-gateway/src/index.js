@@ -35,7 +35,8 @@ try {
 // Security Middleware
 app.use(helmet({ contentSecurityPolicy: false }));
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: '15mb' }));
+app.use(express.urlencoded({ extended: true, limit: '15mb' }));
 
 // Prevent XSS attacks (Temporarily disabled for Node 18+ compatibility with body-parser)
 // app.use(xss());
@@ -128,7 +129,7 @@ server.listen(PORT, async () => {
 
   // Boot-time idempotent migrations (tracked in schema_migrations).
   try {
-    const { runStartupMigrations, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns, ensurePropertyTextMetadataAndAuditTables } = require('./db/auto-migrate');
+    const { runStartupMigrations, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns, ensurePropertyTextMetadataAndAuditTables, ensureOpenBuildingsInfra } = require('./db/auto-migrate');
     try {
       const r = await runStartupMigrations();
       if (r.applied > 0) {
@@ -142,6 +143,9 @@ server.listen(PORT, async () => {
     await ensureAppointmentsUpdatedAtColumn();
     await ensureAppointmentSchedulingColumns();
     await ensurePropertyTextMetadataAndAuditTables();
+    await ensureOpenBuildingsInfra().catch(e =>
+      console.error('[Startup] Open Buildings infra safeguard failed (non-fatal):', e.message)
+    );
   } catch (e) {
     console.error('[Startup] appointments.updated_at safeguard failed:', e.message);
   }

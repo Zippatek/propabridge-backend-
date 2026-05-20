@@ -534,9 +534,188 @@ async function ensureVerificationRow(client, listingId) {
     }
 }
 
+/**
+ * runOpenBuildingsCheck(client, verificationId)
+ *
+ * Uses the building_footprints_abuja PostGIS table (loaded from Google Open
+ * Buildings v3) to cross-check the listing's drawn polygon against satellite-
+ * detected building footprints.
+ *
+ * Writes findings to verification_findings (section 10) with the same
+ * schema as runGeospatialCheck. Falls back gracefully if the dataset hasn't
+ * been loaded yet (table empty or missing).
+ */
+async function runOpenBuildingsCheck(client, verificationId) {
+    // 1. Get the listing geometry via the verification record.
+    const { rows: vr } = await client.query(
+        `SELECT lv.id, lv.listing_id,
+                ST_AsGeoJSON(lv.plot_polygon::geometry)::text AS polygon_geojson,
+                p.polygon_geojson AS raw_polygon_geojson,
+                p.latitude, p.longitude, p.property_type
+         FROM listing_verifications lv
+         LEFT JOIN properties p ON p.id::text = lv.listing_id::text
+         WHERE lv.id = $1`,
+        [verificationId]
+    );
+    if (vr.length === 0) return { status: 'not_found' };
+    const v = vr[0];
+
+    // Prefer the verification record's stored polygon (already as GEOGRAPHY),
+    // fall back to the raw polygon_geojson from the properties table.
+    const polygonGeojson = v.polygon_geojson || v.raw_polygon_geojson;
+
+    if (!polygonGeojson && (!v.latitude || !v.longitude)) {
+        return { status: 'no_geometry', note: 'No plot polygon or coordinates available' };
+    }
+
+    // 2. Check dataset availability.
+    let datasetReady = false;
+    try {
+        const { rows: cnt } = await client.query(
+            `SELECT COUNT(*)::int AS n FROM building_footprints_abuja LIMIT 1`
+        );
+        datasetReady = cnt[0]?.n > 0;
+    } catch {
+        // Table doesn't exist yet.
+        datasetReady = false;
+    }
+
+    if (!datasetReady) {
+        return { status: 'dataset_not_loaded', note: 'Run export_open_buildings.py + load_footprints.sh' };
+    }
+
+    // 3. Spatial query — same logic as the GET endpoint but runs in-transaction.
+    let rows;
+    if (polygonGeojson) {
+        ({ rows } = await client.query(
+            `WITH search_geog AS (
+               SELECT ST_GeogFromText('SRID=4326;' || ST_AsText(
+                 ST_GeomFromGeoJSON($1::text))) AS geog
+             )
+             SELECT
+               COUNT(*)::int                                      AS buildings_inside_count,
+               COALESCE(SUM(bf.area_in_meters), 0)::numeric      AS total_footprint_area_m2,
+               ST_Area((SELECT geog FROM search_geog))::numeric  AS polygon_area_m2
+             FROM (
+               SELECT bf.id, bf.geom, bf.area_in_meters
+               FROM building_footprints_abuja bf, search_geog
+               WHERE ST_Intersects(bf.geom, search_geog.geog) AND bf.confidence >= 0.7
+               LIMIT 200
+             ) bf, search_geog`,
+            [polygonGeojson]
+        ));
+    } else {
+        ({ rows } = await client.query(
+            `WITH search_geog AS (
+               SELECT ST_Buffer(
+                 ST_GeogFromText('SRID=4326;POINT(' || $1 || ' ' || $2 || ')'), 25
+               ) AS geog
+             )
+             SELECT
+               COUNT(*)::int                                      AS buildings_inside_count,
+               COALESCE(SUM(bf.area_in_meters), 0)::numeric      AS total_footprint_area_m2,
+               ST_Area((SELECT geog FROM search_geog))::numeric  AS polygon_area_m2
+             FROM (
+               SELECT bf.id, bf.geom, bf.area_in_meters
+               FROM building_footprints_abuja bf, search_geog
+               WHERE ST_Intersects(bf.geom, search_geog.geog) AND bf.confidence >= 0.7
+               LIMIT 200
+             ) bf, search_geog`,
+            [v.longitude, v.latitude]
+        ));
+    }
+
+    const r = rows[0] || {};
+    const buildingsInside = Number(r.buildings_inside_count) || 0;
+    const footprintArea = Number(r.total_footprint_area_m2) || 0;
+    const polygonArea = Number(r.polygon_area_m2) || null;
+    const coverageRatio = polygonArea && polygonArea > 0 ? footprintArea / polygonArea : null;
+    const propertyType = (v.property_type || '').toLowerCase();
+    const isLand = ['land', 'plots'].includes(propertyType);
+
+    // 4. Derive findings and write to verification_findings.
+    const findingsToWrite = [];
+
+    if (!isLand && buildingsInside === 0) {
+        findingsToWrite.push({
+            section: 10,
+            code: 'footprint.no_buildings_detected',
+            severity: 'block',
+            message: `No Google Open Buildings footprints detected inside the drawn polygon for a "${propertyType}" listing. The plot may be mislocated or may not exist as described.`,
+            payload: { buildings_inside_count: buildingsInside, polygon_area_m2: polygonArea, source: 'google_open_buildings_v3' },
+        });
+    } else if (isLand && buildingsInside > 0) {
+        findingsToWrite.push({
+            section: 10,
+            code: 'footprint.buildings_on_land_plot',
+            severity: 'flag',
+            message: `${buildingsInside} building(s) detected on a plot listed as vacant land. Verify whether structures are present.`,
+            payload: { buildings_inside_count: buildingsInside, source: 'google_open_buildings_v3' },
+        });
+    }
+
+    if (coverageRatio !== null && !isLand && buildingsInside > 0) {
+        if (coverageRatio < 0.01) {
+            findingsToWrite.push({
+                section: 10,
+                code: 'footprint.coverage_very_low',
+                severity: 'flag',
+                message: `Footprint coverage is only ${(coverageRatio * 100).toFixed(1)}% of the drawn polygon — unusually low for a developed property.`,
+                payload: { coverage_ratio: coverageRatio, polygon_area_m2: polygonArea, source: 'google_open_buildings_v3' },
+            });
+        } else if (coverageRatio > 0.95) {
+            findingsToWrite.push({
+                section: 10,
+                code: 'footprint.coverage_very_high',
+                severity: 'flag',
+                message: `Footprint covers ${(coverageRatio * 100).toFixed(1)}% of the drawn polygon — polygon may be too tight around the building rather than the actual plot boundary.`,
+                payload: { coverage_ratio: coverageRatio, source: 'google_open_buildings_v3' },
+            });
+        }
+    }
+
+    // Write findings (upsert-style: delete existing open footprint findings first).
+    await client.query(
+        `DELETE FROM verification_findings
+         WHERE verification_id = $1
+           AND code LIKE 'footprint.%'
+           AND state = 'open'`,
+        [verificationId]
+    );
+
+    for (const f of findingsToWrite) {
+        await client.query(
+            `INSERT INTO verification_findings
+               (verification_id, section, code, severity, message, payload)
+             VALUES ($1, $2, $3, $4, $5, $6)`,
+            [verificationId, f.section, f.code, f.severity, f.message, f.payload]
+        );
+    }
+
+    // Also update §10 stats in the verification record for audit trail.
+    await client.query(
+        `UPDATE listing_verifications
+         SET detected_built_footprint_sqm = $1,
+             imagery_source               = 'google_open_buildings_v3',
+             updated_at                   = NOW()
+         WHERE id = $2`,
+        [footprintArea || null, verificationId]
+    );
+
+    return {
+        status: 'complete',
+        buildings_inside_count: buildingsInside,
+        total_footprint_area_m2: footprintArea,
+        polygon_area_m2: polygonArea,
+        coverage_ratio: coverageRatio,
+        findings_written: findingsToWrite.length,
+    };
+}
+
 module.exports = {
     createSubmission,
     runAnomalyChecks,
     runGeospatialCheck,
+    runOpenBuildingsCheck,
     ensureVerificationRow,
 };

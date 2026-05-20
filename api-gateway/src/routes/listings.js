@@ -5,6 +5,7 @@ const { v4: uuidv4 } = require('uuid');
 const { Storage } = require('@google-cloud/storage');
 const { pool } = require('../config/database');
 const { getProperties, getProperty, syncPropertyMedia } = require('../services/db');
+const { resolveCoverImageUrl } = require('../services/media/publicMediaUrl');
 const { parseSearchQuery } = require('../services/gemini');
 const vertex = require('../services/vertex');
 const { normalizeListingType } = require('../utils/normalizeListingType');
@@ -565,8 +566,8 @@ const ADMIN_PATCH_FIELDS = [
 ];
 // JSONB columns — must be JSON.stringify'd and cast with ::jsonb so node-postgres
 // doesn't serialise JS arrays as PostgreSQL array literals {…} which JSONB rejects.
-const ADMIN_PATCH_JSON_FIELDS = new Set(['amenities']);
-const ADMIN_PATCH_TEXT_ARRAY_FIELDS = new Set(['search_keywords']);
+const ADMIN_PATCH_JSON_FIELDS = new Set(['amenities', 'images']);
+const ADMIN_PATCH_TEXT_ARRAY_FIELDS = new Set(['search_keywords', 'title_documents']);
 
 router.patch('/:id', requireAdmin, async (req, res) => {
     const b = req.body || {};
@@ -647,20 +648,32 @@ router.put('/:id/images', requireAdmin, async (req, res) => {
     const items = Array.isArray(req.body && req.body.images) ? req.body.images : [];
     const norm = items
         .map((it) => (typeof it === 'string' ? { url: it, is_cover: false } : it))
-        .filter((it) => it && typeof it.url === 'string' && it.url);
+        .filter((it) => it && typeof it.url === 'string' && it.url.trim())
+        .filter((it) => !it.url.trim().startsWith('data:'))
+        .filter((it) => it.url.length <= 4096);
+    if (items.length > 0 && norm.length === 0) {
+        return res.status(400).json({
+            error: 'No valid image URLs. Upload files first (data URLs and oversized URLs are not allowed).',
+        });
+    }
     const coverIdx = norm.findIndex((it) => it.is_cover);
     const cover = coverIdx >= 0 ? norm[coverIdx].url : (norm[0] && norm[0].url) || null;
 
     try {
         const normalized = [];
         for (const item of norm) {
-            const u = await normalizeImage(item.url);
+            const u = await normalizeImage(item.url.trim());
             if (u) normalized.push(u);
         }
 
-        const finalCover = cover && cover.startsWith(`https://${process.env.CDN_DOMAIN || 'cdn.propabridge.com'}/`) 
-            ? cover 
-            : (normalized[0] || null);
+        if (norm.length > 0 && normalized.length === 0) {
+            return res.status(400).json({ error: 'Could not store any images. Check URLs and try uploading again.' });
+        }
+
+        const finalCover = resolveCoverImageUrl({
+            cover_image_url: cover,
+            images: normalized,
+        }) || normalized[0] || null;
 
         const { rowCount } = await pool.query(
             `UPDATE properties
@@ -676,6 +689,396 @@ router.put('/:id/images', requireAdmin, async (req, res) => {
 
         res.json({ ok: true, images: normalized, cover_image_url: finalCover });
     } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// ── GET /listings/:id/footprint-check ─────────────────────────────────────────
+// Cross-checks the listing's drawn polygon (or a ~25 m buffer around lat/lng)
+// against building_footprints_abuja, populated from Google Open Buildings v3.
+// Returns counts, area stats, and a findings[] array ready for the dashboard.
+//
+// Returns 503 (not yet available) if the table is empty — lets the frontend
+// show the "pending backend" placeholder without an error.
+router.get('/:id/footprint-check', requireAdmin, async (req, res) => {
+    try {
+        // 1. Fetch listing geometry.
+        const { rows: lr } = await pool.query(
+            `SELECT polygon_geojson, latitude, longitude, property_type
+             FROM properties WHERE id::text = $1 LIMIT 1`,
+            [req.params.id]
+        );
+        if (lr.length === 0) return res.status(404).json({ error: 'Listing not found' });
+        const l = lr[0];
+
+        // Build a geography to intersect against. Prefer the drawn polygon;
+        // fall back to a 25 m buffer around lat/lng.
+        let queryGeog;
+        if (l.polygon_geojson) {
+            try {
+                JSON.parse(l.polygon_geojson); // validate
+                queryGeog = `ST_GeogFromText('SRID=4326;' || ST_AsText(
+                    ST_GeomFromGeoJSON($1::text)))`;
+            } catch {
+                l.polygon_geojson = null;
+            }
+        }
+        if (!l.polygon_geojson) {
+            if (!l.latitude || !l.longitude) {
+                return res.json({
+                    available: true,
+                    polygon_area_m2: null,
+                    buildings_inside_count: 0,
+                    total_footprint_area_m2: 0,
+                    coverage_ratio: null,
+                    findings: [{
+                        code: 'geo.no_geometry',
+                        severity: 'flag',
+                        state: 'fail',
+                        message: 'No polygon or coordinates on listing — cannot run footprint check.',
+                    }],
+                });
+            }
+            queryGeog = `ST_Buffer(
+                ST_GeogFromText('SRID=4326;POINT(' || $2 || ' ' || $3 || ')'),
+                25
+            )`;
+        }
+
+        // 2. Check if table has data.
+        const { rows: cnt } = await pool.query(
+            `SELECT COUNT(*)::int AS n FROM building_footprints_abuja LIMIT 1`
+        ).catch(() => ({ rows: [{ n: 0 }] }));
+
+        if (!cnt[0] || cnt[0].n === 0) {
+            return res.status(503).json({
+                error: 'Building footprints dataset not yet loaded.',
+                hint: 'Run scripts/export_open_buildings.py and then scripts/load_footprints.sh to populate building_footprints_abuja.',
+            });
+        }
+
+        // 3. Spatial query.
+        // include_geometries=true adds ST_AsGeoJSON per row so the map can
+        // render detected footprints. Capped at 200 buildings to keep payload
+        // reasonable (a single Abuja plot will rarely have more than a handful).
+        const includeGeometries = req.query.include_geometries === 'true';
+        const params = l.polygon_geojson
+            ? [l.polygon_geojson]
+            : [l.longitude, l.latitude];
+
+        const buildSearchGeog = l.polygon_geojson
+            ? `ST_GeogFromText('SRID=4326;' || ST_AsText(ST_GeomFromGeoJSON($1::text)))`
+            : `ST_Buffer(ST_GeogFromText('SRID=4326;POINT(' || $1 || ' ' || $2 || ')'), 25)`;
+
+        const spatialSql = `
+            WITH search_geog AS (SELECT ${buildSearchGeog} AS geog)
+            SELECT
+              COUNT(*)::int                                      AS buildings_inside_count,
+              COALESCE(SUM(bf.area_in_meters), 0)::numeric      AS total_footprint_area_m2,
+              ST_Area((SELECT geog FROM search_geog))::numeric  AS polygon_area_m2
+              ${includeGeometries ? `, json_agg(
+                  json_build_object(
+                    'type', 'Feature',
+                    'geometry', ST_AsGeoJSON(bf.geom::geometry)::json,
+                    'properties', json_build_object(
+                      'confidence', bf.confidence,
+                      'area_in_meters', bf.area_in_meters
+                    )
+                  ) ORDER BY bf.confidence DESC
+                ) FILTER (WHERE bf.id IS NOT NULL) AS building_features` : ''}
+            FROM (
+              SELECT bf.id, bf.geom, bf.confidence, bf.area_in_meters
+              FROM building_footprints_abuja bf, search_geog
+              WHERE ST_Intersects(bf.geom, search_geog.geog)
+                AND bf.confidence >= 0.7
+              LIMIT 200
+            ) bf, search_geog`;
+
+        const { rows } = await pool.query(spatialSql, params);
+        const r = rows[0] || {};
+        const buildingsInside = Number(r.buildings_inside_count) || 0;
+        const footprintArea = Number(r.total_footprint_area_m2) || 0;
+        const polygonArea = Number(r.polygon_area_m2) || null;
+        const coverageRatio = polygonArea && polygonArea > 0
+            ? footprintArea / polygonArea
+            : null;
+
+        // Parse the aggregated GeoJSON features if requested.
+        const buildingFeatures = includeGeometries
+            ? (r.building_features || [])
+            : undefined;
+
+        // 4. Derive findings.
+        const findings = [];
+        const propertyType = (l.property_type || '').toLowerCase();
+        const isLand = ['land', 'plots'].includes(propertyType);
+
+        if (!isLand && buildingsInside === 0) {
+            findings.push({
+                code: 'footprint.no_buildings_detected',
+                severity: 'block',
+                state: 'fail',
+                message: `No Google Open Buildings footprints detected inside the drawn polygon for a "${propertyType}" listing. The plot may be mislocated or the property may not exist as described.`,
+                details: { buildings_inside_count: buildingsInside, polygon_area_m2: polygonArea },
+            });
+        } else if (isLand && buildingsInside > 0) {
+            findings.push({
+                code: 'footprint.buildings_on_land_plot',
+                severity: 'flag',
+                state: 'fail',
+                message: `${buildingsInside} building(s) detected on a plot listed as vacant land. Verify whether structures are present.`,
+                details: { buildings_inside_count: buildingsInside },
+            });
+        } else if (buildingsInside > 0) {
+            findings.push({
+                code: 'footprint.buildings_detected',
+                severity: 'info',
+                state: 'pass',
+                message: `${buildingsInside} building footprint(s) detected — consistent with a developed "${propertyType}" listing. Total detected footprint: ${footprintArea.toFixed(0)} m².`,
+                details: { buildings_inside_count: buildingsInside, total_footprint_area_m2: footprintArea },
+            });
+        }
+
+        if (coverageRatio !== null && !isLand && buildingsInside > 0) {
+            if (coverageRatio < 0.01) {
+                findings.push({
+                    code: 'footprint.coverage_very_low',
+                    severity: 'flag',
+                    state: 'fail',
+                    message: `Footprint coverage is only ${(coverageRatio * 100).toFixed(1)}% of the drawn polygon — unusually low for a developed property.`,
+                    details: { coverage_ratio: coverageRatio, polygon_area_m2: polygonArea, footprint_area_m2: footprintArea },
+                });
+            } else if (coverageRatio > 0.95) {
+                findings.push({
+                    code: 'footprint.coverage_very_high',
+                    severity: 'flag',
+                    state: 'fail',
+                    message: `Footprint covers ${(coverageRatio * 100).toFixed(1)}% of the drawn polygon — the polygon may be drawn too tightly around the building rather than the actual plot boundary.`,
+                    details: { coverage_ratio: coverageRatio },
+                });
+            }
+        }
+
+        res.json({
+            available: true,
+            polygon_area_m2: polygonArea ? Number(polygonArea.toFixed(2)) : null,
+            buildings_inside_count: buildingsInside,
+            total_footprint_area_m2: Number(footprintArea.toFixed(2)),
+            coverage_ratio: coverageRatio !== null ? Number(coverageRatio.toFixed(4)) : null,
+            findings,
+            // Only present when ?include_geometries=true
+            ...(includeGeometries && {
+                listing_polygon: l.polygon_geojson ? JSON.parse(l.polygon_geojson) : null,
+                building_footprints: {
+                    type: 'FeatureCollection',
+                    features: buildingFeatures || [],
+                },
+            }),
+        });
+    } catch (err) {
+        console.error('[footprint-check]', err.message);
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// ── POST /listings/title-doc-hash ─────────────────────────────────────────────
+// Called by the dashboard's /api/admin/check-doc-duplicate proxy.
+// Checks whether a SHA-256 hash has been seen on a different listing.
+// On first-seen it records the hash. Returns:
+//   { duplicate: false } — hash is new, recorded.
+//   { duplicate: true, previous_listing_id, previous_url } — already on record.
+router.post('/title-doc-hash', requireAdmin, async (req, res) => {
+    const { sha256, listing_id, document_url } = req.body || {};
+    if (!sha256 || !listing_id || !document_url) {
+        return res.status(400).json({ error: 'sha256, listing_id, and document_url are required' });
+    }
+
+    try {
+        // Check for existing hash on a DIFFERENT listing.
+        const { rows: existing } = await pool.query(
+            `SELECT listing_id, document_url
+             FROM title_document_hashes
+             WHERE sha256 = $1
+             LIMIT 1`,
+            [sha256]
+        );
+
+        if (existing.length > 0 && existing[0].listing_id !== listing_id) {
+            return res.json({
+                duplicate: true,
+                previous_listing_id: existing[0].listing_id,
+                previous_url: existing[0].document_url,
+            });
+        }
+
+        // Insert if not already recorded for this listing.
+        await pool.query(
+            `INSERT INTO title_document_hashes (sha256, listing_id, document_url)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (sha256) DO NOTHING`,
+            [sha256, listing_id, document_url]
+        );
+
+        res.json({ duplicate: false });
+    } catch (err) {
+        // If table doesn't exist yet (migration hasn't run), degrade gracefully.
+        if (err.code === '42P01') {
+            return res.json({ duplicate: false, warning: 'Hash table not yet created; run migration 026.' });
+        }
+        console.error('[title-doc-hash]', err.message);
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// ── GET /listings/:id/satellite-analysis ─────────────────────────────────────
+// Fetches a satellite image of the listing location via Google Maps Static API,
+// then sends it to Gemini Vision for deep property analysis.
+// Returns structured AI findings that supplement the Open Buildings footprint check.
+router.get('/:id/satellite-analysis', requireAdmin, async (req, res) => {
+    const https = require('https');
+    const { GoogleGenerativeAI } = require('@google/generative-ai');
+
+    try {
+        // 1. Get listing location
+        const { rows: lr } = await pool.query(
+            `SELECT latitude, longitude, polygon_geojson, property_type, title
+             FROM properties WHERE id::text = $1 LIMIT 1`,
+            [req.params.id]
+        );
+        if (lr.length === 0) return res.status(404).json({ error: 'Listing not found' });
+        const l = lr[0];
+
+        // Derive centre from polygon centroid or lat/lng
+        let lat = parseFloat(l.latitude);
+        let lng = parseFloat(l.longitude);
+        if (l.polygon_geojson) {
+            try {
+                const geom = JSON.parse(l.polygon_geojson);
+                const coords = geom.type === 'Feature' ? geom.geometry.coordinates[0] : geom.coordinates?.[0];
+                if (coords && coords.length > 0) {
+                    lng = coords.reduce((s, c) => s + c[0], 0) / coords.length;
+                    lat = coords.reduce((s, c) => s + c[1], 0) / coords.length;
+                }
+            } catch { /* use lat/lng fallback */ }
+        }
+
+        if (!lat || !lng) {
+            return res.status(400).json({ error: 'Listing has no coordinates for satellite analysis.' });
+        }
+
+        const mapsKey = process.env.GEMINI_API_KEY ? process.env.GOOGLE_MAPS_STATIC_KEY || process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY || '' : '';
+        // Use the same key used for Maps JS — stored as GOOGLE_MAPS_KEY or fallback
+        const googleKey = process.env.GOOGLE_MAPS_KEY || process.env.GOOGLE_CLOUD_API_KEY || '';
+
+        if (!googleKey) {
+            return res.status(503).json({ error: 'GOOGLE_MAPS_KEY not configured on backend.' });
+        }
+
+        // 2. Fetch satellite image from Google Maps Static API (640×640, zoom 19)
+        const staticUrl = `https://maps.googleapis.com/maps/api/staticmap?center=${lat},${lng}&zoom=19&size=640x640&maptype=satellite&key=${googleKey}`;
+
+        const imageBuffer = await new Promise((resolve, reject) => {
+            https.get(staticUrl, (imgRes) => {
+                const chunks = [];
+                imgRes.on('data', c => chunks.push(c));
+                imgRes.on('end', () => resolve(Buffer.concat(chunks)));
+                imgRes.on('error', reject);
+            }).on('error', reject);
+        });
+
+        const base64Image = imageBuffer.toString('base64');
+        const mimeType = 'image/png';
+
+        // 3. Send to Gemini Vision for deep analysis
+        const geminiKey = process.env.GEMINI_API_KEY;
+        if (!geminiKey) return res.status(503).json({ error: 'GEMINI_API_KEY not configured.' });
+
+        const genAI = new GoogleGenerativeAI(geminiKey);
+        const model = genAI.getGenerativeModel({ model: 'gemini-2.0-flash' });
+
+        const propertyType = l.property_type || 'property';
+        const prompt = `You are an expert property analyst reviewing a satellite image of a real estate listing in Abuja, Nigeria.
+
+Property details:
+- Type: ${propertyType}
+- Coordinates: ${lat.toFixed(6)}, ${lng.toFixed(6)}
+
+Analyse this satellite image carefully and return ONLY valid JSON with exactly this structure:
+{
+  "structures_visible": <integer — number of distinct building structures visible>,
+  "estimated_plot_size": "<small/medium/large/very large>",
+  "land_use": "<residential/commercial/mixed/industrial/vacant/under_construction>",
+  "construction_stage": "<completed/under_construction/foundation_only/vacant_land>",
+  "vegetation_coverage": "<none/sparse/moderate/dense>",
+  "road_access": "<direct/indirect/none>",
+  "neighbouring_density": "<low/medium/high>",
+  "anomalies": [<array of strings — any suspicious, inconsistent, or notable observations>],
+  "property_type_match": "<match/mismatch/uncertain> — does what's visible match the declared type '${propertyType}'?",
+  "confidence": <0.0–1.0 — overall confidence in this analysis>,
+  "ai_summary": "<2–3 sentence plain-English summary of what the satellite shows and whether it supports this being a genuine ${propertyType} listing in Abuja>"
+}`;
+
+        const result = await model.generateContent([
+            { inlineData: { data: base64Image, mimeType } },
+            { text: prompt },
+        ]);
+
+        const raw = result.response.text().trim();
+        // Strip markdown code fences if Gemini wraps in ```json
+        const jsonStr = raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+        let analysis;
+        try {
+            analysis = JSON.parse(jsonStr);
+        } catch {
+            return res.status(500).json({ error: 'Gemini returned non-JSON response.', raw });
+        }
+
+        // 4. Derive findings from analysis
+        const findings = [];
+        if (analysis.property_type_match === 'mismatch') {
+            findings.push({
+                code: 'satellite.type_mismatch',
+                severity: 'block',
+                state: 'fail',
+                message: `Satellite imagery does not match declared property type "${propertyType}". ${analysis.ai_summary}`,
+            });
+        }
+        if (analysis.construction_stage === 'vacant_land' && !['land', 'plots'].includes(propertyType.toLowerCase())) {
+            findings.push({
+                code: 'satellite.vacant_land',
+                severity: 'block',
+                state: 'fail',
+                message: `Satellite shows vacant land but listing is declared as "${propertyType}".`,
+            });
+        }
+        if (analysis.construction_stage === 'foundation_only') {
+            findings.push({
+                code: 'satellite.foundation_only',
+                severity: 'flag',
+                state: 'fail',
+                message: 'Satellite shows only foundation/slab — no completed structure visible.',
+            });
+        }
+        if ((analysis.anomalies || []).length > 0) {
+            findings.push({
+                code: 'satellite.anomalies_detected',
+                severity: 'flag',
+                state: 'fail',
+                message: `AI detected anomalies: ${analysis.anomalies.join('; ')}`,
+            });
+        }
+        if (analysis.structures_visible > 0 && analysis.property_type_match !== 'mismatch') {
+            findings.push({
+                code: 'satellite.structures_confirmed',
+                severity: 'info',
+                state: 'pass',
+                message: `Satellite confirms ${analysis.structures_visible} structure(s) visible at this location, consistent with a "${propertyType}" listing.`,
+            });
+        }
+
+        return res.json({ analysis, findings, center: { lat, lng } });
+    } catch (err) {
+        console.error('[satellite-analysis]', err.message);
         res.status(500).json({ error: err.message });
     }
 });

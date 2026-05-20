@@ -22,18 +22,22 @@ const storage = (storageConfig.projectId && storageConfig.credentials.client_ema
 const bucketName = process.env.GCS_BUCKET || 'propabridge-listings-us';
 const bucket = storage.bucket(bucketName);
 
-// The custom domain for production media
+// The custom domain for production media (canonical path; see publicMediaUrl.js for serving)
 const CDN_DOMAIN = process.env.CDN_DOMAIN || 'cdn.propabridge.com';
+const { gcsPublicUrl, cdnPublicUrl } = require('./publicMediaUrl');
 
 /**
- * Uploads a buffer to the CDN bucket and returns the public URL.
- * 
+ * Uploads a buffer to the listings bucket and returns a public URL.
+ * Default: GCS URL (works today). Set MEDIA_PUBLIC_MODE=cdn when cdn.propabridge.com is wired.
+ *
  * @param {Buffer} buffer - The image data to upload
  * @param {string} contentType - Mime type (default: image/jpeg)
- * @returns {Promise<string>} - The absolute CDN URL
+ * @param {string} [objectPrefix='properties/'] - GCS object prefix
+ * @returns {Promise<string>} - Public absolute URL
  */
-async function uploadToCDN(buffer, contentType = 'image/jpeg') {
-    const fileName = `properties/${uuidv4()}.jpg`;
+async function uploadToCDN(buffer, contentType = 'image/jpeg', objectPrefix = 'properties/') {
+    const ext = (contentType.split('/')[1] || 'jpeg').replace('jpeg', 'jpg');
+    const fileName = `${objectPrefix.replace(/\/?$/, '/')}${uuidv4()}.${ext === 'jpg' ? 'jpg' : ext}`;
     const file = bucket.file(fileName);
 
     await file.save(buffer, {
@@ -42,7 +46,8 @@ async function uploadToCDN(buffer, contentType = 'image/jpeg') {
         public: true,
     });
 
-    return `https://${CDN_DOMAIN}/${fileName}`;
+    const mode = (process.env.MEDIA_PUBLIC_MODE || 'gcs').toLowerCase();
+    return mode === 'cdn' ? cdnPublicUrl(fileName) : gcsPublicUrl(fileName);
 }
 
 module.exports = {

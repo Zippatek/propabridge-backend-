@@ -134,9 +134,58 @@ async function ensurePropertyTextMetadataAndAuditTables() {
     }
 }
 
+/**
+ * Ensure the building_footprints_abuja table and title_documents column exist.
+ * Mirrors migration 026. Safe to run every boot — all statements are additive
+ * and idempotent. This guards against cases where Cloud SQL picks up the
+ * migration file but the transaction aborts partway through.
+ */
+async function ensureOpenBuildingsInfra() {
+    const client = await pool.connect();
+    try {
+        await client.query('CREATE EXTENSION IF NOT EXISTS postgis;').catch(() => {});
+
+        await client.query(`
+            CREATE TABLE IF NOT EXISTS building_footprints_abuja (
+                id             BIGSERIAL PRIMARY KEY,
+                geom           GEOGRAPHY(POLYGON, 4326) NOT NULL,
+                confidence     NUMERIC(4,3) NOT NULL DEFAULT 0.0,
+                area_in_meters NUMERIC,
+                source_version VARCHAR NOT NULL DEFAULT 'v3_2024',
+                plus_code      VARCHAR
+            );
+        `);
+        await client.query(
+            `CREATE INDEX IF NOT EXISTS idx_bfa_geom ON building_footprints_abuja USING GIST (geom);`
+        ).catch(() => {});
+        await client.query(`
+            ALTER TABLE IF EXISTS properties
+                ADD COLUMN IF NOT EXISTS title_documents TEXT[] DEFAULT ARRAY[]::TEXT[];
+        `);
+        await client.query(`
+            CREATE TABLE IF NOT EXISTS title_document_hashes (
+                id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                sha256       VARCHAR(64) NOT NULL,
+                listing_id   UUID NOT NULL,
+                document_url VARCHAR NOT NULL,
+                created_at   TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+        `);
+        await client.query(
+            `CREATE UNIQUE INDEX IF NOT EXISTS idx_tdh_sha256 ON title_document_hashes (sha256);`
+        ).catch(() => {});
+        await client.query(
+            `CREATE INDEX IF NOT EXISTS idx_tdh_listing ON title_document_hashes (listing_id);`
+        ).catch(() => {});
+    } finally {
+        client.release();
+    }
+}
+
 module.exports = {
     runStartupMigrations,
     ensureAppointmentsUpdatedAtColumn,
     ensureAppointmentSchedulingColumns,
     ensurePropertyTextMetadataAndAuditTables,
+    ensureOpenBuildingsInfra,
 };
