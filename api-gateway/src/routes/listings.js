@@ -1,8 +1,10 @@
 const express = require('express');
 const router = express.Router();
+const https = require('https');
 const multer = require('multer');
 const { v4: uuidv4 } = require('uuid');
 const { Storage } = require('@google-cloud/storage');
+const { GoogleGenerativeAI } = require('@google/generative-ai');
 const { pool } = require('../config/database');
 const { getProperties, getProperty, syncPropertyMedia } = require('../services/db');
 const { resolveCoverImageUrl } = require('../services/media/publicMediaUrl');
@@ -928,9 +930,6 @@ router.post('/title-doc-hash', requireAdmin, async (req, res) => {
 // then sends it to Gemini Vision for deep property analysis.
 // Returns structured AI findings that supplement the Open Buildings footprint check.
 router.get('/:id/satellite-analysis', requireAdmin, async (req, res) => {
-    const https = require('https');
-    const { GoogleGenerativeAI } = require('@google/generative-ai');
-
     try {
         // 1. Get listing location
         const { rows: lr } = await pool.query(
@@ -959,57 +958,87 @@ router.get('/:id/satellite-analysis', requireAdmin, async (req, res) => {
             return res.status(400).json({ error: 'Listing has no coordinates for satellite analysis.' });
         }
 
-        const mapsKey = process.env.GEMINI_API_KEY ? process.env.GOOGLE_MAPS_STATIC_KEY || process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY || '' : '';
-        // Use the same key used for Maps JS — stored as GOOGLE_MAPS_KEY or fallback
-        const googleKey = process.env.GOOGLE_MAPS_KEY || process.env.GOOGLE_CLOUD_API_KEY || '';
+        // Resolve Google Maps key — try dedicated key first, then fall back to GEMINI_API_KEY
+        // (works when the GCP project has both Maps Static and Generative AI enabled)
+        const googleKey = process.env.GOOGLE_MAPS_KEY || process.env.GOOGLE_CLOUD_API_KEY || process.env.GEMINI_API_KEY || '';
 
         if (!googleKey) {
-            return res.status(503).json({ error: 'GOOGLE_MAPS_KEY not configured on backend.' });
+            return res.status(503).json({ error: 'No Google API key configured for Maps Static API.' });
         }
 
         // 2. Fetch satellite image from Google Maps Static API (640×640, zoom 19)
         const staticUrl = `https://maps.googleapis.com/maps/api/staticmap?center=${lat},${lng}&zoom=19&size=640x640&maptype=satellite&key=${googleKey}`;
 
-        const imageBuffer = await new Promise((resolve, reject) => {
-            https.get(staticUrl, (imgRes) => {
+        const { buffer: imageBuffer, contentType: imgContentType, statusCode: imgStatus } = await new Promise((resolve, reject) => {
+            const request = https.get(staticUrl, (imgRes) => {
                 const chunks = [];
                 imgRes.on('data', c => chunks.push(c));
-                imgRes.on('end', () => resolve(Buffer.concat(chunks)));
+                imgRes.on('end', () => resolve({
+                    buffer: Buffer.concat(chunks),
+                    contentType: imgRes.headers['content-type'] || 'image/png',
+                    statusCode: imgRes.statusCode,
+                }));
                 imgRes.on('error', reject);
-            }).on('error', reject);
+            });
+            request.on('error', reject);
+            // 15-second timeout on the HTTP request
+            request.setTimeout(15000, () => {
+                request.destroy();
+                reject(new Error('Static Maps API request timed out after 15 seconds.'));
+            });
         });
 
+        // Validate the response
+        if (imgStatus !== 200) {
+            return res.status(502).json({ error: `Google Maps Static API returned HTTP ${imgStatus}. Check that the API key has Maps Static API enabled.` });
+        }
+        if (!imgContentType.startsWith('image/')) {
+            return res.status(502).json({ error: `Google Maps returned non-image content-type: ${imgContentType}` });
+        }
+
         const base64Image = imageBuffer.toString('base64');
-        const mimeType = 'image/png';
+        const mimeType = imgContentType.split(';')[0].trim(); // e.g. "image/jpeg" or "image/png"
 
         // 3. Send to Gemini Vision for deep analysis
         const geminiKey = process.env.GEMINI_API_KEY;
         if (!geminiKey) return res.status(503).json({ error: 'GEMINI_API_KEY not configured.' });
 
         const genAI = new GoogleGenerativeAI(geminiKey);
-        const model = genAI.getGenerativeModel({ model: 'gemini-2.0-flash' });
+        const model = genAI.getGenerativeModel({ model: process.env.GEMINI_VISION_MODEL || 'gemini-2.5-flash' });
 
         const propertyType = l.property_type || 'property';
-        const prompt = `You are an expert property analyst reviewing a satellite image of a real estate listing in Abuja, Nigeria.
+        const propertyTitle = l.title || '';
+        const prompt = `You are a senior property verification analyst for Propabridge, Nigeria's verification-first real estate platform. You are reviewing a high-resolution satellite image of a listing in Abuja, Nigeria to determine whether it is genuine and accurately described.
 
 Property details:
-- Type: ${propertyType}
+- Title: ${propertyTitle || 'Not provided'}
+- Declared type: ${propertyType}
 - Coordinates: ${lat.toFixed(6)}, ${lng.toFixed(6)}
 
-Analyse this satellite image carefully and return ONLY valid JSON with exactly this structure:
+Perform a comprehensive satellite analysis and return ONLY valid JSON with this exact structure:
 {
-  "structures_visible": <integer — number of distinct building structures visible>,
+  "structures_visible": <integer — count of distinct rooftops/building structures>,
   "estimated_plot_size": "<small/medium/large/very large>",
-  "land_use": "<residential/commercial/mixed/industrial/vacant/under_construction>",
-  "construction_stage": "<completed/under_construction/foundation_only/vacant_land>",
+  "estimated_plot_area_sqm": <integer — rough estimate in square metres>,
+  "land_use": "<residential/commercial/mixed/industrial/vacant/under_construction/agricultural>",
+  "construction_stage": "<completed/under_construction/foundation_only/vacant_land/partially_completed>",
+  "roof_condition": "<new/good/aged/damaged/mixed>",
   "vegetation_coverage": "<none/sparse/moderate/dense>",
-  "road_access": "<direct/indirect/none>",
+  "road_access": "<direct_paved/direct_unpaved/indirect/none>",
+  "road_surface": "<paved/unpaved/mixed/not_visible>",
   "neighbouring_density": "<low/medium/high>",
-  "anomalies": [<array of strings — any suspicious, inconsistent, or notable observations>],
-  "property_type_match": "<match/mismatch/uncertain> — does what's visible match the declared type '${propertyType}'?",
+  "perimeter_security": "<fenced/partially_fenced/walled/open/not_visible>",
+  "terrain": "<flat/gentle_slope/hilly/waterlogged/rocky>",
+  "flood_risk_indicators": "<none/low/moderate/high> — based on visible drainage, proximity to water bodies, low-lying terrain",
+  "infrastructure_quality": "<developed/developing/undeveloped> — based on roads, power lines, surrounding structures",
+  "surrounding_context": "<established_neighbourhood/new_development/peri_urban/rural/commercial_district>",
+  "anomalies": [<array of strings — any suspicious, inconsistent, or notable observations e.g. 'structure appears abandoned', 'visible water accumulation', 'inconsistent with surrounding area'>],
+  "property_type_match": "<match/mismatch/uncertain> — does what is visible match the declared type '${propertyType}'?",
   "confidence": <0.0–1.0 — overall confidence in this analysis>,
-  "ai_summary": "<2–3 sentence plain-English summary of what the satellite shows and whether it supports this being a genuine ${propertyType} listing in Abuja>"
-}`;
+  "ai_summary": "<3–4 sentence plain-English summary: describe what the satellite shows at this location, whether the visible structures and land use are consistent with a ${propertyType} listing, note any red flags or positive indicators, and rate the overall quality of the location for the declared property type>"
+}
+
+Be thorough but honest. If visibility is poor or you are uncertain, say so. Never fabricate details.`;
 
         const result = await model.generateContent([
             { inlineData: { data: base64Image, mimeType } },
@@ -1036,7 +1065,7 @@ Analyse this satellite image carefully and return ONLY valid JSON with exactly t
                 message: `Satellite imagery does not match declared property type "${propertyType}". ${analysis.ai_summary}`,
             });
         }
-        if (analysis.construction_stage === 'vacant_land' && !['land', 'plots'].includes(propertyType.toLowerCase())) {
+        if (analysis.construction_stage === 'vacant_land' && !['land', 'plots', 'plot'].includes(propertyType.toLowerCase())) {
             findings.push({
                 code: 'satellite.vacant_land',
                 severity: 'block',
@@ -1050,6 +1079,22 @@ Analyse this satellite image carefully and return ONLY valid JSON with exactly t
                 severity: 'flag',
                 state: 'fail',
                 message: 'Satellite shows only foundation/slab — no completed structure visible.',
+            });
+        }
+        if (analysis.flood_risk_indicators === 'high') {
+            findings.push({
+                code: 'satellite.flood_risk',
+                severity: 'flag',
+                state: 'fail',
+                message: 'AI detected high flood risk indicators — visible waterlogging, poor drainage, or proximity to water bodies.',
+            });
+        }
+        if (analysis.road_access === 'none') {
+            findings.push({
+                code: 'satellite.no_road_access',
+                severity: 'flag',
+                state: 'fail',
+                message: 'No visible road access to this property from satellite imagery.',
             });
         }
         if ((analysis.anomalies || []).length > 0) {
@@ -1066,6 +1111,14 @@ Analyse this satellite image carefully and return ONLY valid JSON with exactly t
                 severity: 'info',
                 state: 'pass',
                 message: `Satellite confirms ${analysis.structures_visible} structure(s) visible at this location, consistent with a "${propertyType}" listing.`,
+            });
+        }
+        if (analysis.infrastructure_quality === 'developed' && analysis.road_access?.includes('paved')) {
+            findings.push({
+                code: 'satellite.good_infrastructure',
+                severity: 'info',
+                state: 'pass',
+                message: 'Location shows developed infrastructure with paved road access.',
             });
         }
 

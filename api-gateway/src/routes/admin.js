@@ -1154,7 +1154,7 @@ router.post('/manual-satellite-analysis', verifyAdminRole, async (req, res) => {
 
         // 2. Gemini Vision analysis
         const genAI = new GoogleGenerativeAI(geminiKey);
-        const model = genAI.getGenerativeModel({ model: 'gemini-2.0-flash' });
+        const model = genAI.getGenerativeModel({ model: process.env.GEMINI_VISION_MODEL || 'gemini-2.5-flash' });
 
         const prompt = `You are an expert property analyst reviewing a satellite image of a real estate location in Abuja, Nigeria.
 
