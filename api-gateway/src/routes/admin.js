@@ -1118,13 +1118,15 @@ router.post('/manual-footprint-check', verifyAdminRole, async (req, res) => {
 });
 
 // ── POST /admin/manual-satellite-analysis ────────────────────────────────────
-// Runs Gemini Vision on the satellite image of raw coordinates (no listing ID).
-// Used by the Manual Verification / Property Intelligence panel.
+// Runs Gemini Vision on the satellite image of raw coordinates, RECONCILING what
+// the AI sees against the Google Open Buildings footprint dataset. Gemini gets
+// the satellite image with the database footprints DRAWN ON TOP, so it can
+// directly verify which polygons match real buildings and flag drift / errors.
 router.post('/manual-satellite-analysis', verifyAdminRole, async (req, res) => {
     const https = require('https');
     const { GoogleGenerativeAI } = require('@google/generative-ai');
 
-    const { latitude, longitude, property_type } = req.body || {};
+    const { latitude, longitude, property_type, polygon_geojson } = req.body || {};
     const lat = parseFloat(latitude);
     const lng = parseFloat(longitude);
     if (!lat || !lng || isNaN(lat) || isNaN(lng)) {
@@ -1138,8 +1140,40 @@ router.post('/manual-satellite-analysis', verifyAdminRole, async (req, res) => {
     if (!geminiKey) return res.status(503).json({ error: 'GEMINI_API_KEY not configured.' });
 
     try {
-        // 1. Fetch satellite image
-        const staticUrl = `https://maps.googleapis.com/maps/api/staticmap?center=${lat},${lng}&zoom=19&size=640x640&maptype=satellite&key=${googleKey}`;
+        // 1. Fetch building footprints from PostGIS within a ~80m radius of the centre
+        let footprints = [];
+        try {
+            const { rows } = await pool.query(
+                `SELECT ST_AsGeoJSON(bf.geom::geometry) AS geom, bf.confidence
+                 FROM building_footprints_abuja bf
+                 WHERE ST_DWithin(
+                     bf.geom,
+                     ST_GeogFromText('SRID=4326;POINT(${lng} ${lat})'),
+                     80
+                 )
+                 ORDER BY bf.confidence DESC
+                 LIMIT 20`
+            );
+            footprints = rows.map(r => ({ geom: JSON.parse(r.geom), confidence: Number(r.confidence) }));
+        } catch (e) {
+            console.warn('[manual-satellite-analysis] footprint query failed (non-fatal):', e.message);
+        }
+
+        // 2. Build Static Maps URL with footprints drawn as orange overlays
+        //    Each path uses the polygon's lat,lng vertices. Limit ~10 to keep URL <8KB.
+        const pathParams = footprints.slice(0, 10).map(fp => {
+            const coords = fp.geom.coordinates[0] || [];
+            const points = coords.map(([x, y]) => `${y.toFixed(6)},${x.toFixed(6)}`).join('|');
+            // Orange-ish (#f97316) at ~55% alpha for fill, full opacity 2px outline
+            return `path=color:0xf97316ff|weight:2|fillcolor:0xf9731680|${points}`;
+        });
+
+        const staticUrlBase = `https://maps.googleapis.com/maps/api/staticmap?center=${lat},${lng}&zoom=19&size=640x640&maptype=satellite&key=${googleKey}`;
+        const staticUrl = pathParams.length > 0
+            ? `${staticUrlBase}&${pathParams.join('&')}`
+            : staticUrlBase;
+
+        // 3. Fetch satellite image (with footprints overlaid if available)
         const imageBuffer = await new Promise((resolve, reject) => {
             https.get(staticUrl, (imgRes) => {
                 const chunks = [];
@@ -1152,28 +1186,49 @@ router.post('/manual-satellite-analysis', verifyAdminRole, async (req, res) => {
         const base64Image = imageBuffer.toString('base64');
         const propType = property_type || 'property';
 
-        // 2. Gemini Vision analysis
+        // 4. Gemini Vision reconciliation prompt
         const genAI = new GoogleGenerativeAI(geminiKey);
         const model = genAI.getGenerativeModel({ model: process.env.GEMINI_VISION_MODEL || 'gemini-2.5-flash' });
 
-        const prompt = `You are an expert property analyst reviewing a satellite image of a real estate location in Abuja, Nigeria.
+        const hasOverlay = pathParams.length > 0;
+        const overlayContext = hasOverlay
+            ? `The image has ${footprints.length} ORANGE POLYGONS overlaid — these are building footprints from our Google Open Buildings v3 dataset (sourced ~2023, so some may be slightly offset or missing newer constructions).
+
+Your job is to RECONCILE the overlaid polygons against what the satellite imagery actually shows TODAY. For each polygon, decide:
+- Does it sit on top of a real visible building?
+- Is it offset from the actual structure (and roughly by how much)?
+- Are there real buildings the dataset MISSED (no polygon over them)?
+
+Return ALL of these counts so we can correct the dataset.`
+            : `No building footprint polygons are overlaid on this image (none found in the database within 80m).
+
+Identify any real structures visible.`;
+
+        const prompt = `You are an expert satellite imagery analyst reviewing property in Abuja, Nigeria.
 
 Property type being claimed: ${propType}
 Coordinates: ${lat.toFixed(6)}, ${lng.toFixed(6)}
+${overlayContext}
 
-Analyse this satellite image and return ONLY valid JSON:
+Return ONLY valid JSON in this exact shape:
 {
-  "structures_visible": <integer>,
+  "structures_visible": <integer — actual buildings you see in the image, regardless of overlays>,
+  "footprints_overlaid": ${footprints.length},
+  "footprints_correctly_aligned": <integer — overlays sitting on a real building>,
+  "footprints_misaligned": <integer — overlays drifted off the actual building>,
+  "footprints_no_building": <integer — overlays in open ground / no structure>,
+  "buildings_missed_by_dataset": <integer — real buildings with no overlay on them>,
   "estimated_plot_size": "<small/medium/large/very large>",
   "land_use": "<residential/commercial/mixed/industrial/vacant/under_construction>",
   "construction_stage": "<completed/under_construction/foundation_only/vacant_land>",
   "vegetation_coverage": "<none/sparse/moderate/dense>",
   "road_access": "<direct/indirect/none>",
   "neighbouring_density": "<low/medium/high>",
-  "anomalies": [<array of notable observations>],
+  "anomalies": [<array of notable observations — eg. polygon X is ~10m east of actual building>],
   "property_type_match": "<match/mismatch/uncertain>",
+  "dataset_accuracy": "<high/medium/low — how well the overlays match reality at this location>",
   "confidence": <0.0–1.0>,
-  "ai_summary": "<2–3 sentences on what the satellite shows and whether it supports a genuine ${propType} listing in Abuja>"
+  "ai_summary": "<2–3 sentences summarising (a) what's actually visible, (b) how accurate the overlaid footprints are, and (c) whether the location supports a genuine ${propType} listing>"
 }`;
 
         const result = await model.generateContent([
@@ -1187,7 +1242,7 @@ Analyse this satellite image and return ONLY valid JSON:
             return res.status(500).json({ error: 'Gemini returned non-JSON.', raw });
         }
 
-        // 3. Derive findings
+        // 5. Derive findings — including dataset reconciliation findings
         const findings = [];
         if (analysis.property_type_match === 'mismatch') {
             findings.push({ code: 'satellite.type_mismatch', severity: 'block', state: 'fail',
@@ -1201,16 +1256,32 @@ Analyse this satellite image and return ONLY valid JSON:
             findings.push({ code: 'satellite.foundation_only', severity: 'flag', state: 'fail',
                 message: 'Satellite shows only foundation/slab — no completed structure visible.' });
         }
+        // Dataset reconciliation findings
+        if (analysis.footprints_no_building > 0) {
+            findings.push({ code: 'satellite.dataset_phantom_buildings', severity: 'flag', state: 'fail',
+                message: `${analysis.footprints_no_building} overlaid footprint(s) sit on open ground — likely outdated dataset or low-confidence detections.` });
+        }
+        if (analysis.footprints_misaligned > 0) {
+            findings.push({ code: 'satellite.dataset_drift', severity: 'flag', state: 'fail',
+                message: `${analysis.footprints_misaligned} overlaid footprint(s) appear offset from actual buildings — dataset has positional drift here.` });
+        }
+        if (analysis.buildings_missed_by_dataset > 0) {
+            findings.push({ code: 'satellite.dataset_missing_buildings', severity: 'flag', state: 'fail',
+                message: `${analysis.buildings_missed_by_dataset} visible building(s) are NOT in the dataset — likely new construction post-2023.` });
+        }
         if ((analysis.anomalies || []).length > 0) {
             findings.push({ code: 'satellite.anomalies_detected', severity: 'flag', state: 'fail',
-                message: `AI detected anomalies: ${analysis.anomalies.join('; ')}` });
+                message: `AI flagged: ${analysis.anomalies.join('; ')}` });
         }
         if (analysis.structures_visible > 0 && analysis.property_type_match !== 'mismatch') {
+            const accNote = analysis.dataset_accuracy
+                ? ` Dataset accuracy at this location: ${analysis.dataset_accuracy}.`
+                : '';
             findings.push({ code: 'satellite.structures_confirmed', severity: 'info', state: 'pass',
-                message: `Satellite confirms ${analysis.structures_visible} structure(s) at this location, consistent with a "${propType}" listing.` });
+                message: `AI confirms ${analysis.structures_visible} structure(s) visible at this location, consistent with a "${propType}" listing.${accNote}` });
         }
 
-        return res.json({ analysis, findings });
+        return res.json({ analysis, findings, overlay_count: footprints.length });
     } catch (err) {
         console.error('[manual-satellite-analysis]', err.message);
         res.status(500).json({ error: err.message });
