@@ -1217,6 +1217,66 @@ router.post('/manual-satellite-analysis', verifyAdminRole, async (req, res) => {
 
         const base64Image = imageBuffer.toString('base64');
         const propType = property_type || 'property';
+        const propTypeLower = propType.toLowerCase();
+
+        // ── Property-type aware language ──────────────────────────────────────
+        // Avoid calling everything a "plot" — apartments live inside a building,
+        // commercial properties sit inside larger compounds, etc.
+        function scopeNoun() {
+            if (['apartment', 'flat', 'studio', 'penthouse'].includes(propTypeLower)) return 'apartment building';
+            if (['land', 'plots', 'plot'].includes(propTypeLower)) return 'plot';
+            if (['commercial', 'office', 'shop', 'warehouse'].includes(propTypeLower)) return 'commercial property';
+            if (['villa', 'duplex', 'house', 'bungalow', 'terrace', 'detached', 'semi-detached'].includes(propTypeLower)) return 'house';
+            return 'property';
+        }
+        const noun = scopeNoun();
+
+        // ── Google Places location intelligence ───────────────────────────────
+        // Reverse geocode + nearby places give Gemini real-world context that
+        // satellite imagery alone can't provide (estate names, landmarks, roads).
+        async function fetchJson(url) {
+            return new Promise((resolve) => {
+                https.get(url, (r) => {
+                    const chunks = [];
+                    r.on('data', c => chunks.push(c));
+                    r.on('end', () => {
+                        try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
+                        catch { resolve(null); }
+                    });
+                    r.on('error', () => resolve(null));
+                }).on('error', () => resolve(null));
+            });
+        }
+
+        const [geocodeResp, placesResp] = await Promise.all([
+            fetchJson(`https://maps.googleapis.com/maps/api/geocode/json?latlng=${lat},${lng}&key=${googleKey}`),
+            fetchJson(`https://maps.googleapis.com/maps/api/place/nearbysearch/json?location=${lat},${lng}&radius=300&key=${googleKey}`),
+        ]);
+
+        const locationContext = {
+            formatted_address: null,
+            neighborhood: null,
+            district: null,
+            route: null,
+            nearby_landmarks: [],
+        };
+
+        if (geocodeResp?.results?.length > 0) {
+            locationContext.formatted_address = geocodeResp.results[0].formatted_address;
+            for (const result of geocodeResp.results) {
+                for (const comp of result.address_components || []) {
+                    if (comp.types.includes('neighborhood') && !locationContext.neighborhood) locationContext.neighborhood = comp.long_name;
+                    if ((comp.types.includes('sublocality') || comp.types.includes('sublocality_level_1')) && !locationContext.district) locationContext.district = comp.long_name;
+                    if (comp.types.includes('route') && !locationContext.route) locationContext.route = comp.long_name;
+                }
+            }
+        }
+        if (placesResp?.results?.length > 0) {
+            locationContext.nearby_landmarks = placesResp.results
+                .filter(p => !p.types?.includes('political'))
+                .slice(0, 8)
+                .map(p => ({ name: p.name, types: (p.types || []).slice(0, 2), vicinity: p.vicinity }));
+        }
 
         // 4. Gemini Vision reconciliation prompt
         const genAI = new GoogleGenerativeAI(geminiKey);
@@ -1226,41 +1286,74 @@ router.post('/manual-satellite-analysis', verifyAdminRole, async (req, res) => {
         const hasDeclared = !!declaredPolygon;
 
         const scopeInstruction = hasDeclared
-            ? `CRITICAL SCOPE: The BRIGHT BLUE OUTLINE in the image is the DECLARED PLOT BOUNDARY for this listing. You must analyse ONLY what is INSIDE that blue boundary. Ignore everything outside it — the surrounding informal settlement, neighbouring properties, roads, etc. are NOT this listing.`
-            : `No declared plot boundary was provided. Focus your analysis on the area within roughly 40m of the centre of the image only — not the wider neighbourhood.`;
+            ? `CRITICAL SCOPE: The BRIGHT BLUE OUTLINE in the image is the DECLARED BOUNDARY of the ${noun} for this listing. You must analyse ONLY what is INSIDE that blue boundary. Ignore everything outside it.`
+            : `No declared boundary was provided. Focus your analysis on the area within roughly 40m of the centre of the image only — not the wider neighbourhood.`;
 
         const overlayContext = hasOverlay
-            ? `The image has ${footprints.length} ORANGE POLYGON(S) overlaid — these are building footprints from our Google Open Buildings v3 dataset (sourced ~2023). They are scoped to the declared plot. Your job includes RECONCILING them: for each orange polygon, decide if it sits on a real visible building, if it's offset, or if it's on open ground.`
-            : `No building footprint polygons are overlaid (none found in the dataset for this plot).`;
+            ? `The image has ${footprints.length} ORANGE POLYGON(S) overlaid — these are building footprints from our Google Open Buildings v3 dataset (sourced ~2023). Reconcile each: does it sit on a real visible building? Is it offset? On open ground?`
+            : `No building footprint polygons are overlaid (none found in the dataset for this ${noun}).`;
+
+        // ── Property-type-specific guidance ────────────────────────────────────
+        let typeGuidance = '';
+        if (['apartment', 'flat', 'studio', 'penthouse'].includes(propTypeLower)) {
+            typeGuidance = `IMPORTANT: This listing is for an INDIVIDUAL UNIT inside an apartment building, NOT the whole plot of land. The blue outline shows the apartment building's footprint (the structure that contains the unit). Expect to see ONE multi-storey building inside the boundary. "structures_visible" should typically be 1 (the apartment block itself) — not the number of units.`;
+        } else if (['land', 'plots', 'plot'].includes(propTypeLower)) {
+            typeGuidance = `IMPORTANT: This listing is for VACANT LAND. The blue outline shows the plot boundary. You should NOT expect to see completed buildings inside. If you see permanent structures, that's a mismatch.`;
+        } else if (['commercial', 'office', 'shop', 'warehouse'].includes(propTypeLower)) {
+            typeGuidance = `IMPORTANT: This listing is a commercial property. The blue outline shows the property boundary. Expect commercial-style structures (office blocks, retail, warehouses) — not residential dwellings.`;
+        } else if (['villa', 'duplex', 'house', 'bungalow', 'terrace', 'detached', 'semi-detached'].includes(propTypeLower)) {
+            typeGuidance = `IMPORTANT: This listing is a standalone house. Expect to see ONE (or a small cluster of related) residential structure(s) inside the blue boundary, typically with compound walls / private grounds.`;
+        }
+
+        // ── Inject Google Places location intelligence ─────────────────────────
+        const locationSummary = [
+            locationContext.formatted_address ? `Address: ${locationContext.formatted_address}` : null,
+            locationContext.neighborhood ? `Neighbourhood: ${locationContext.neighborhood}` : null,
+            locationContext.district ? `District: ${locationContext.district}` : null,
+            locationContext.route ? `Street: ${locationContext.route}` : null,
+        ].filter(Boolean).join('\n');
+
+        const landmarksSummary = locationContext.nearby_landmarks.length > 0
+            ? `\nNearby landmarks (within 300m, from Google Places):\n` + locationContext.nearby_landmarks
+                .map(p => `  - ${p.name}${p.types?.length ? ` (${p.types.join(', ')})` : ''}${p.vicinity ? ` — ${p.vicinity}` : ''}`)
+                .join('\n')
+            : '';
 
         const prompt = `You are an expert satellite imagery analyst verifying a real estate listing in Abuja, Nigeria.
 
-Property type being claimed: ${propType}
+Listing type: ${propType}
 Coordinates: ${lat.toFixed(6)}, ${lng.toFixed(6)}
+${locationSummary || ''}${landmarksSummary}
+
+${typeGuidance}
 
 ${scopeInstruction}
 
 ${overlayContext}
 
-Return ONLY valid JSON in this exact shape (all counts refer to ONLY what's inside the declared blue boundary, or if no boundary is given, only the immediate plot area at the image centre):
+Use both (a) what you see in the satellite image and (b) the address/landmark context above to judge whether this location supports a genuine ${propType} listing. For example: a "Wuse 2" or "Maitama" address with schools/restaurants nearby strongly supports a residential listing; an industrial-zoned area with warehouses suggests commercial; a remote area with no infrastructure suggests vacant land.
+
+Return ONLY valid JSON in this exact shape — all counts refer to ONLY what's inside the declared blue boundary:
 {
-  "structures_visible": <integer — buildings INSIDE the declared plot, NOT the whole image>,
+  "structures_visible": <integer — buildings INSIDE the blue boundary, NOT the whole image>,
   "footprints_overlaid": ${footprints.length},
-  "footprints_correctly_aligned": <integer — overlays sitting on a real building inside the plot>,
-  "footprints_misaligned": <integer — overlays drifted off the actual building>,
-  "footprints_no_building": <integer — overlays on open ground inside the plot>,
-  "buildings_missed_by_dataset": <integer — real buildings INSIDE the plot with no overlay (NOT neighbouring structures)>,
+  "footprints_correctly_aligned": <integer>,
+  "footprints_misaligned": <integer>,
+  "footprints_no_building": <integer>,
+  "buildings_missed_by_dataset": <integer — real buildings INSIDE the boundary with no orange overlay>,
   "estimated_plot_size": "<small/medium/large/very large>",
   "land_use": "<residential/commercial/mixed/industrial/vacant/under_construction>",
   "construction_stage": "<completed/under_construction/foundation_only/vacant_land>",
   "vegetation_coverage": "<none/sparse/moderate/dense>",
   "road_access": "<direct/indirect/none>",
-  "neighbouring_density": "<low/medium/high — describes the surroundings, not the plot itself>",
-  "anomalies": [<notable observations specific to inside the declared plot — eg. partial construction, overlay drift>],
-  "property_type_match": "<match/mismatch/uncertain — does what's INSIDE the plot match the declared "${propType}" type?>",
-  "dataset_accuracy": "<high/medium/low — within the declared plot only>",
+  "neighbouring_density": "<low/medium/high — describes the area, not the boundary itself>",
+  "area_character": "<eg. 'upscale residential estate', 'mixed-use commercial strip', 'developing suburb', 'informal settlement' — based on imagery + landmarks>",
+  "location_supports_listing": "<yes/no/uncertain — does the address + landmarks + visible context support a "${propType}" listing here?>",
+  "anomalies": [<notable observations specific to inside the boundary>],
+  "property_type_match": "<match/mismatch/uncertain — does what's INSIDE the boundary match the declared "${propType}" type?>",
+  "dataset_accuracy": "<high/medium/low — within the boundary only>",
   "confidence": <0.0–1.0>,
-  "ai_summary": "<2–3 sentences strictly about what's INSIDE the declared plot boundary, the dataset's accuracy there, and whether it supports a genuine ${propType} listing. Do not describe the neighbouring informal settlement.>"
+  "ai_summary": "<3–4 sentences: (1) what's visible inside the boundary, (2) the area character based on address/landmarks, (3) how accurate the overlaid footprints are, (4) whether the location supports a genuine ${propType} listing>"
 }`;
 
         const result = await model.generateContent([
@@ -1313,7 +1406,12 @@ Return ONLY valid JSON in this exact shape (all counts refer to ONLY what's insi
                 message: `AI confirms ${analysis.structures_visible} structure(s) visible at this location, consistent with a "${propType}" listing.${accNote}` });
         }
 
-        return res.json({ analysis, findings, overlay_count: footprints.length });
+        return res.json({
+            analysis,
+            findings,
+            overlay_count: footprints.length,
+            location: locationContext,
+        });
     } catch (err) {
         console.error('[manual-satellite-analysis]', err.message);
         res.status(500).json({ error: err.message });
