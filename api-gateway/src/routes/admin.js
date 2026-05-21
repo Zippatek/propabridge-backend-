@@ -1182,6 +1182,21 @@ router.post('/manual-satellite-analysis', verifyAdminRole, async (req, res) => {
             console.warn('[manual-satellite-analysis] footprint query failed (non-fatal):', e.message);
         }
 
+        // Helper: fetch and parse JSON from a URL (non-fatal)
+        async function fetchJson(url) {
+            return new Promise((resolve) => {
+                https.get(url, (r) => {
+                    const chunks = [];
+                    r.on('data', c => chunks.push(c));
+                    r.on('end', () => {
+                        try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
+                        catch { resolve(null); }
+                    });
+                    r.on('error', () => resolve(null));
+                }).on('error', () => resolve(null));
+            });
+        }
+
         // 2. Build Static Maps URL
         //    - Orange overlays for the building footprints
         //    - Blue outline for the declared plot boundary (so Gemini can SEE the scope)
@@ -1205,17 +1220,40 @@ router.post('/manual-satellite-analysis', verifyAdminRole, async (req, res) => {
         const staticUrlBase = `https://maps.googleapis.com/maps/api/staticmap?center=${lat},${lng}&zoom=18&size=640x640&maptype=satellite&key=${googleKey}`;
         const staticUrl = `${staticUrlBase}${footprintPaths.length > 0 ? '&' + footprintPaths.join('&') : ''}${declaredPolygonPath}`;
 
-        // 3. Fetch satellite image (with footprints overlaid if available)
-        const imageBuffer = await new Promise((resolve, reject) => {
-            https.get(staticUrl, (imgRes) => {
-                const chunks = [];
-                imgRes.on('data', c => chunks.push(c));
-                imgRes.on('end', () => resolve(Buffer.concat(chunks)));
-                imgRes.on('error', reject);
-            }).on('error', reject);
-        });
+        // 3. Fetch satellite image + Street View in parallel
+        //    Street View gives Gemini a ground-level perspective to cross-verify
+        //    what the top-down satellite shows (building type, signage, road quality, etc.)
+        const streetViewUrl = `https://maps.googleapis.com/maps/api/streetview?size=640x400&location=${lat},${lng}&fov=90&pitch=10&key=${googleKey}`;
+        const streetViewMetaUrl = `https://maps.googleapis.com/maps/api/streetview/metadata?location=${lat},${lng}&key=${googleKey}`;
+
+        const [imageBuffer, streetViewBuffer, streetViewMeta] = await Promise.all([
+            // Satellite with footprint overlays
+            new Promise((resolve, reject) => {
+                https.get(staticUrl, (imgRes) => {
+                    const chunks = [];
+                    imgRes.on('data', c => chunks.push(c));
+                    imgRes.on('end', () => resolve(Buffer.concat(chunks)));
+                    imgRes.on('error', reject);
+                }).on('error', reject);
+            }),
+            // Street View photo (may return a grey "no imagery" placeholder)
+            new Promise((resolve) => {
+                https.get(streetViewUrl, (r) => {
+                    const chunks = [];
+                    r.on('data', c => chunks.push(c));
+                    r.on('end', () => resolve(Buffer.concat(chunks)));
+                    r.on('error', () => resolve(null));
+                }).on('error', () => resolve(null));
+            }),
+            // Street View metadata — tells us if real imagery exists at this location
+            fetchJson(streetViewMetaUrl).catch(() => null),
+        ]);
 
         const base64Image = imageBuffer.toString('base64');
+        const streetViewAvailable = streetViewMeta?.status === 'OK';
+        const base64StreetView = (streetViewAvailable && streetViewBuffer)
+            ? streetViewBuffer.toString('base64')
+            : null;
         const propType = property_type || 'property';
         const propTypeLower = propType.toLowerCase();
 
@@ -1234,20 +1272,6 @@ router.post('/manual-satellite-analysis', verifyAdminRole, async (req, res) => {
         // ── Google Places location intelligence ───────────────────────────────
         // Reverse geocode + nearby places give Gemini real-world context that
         // satellite imagery alone can't provide (estate names, landmarks, roads).
-        async function fetchJson(url) {
-            return new Promise((resolve) => {
-                https.get(url, (r) => {
-                    const chunks = [];
-                    r.on('data', c => chunks.push(c));
-                    r.on('end', () => {
-                        try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
-                        catch { resolve(null); }
-                    });
-                    r.on('error', () => resolve(null));
-                }).on('error', () => resolve(null));
-            });
-        }
-
         const [geocodeResp, placesResp] = await Promise.all([
             fetchJson(`https://maps.googleapis.com/maps/api/geocode/json?latlng=${lat},${lng}&key=${googleKey}`),
             fetchJson(`https://maps.googleapis.com/maps/api/place/nearbysearch/json?location=${lat},${lng}&radius=300&key=${googleKey}`),
@@ -1331,7 +1355,9 @@ ${scopeInstruction}
 
 ${overlayContext}
 
-Use both (a) what you see in the satellite image and (b) the address/landmark context above to judge whether this location supports a genuine ${propType} listing. For example: a "Wuse 2" or "Maitama" address with schools/restaurants nearby strongly supports a residential listing; an industrial-zoned area with warehouses suggests commercial; a remote area with no infrastructure suggests vacant land.
+Use (a) the top-down satellite view, (b) the ground-level Street View photo if provided, and (c) the address/landmark context above to judge whether this location supports a genuine ${propType} listing.${streetViewAvailable ? ' The second image is a Google Street View photo taken near the property entrance — use it to verify building type, facade quality, road access, and street character.' : ''}
+
+For example: a "Wuse 2" or "Maitama" address with schools/restaurants nearby strongly supports a residential listing; an industrial-zoned area with warehouses suggests commercial; a remote area with no infrastructure suggests vacant land. Street View showing a finished apartment block confirms a completed residential structure better than satellite alone.
 
 Return ONLY valid JSON in this exact shape — all counts refer to ONLY what's inside the declared blue boundary:
 {
@@ -1346,6 +1372,9 @@ Return ONLY valid JSON in this exact shape — all counts refer to ONLY what's i
   "construction_stage": "<completed/under_construction/foundation_only/vacant_land>",
   "vegetation_coverage": "<none/sparse/moderate/dense>",
   "road_access": "<direct/indirect/none>",
+  "road_quality": "<paved/unpaved/gated/none — from Street View if available, otherwise 'unknown'>",
+  "street_view_available": ${streetViewAvailable},
+  "street_view_observation": "<1–2 sentences describing what the Street View photo shows, or 'No Street View imagery available for this location' if not available>",
   "neighbouring_density": "<low/medium/high — describes the area, not the boundary itself>",
   "area_character": "<eg. 'upscale residential estate', 'mixed-use commercial strip', 'developing suburb', 'informal settlement' — based on imagery + landmarks>",
   "location_supports_listing": "<yes/no/uncertain — does the address + landmarks + visible context support a "${propType}" listing here?>",
@@ -1353,13 +1382,19 @@ Return ONLY valid JSON in this exact shape — all counts refer to ONLY what's i
   "property_type_match": "<match/mismatch/uncertain — does what's INSIDE the boundary match the declared "${propType}" type?>",
   "dataset_accuracy": "<high/medium/low — within the boundary only>",
   "confidence": <0.0–1.0>,
-  "ai_summary": "<3–4 sentences: (1) what's visible inside the boundary, (2) the area character based on address/landmarks, (3) how accurate the overlaid footprints are, (4) whether the location supports a genuine ${propType} listing>"
+  "ai_summary": "<4–5 sentences: (1) what's visible inside the boundary from satellite, (2) what Street View shows at ground level, (3) the area character based on address/landmarks, (4) how accurate the overlaid footprints are, (5) whether the location supports a genuine ${propType} listing>"
 }`;
 
-        const result = await model.generateContent([
+        // Build the content parts — satellite always first, street view second if available
+        const contentParts = [
             { inlineData: { data: base64Image, mimeType: 'image/png' } },
-            { text: prompt },
-        ]);
+        ];
+        if (base64StreetView) {
+            contentParts.push({ inlineData: { data: base64StreetView, mimeType: 'image/jpeg' } });
+        }
+        contentParts.push({ text: prompt });
+
+        const result = await model.generateContent(contentParts);
 
         const raw = result.response.text().trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
         let analysis;
@@ -1411,6 +1446,10 @@ Return ONLY valid JSON in this exact shape — all counts refer to ONLY what's i
             findings,
             overlay_count: footprints.length,
             location: locationContext,
+            street_view_available: streetViewAvailable,
+            street_view_url: streetViewAvailable
+                ? `https://maps.googleapis.com/maps/api/streetview?size=640x400&location=${lat},${lng}&fov=90&pitch=10&key=REDACTED`
+                : null,
         });
     } catch (err) {
         console.error('[manual-satellite-analysis]', err.message);
