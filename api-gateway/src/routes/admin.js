@@ -1140,38 +1140,70 @@ router.post('/manual-satellite-analysis', verifyAdminRole, async (req, res) => {
     if (!geminiKey) return res.status(503).json({ error: 'GEMINI_API_KEY not configured.' });
 
     try {
-        // 1. Fetch building footprints from PostGIS within a ~80m radius of the centre
+        // Parse declared polygon if provided — this is the ground truth for scoping
+        let declaredPolygon = null;
+        let declaredPolygonWkt = null;
+        if (polygon_geojson) {
+            try {
+                const parsed = typeof polygon_geojson === 'string' ? JSON.parse(polygon_geojson) : polygon_geojson;
+                const geom = parsed.type === 'Feature' ? parsed.geometry : parsed;
+                if (geom?.type === 'Polygon' && Array.isArray(geom.coordinates?.[0])) {
+                    declaredPolygon = geom;
+                    declaredPolygonWkt = JSON.stringify(geom);
+                }
+            } catch {/* ignore malformed */ }
+        }
+
+        // 1. Fetch building footprints — scoped to declared polygon if provided,
+        //    otherwise a 40m radius fallback (down from 80m to keep things tight)
         let footprints = [];
         try {
-            const { rows } = await pool.query(
-                `SELECT ST_AsGeoJSON(bf.geom::geometry) AS geom, bf.confidence
-                 FROM building_footprints_abuja bf
-                 WHERE ST_DWithin(
-                     bf.geom,
-                     ST_GeogFromText('SRID=4326;POINT(${lng} ${lat})'),
-                     80
-                 )
-                 ORDER BY bf.confidence DESC
-                 LIMIT 20`
-            );
+            const sql = declaredPolygonWkt
+                ? `SELECT ST_AsGeoJSON(bf.geom::geometry) AS geom, bf.confidence
+                   FROM building_footprints_abuja bf
+                   WHERE ST_Intersects(
+                       bf.geom,
+                       ST_GeogFromText('SRID=4326;' || ST_AsText(ST_GeomFromGeoJSON($1::text)))
+                   )
+                   ORDER BY bf.confidence DESC
+                   LIMIT 20`
+                : `SELECT ST_AsGeoJSON(bf.geom::geometry) AS geom, bf.confidence
+                   FROM building_footprints_abuja bf
+                   WHERE ST_DWithin(
+                       bf.geom,
+                       ST_GeogFromText('SRID=4326;POINT(${lng} ${lat})'),
+                       40
+                   )
+                   ORDER BY bf.confidence DESC
+                   LIMIT 20`;
+            const { rows } = await pool.query(sql, declaredPolygonWkt ? [declaredPolygonWkt] : []);
             footprints = rows.map(r => ({ geom: JSON.parse(r.geom), confidence: Number(r.confidence) }));
         } catch (e) {
             console.warn('[manual-satellite-analysis] footprint query failed (non-fatal):', e.message);
         }
 
-        // 2. Build Static Maps URL with footprints drawn as orange overlays
-        //    Each path uses the polygon's lat,lng vertices. Limit ~10 to keep URL <8KB.
-        const pathParams = footprints.slice(0, 10).map(fp => {
+        // 2. Build Static Maps URL
+        //    - Orange overlays for the building footprints
+        //    - Blue outline for the declared plot boundary (so Gemini can SEE the scope)
+        //    Limit to 10 footprints to keep the URL under Google's ~8KB cap.
+        const footprintPaths = footprints.slice(0, 10).map(fp => {
             const coords = fp.geom.coordinates[0] || [];
             const points = coords.map(([x, y]) => `${y.toFixed(6)},${x.toFixed(6)}`).join('|');
-            // Orange-ish (#f97316) at ~55% alpha for fill, full opacity 2px outline
             return `path=color:0xf97316ff|weight:2|fillcolor:0xf9731680|${points}`;
         });
 
-        const staticUrlBase = `https://maps.googleapis.com/maps/api/staticmap?center=${lat},${lng}&zoom=19&size=640x640&maptype=satellite&key=${googleKey}`;
-        const staticUrl = pathParams.length > 0
-            ? `${staticUrlBase}&${pathParams.join('&')}`
-            : staticUrlBase;
+        let declaredPolygonPath = '';
+        if (declaredPolygon) {
+            const coords = declaredPolygon.coordinates[0] || [];
+            const points = coords.map(([x, y]) => `${y.toFixed(6)},${x.toFixed(6)}`).join('|');
+            // Bright blue (#2563eb) outline, 4px, semi-transparent fill so it reads as the scope
+            declaredPolygonPath = `&path=color:0x2563ebff|weight:4|fillcolor:0x2563eb20|${points}`;
+        }
+
+        // Lower zoom (18 instead of 19) widens the view slightly so the polygon edges
+        // and surrounding context are visible, but Gemini still has plenty of detail.
+        const staticUrlBase = `https://maps.googleapis.com/maps/api/staticmap?center=${lat},${lng}&zoom=18&size=640x640&maptype=satellite&key=${googleKey}`;
+        const staticUrl = `${staticUrlBase}${footprintPaths.length > 0 ? '&' + footprintPaths.join('&') : ''}${declaredPolygonPath}`;
 
         // 3. Fetch satellite image (with footprints overlaid if available)
         const imageBuffer = await new Promise((resolve, reject) => {
@@ -1190,45 +1222,45 @@ router.post('/manual-satellite-analysis', verifyAdminRole, async (req, res) => {
         const genAI = new GoogleGenerativeAI(geminiKey);
         const model = genAI.getGenerativeModel({ model: process.env.GEMINI_VISION_MODEL || 'gemini-2.5-flash' });
 
-        const hasOverlay = pathParams.length > 0;
+        const hasOverlay = footprintPaths.length > 0;
+        const hasDeclared = !!declaredPolygon;
+
+        const scopeInstruction = hasDeclared
+            ? `CRITICAL SCOPE: The BRIGHT BLUE OUTLINE in the image is the DECLARED PLOT BOUNDARY for this listing. You must analyse ONLY what is INSIDE that blue boundary. Ignore everything outside it — the surrounding informal settlement, neighbouring properties, roads, etc. are NOT this listing.`
+            : `No declared plot boundary was provided. Focus your analysis on the area within roughly 40m of the centre of the image only — not the wider neighbourhood.`;
+
         const overlayContext = hasOverlay
-            ? `The image has ${footprints.length} ORANGE POLYGONS overlaid — these are building footprints from our Google Open Buildings v3 dataset (sourced ~2023, so some may be slightly offset or missing newer constructions).
+            ? `The image has ${footprints.length} ORANGE POLYGON(S) overlaid — these are building footprints from our Google Open Buildings v3 dataset (sourced ~2023). They are scoped to the declared plot. Your job includes RECONCILING them: for each orange polygon, decide if it sits on a real visible building, if it's offset, or if it's on open ground.`
+            : `No building footprint polygons are overlaid (none found in the dataset for this plot).`;
 
-Your job is to RECONCILE the overlaid polygons against what the satellite imagery actually shows TODAY. For each polygon, decide:
-- Does it sit on top of a real visible building?
-- Is it offset from the actual structure (and roughly by how much)?
-- Are there real buildings the dataset MISSED (no polygon over them)?
-
-Return ALL of these counts so we can correct the dataset.`
-            : `No building footprint polygons are overlaid on this image (none found in the database within 80m).
-
-Identify any real structures visible.`;
-
-        const prompt = `You are an expert satellite imagery analyst reviewing property in Abuja, Nigeria.
+        const prompt = `You are an expert satellite imagery analyst verifying a real estate listing in Abuja, Nigeria.
 
 Property type being claimed: ${propType}
 Coordinates: ${lat.toFixed(6)}, ${lng.toFixed(6)}
+
+${scopeInstruction}
+
 ${overlayContext}
 
-Return ONLY valid JSON in this exact shape:
+Return ONLY valid JSON in this exact shape (all counts refer to ONLY what's inside the declared blue boundary, or if no boundary is given, only the immediate plot area at the image centre):
 {
-  "structures_visible": <integer — actual buildings you see in the image, regardless of overlays>,
+  "structures_visible": <integer — buildings INSIDE the declared plot, NOT the whole image>,
   "footprints_overlaid": ${footprints.length},
-  "footprints_correctly_aligned": <integer — overlays sitting on a real building>,
+  "footprints_correctly_aligned": <integer — overlays sitting on a real building inside the plot>,
   "footprints_misaligned": <integer — overlays drifted off the actual building>,
-  "footprints_no_building": <integer — overlays in open ground / no structure>,
-  "buildings_missed_by_dataset": <integer — real buildings with no overlay on them>,
+  "footprints_no_building": <integer — overlays on open ground inside the plot>,
+  "buildings_missed_by_dataset": <integer — real buildings INSIDE the plot with no overlay (NOT neighbouring structures)>,
   "estimated_plot_size": "<small/medium/large/very large>",
   "land_use": "<residential/commercial/mixed/industrial/vacant/under_construction>",
   "construction_stage": "<completed/under_construction/foundation_only/vacant_land>",
   "vegetation_coverage": "<none/sparse/moderate/dense>",
   "road_access": "<direct/indirect/none>",
-  "neighbouring_density": "<low/medium/high>",
-  "anomalies": [<array of notable observations — eg. polygon X is ~10m east of actual building>],
-  "property_type_match": "<match/mismatch/uncertain>",
-  "dataset_accuracy": "<high/medium/low — how well the overlays match reality at this location>",
+  "neighbouring_density": "<low/medium/high — describes the surroundings, not the plot itself>",
+  "anomalies": [<notable observations specific to inside the declared plot — eg. partial construction, overlay drift>],
+  "property_type_match": "<match/mismatch/uncertain — does what's INSIDE the plot match the declared "${propType}" type?>",
+  "dataset_accuracy": "<high/medium/low — within the declared plot only>",
   "confidence": <0.0–1.0>,
-  "ai_summary": "<2–3 sentences summarising (a) what's actually visible, (b) how accurate the overlaid footprints are, and (c) whether the location supports a genuine ${propType} listing>"
+  "ai_summary": "<2–3 sentences strictly about what's INSIDE the declared plot boundary, the dataset's accuracy there, and whether it supports a genuine ${propType} listing. Do not describe the neighbouring informal settlement.>"
 }`;
 
         const result = await model.generateContent([
