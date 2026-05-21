@@ -58,20 +58,13 @@ function resolveNeighborhoodCoverUrl(slug, name, city, coverImage) {
         .map(slugify)
         .filter(Boolean);
 
-    for (const key of candidates) {
-        if (NEIGHBORHOOD_COVERS[key]) return NEIGHBORHOOD_COVERS[key];
-    }
-
     const cover = typeof coverImage === 'string' ? coverImage.trim() : '';
-    if (cover.startsWith('/') && !cover.startsWith('//')) return cover;
+    if (cover.startsWith('/') && !cover.startsWith('//') && !cover.startsWith('/images/neighborhoods/')) {
+        return cover;
+    }
     if (cover && !isMissingGcsNeighborhoodAsset(cover)) return cover;
 
-    for (const key of Object.keys(NEIGHBORHOOD_COVERS)) {
-        if (candidates.some((c) => c.includes(key) || key.includes(c))) {
-            return NEIGHBORHOOD_COVERS[key];
-        }
-    }
-
+    // Static PNGs under /images/neighborhoods/ are not in the consumer deploy yet.
     return '/images/locations/placeholder.jpg';
 }
 

@@ -521,7 +521,7 @@ async function getProperties(filters = {}) {
     if (filters.neighbourhood) {
         const term = `%${String(filters.neighbourhood).toLowerCase()}%`;
         conditions.push(
-            `(LOWER(COALESCE(neighborhood, '')) LIKE $${idx} OR LOWER(COALESCE(neighbourhood, '')) LIKE $${idx} OR LOWER(COALESCE(address, '')) LIKE $${idx} OR LOWER(COALESCE(area, '')) LIKE $${idx})`,
+            `(LOWER(COALESCE(neighborhood, '')) LIKE $${idx} OR LOWER(COALESCE(address, '')) LIKE $${idx} OR LOWER(COALESCE(area, '')) LIKE $${idx} OR LOWER(COALESCE(title, '')) LIKE $${idx})`,
         );
         values.push(term);
         idx++;
