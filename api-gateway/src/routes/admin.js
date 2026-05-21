@@ -1117,4 +1117,104 @@ router.post('/manual-footprint-check', verifyAdminRole, async (req, res) => {
     }
 });
 
+// ── POST /admin/manual-satellite-analysis ────────────────────────────────────
+// Runs Gemini Vision on the satellite image of raw coordinates (no listing ID).
+// Used by the Manual Verification / Property Intelligence panel.
+router.post('/manual-satellite-analysis', verifyAdminRole, async (req, res) => {
+    const https = require('https');
+    const { GoogleGenerativeAI } = require('@google/generative-ai');
+
+    const { latitude, longitude, property_type } = req.body || {};
+    const lat = parseFloat(latitude);
+    const lng = parseFloat(longitude);
+    if (!lat || !lng || isNaN(lat) || isNaN(lng)) {
+        return res.status(400).json({ error: 'Valid latitude and longitude are required.' });
+    }
+
+    const googleKey = process.env.GOOGLE_MAPS_KEY || process.env.GOOGLE_CLOUD_API_KEY || '';
+    if (!googleKey) return res.status(503).json({ error: 'GOOGLE_MAPS_KEY not configured.' });
+
+    const geminiKey = process.env.GEMINI_API_KEY;
+    if (!geminiKey) return res.status(503).json({ error: 'GEMINI_API_KEY not configured.' });
+
+    try {
+        // 1. Fetch satellite image
+        const staticUrl = `https://maps.googleapis.com/maps/api/staticmap?center=${lat},${lng}&zoom=19&size=640x640&maptype=satellite&key=${googleKey}`;
+        const imageBuffer = await new Promise((resolve, reject) => {
+            https.get(staticUrl, (imgRes) => {
+                const chunks = [];
+                imgRes.on('data', c => chunks.push(c));
+                imgRes.on('end', () => resolve(Buffer.concat(chunks)));
+                imgRes.on('error', reject);
+            }).on('error', reject);
+        });
+
+        const base64Image = imageBuffer.toString('base64');
+        const propType = property_type || 'property';
+
+        // 2. Gemini Vision analysis
+        const genAI = new GoogleGenerativeAI(geminiKey);
+        const model = genAI.getGenerativeModel({ model: 'gemini-2.0-flash' });
+
+        const prompt = `You are an expert property analyst reviewing a satellite image of a real estate location in Abuja, Nigeria.
+
+Property type being claimed: ${propType}
+Coordinates: ${lat.toFixed(6)}, ${lng.toFixed(6)}
+
+Analyse this satellite image and return ONLY valid JSON:
+{
+  "structures_visible": <integer>,
+  "estimated_plot_size": "<small/medium/large/very large>",
+  "land_use": "<residential/commercial/mixed/industrial/vacant/under_construction>",
+  "construction_stage": "<completed/under_construction/foundation_only/vacant_land>",
+  "vegetation_coverage": "<none/sparse/moderate/dense>",
+  "road_access": "<direct/indirect/none>",
+  "neighbouring_density": "<low/medium/high>",
+  "anomalies": [<array of notable observations>],
+  "property_type_match": "<match/mismatch/uncertain>",
+  "confidence": <0.0–1.0>,
+  "ai_summary": "<2–3 sentences on what the satellite shows and whether it supports a genuine ${propType} listing in Abuja>"
+}`;
+
+        const result = await model.generateContent([
+            { inlineData: { data: base64Image, mimeType: 'image/png' } },
+            { text: prompt },
+        ]);
+
+        const raw = result.response.text().trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+        let analysis;
+        try { analysis = JSON.parse(raw); } catch {
+            return res.status(500).json({ error: 'Gemini returned non-JSON.', raw });
+        }
+
+        // 3. Derive findings
+        const findings = [];
+        if (analysis.property_type_match === 'mismatch') {
+            findings.push({ code: 'satellite.type_mismatch', severity: 'block', state: 'fail',
+                message: `Satellite imagery does not match declared type "${propType}". ${analysis.ai_summary}` });
+        }
+        if (analysis.construction_stage === 'vacant_land' && !['land','plots'].includes(propType.toLowerCase())) {
+            findings.push({ code: 'satellite.vacant_land', severity: 'block', state: 'fail',
+                message: `Satellite shows vacant land but listing is declared as "${propType}".` });
+        }
+        if (analysis.construction_stage === 'foundation_only') {
+            findings.push({ code: 'satellite.foundation_only', severity: 'flag', state: 'fail',
+                message: 'Satellite shows only foundation/slab — no completed structure visible.' });
+        }
+        if ((analysis.anomalies || []).length > 0) {
+            findings.push({ code: 'satellite.anomalies_detected', severity: 'flag', state: 'fail',
+                message: `AI detected anomalies: ${analysis.anomalies.join('; ')}` });
+        }
+        if (analysis.structures_visible > 0 && analysis.property_type_match !== 'mismatch') {
+            findings.push({ code: 'satellite.structures_confirmed', severity: 'info', state: 'pass',
+                message: `Satellite confirms ${analysis.structures_visible} structure(s) at this location, consistent with a "${propType}" listing.` });
+        }
+
+        return res.json({ analysis, findings });
+    } catch (err) {
+        console.error('[manual-satellite-analysis]', err.message);
+        res.status(500).json({ error: err.message });
+    }
+});
+
 module.exports = router;
