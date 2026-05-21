@@ -813,7 +813,7 @@ router.get('/:id/footprint-check', requireAdmin, async (req, res) => {
                 code: 'footprint.no_buildings_detected',
                 severity: 'block',
                 state: 'fail',
-                message: `No Google Open Buildings footprints detected inside the drawn polygon for a "${propertyType}" listing. The plot may be mislocated or the property may not exist as described.`,
+                message: `No building footprints detected in reference datasets for a "${propertyType}" listing. The plot may be mislocated or the property may not exist as described.`,
                 details: { buildings_inside_count: buildingsInside, polygon_area_m2: polygonArea },
             });
         } else if (isLand && buildingsInside > 0) {
