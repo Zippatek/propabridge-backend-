@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const { pool } = require('../config/database');
+const { resolveNeighborhoodCoverUrl } = require('../services/media/neighborhoodCover');
 
 const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
 
@@ -26,7 +27,12 @@ function rowToNeighborhood(r) {
         population: r.population,
         demographics: r.demographics,
         reviews: r.reviews,
-        coverImage: r.cover_image,
+        coverImage: resolveNeighborhoodCoverUrl(
+            r.slug || (r.name ? r.name.toLowerCase().replace(/[^a-z0-9]+/g, '-') : ''),
+            r.name,
+            r.city,
+            r.cover_image,
+        ),
         description: r.description,
     };
 }
@@ -49,6 +55,32 @@ router.get('/', async (req, res) => {
         res.json({ success: true, neighborhoods: rows.map(rowToNeighborhood), total: rows.length });
     } catch (err) {
         console.error('GET /neighborhoods error:', err.message);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+// GET /neighborhoods/:id/listings — properties in this neighborhood
+router.get('/:id/listings', async (req, res) => {
+    try {
+        const { id } = req.params;
+        const { getProperties } = require('../services/db');
+        const limit = Math.min(parseInt(req.query.limit, 10) || 50, 100);
+        const isUuid = /^[0-9a-f-]{36}$/i.test(id);
+        const { rows } = await pool.query(
+            isUuid
+                ? `SELECT name, slug FROM neighborhoods WHERE id = $1 LIMIT 1`
+                : `SELECT name, slug FROM neighborhoods WHERE slug = $1 OR LOWER(REPLACE(name, ' ', '-')) = LOWER($1) LIMIT 1`,
+            [id],
+        );
+        if (!rows.length) return res.status(404).json({ success: false, error: 'Neighborhood not found' });
+        const listings = await getProperties({
+            neighbourhood: rows[0].name,
+            neighborhood_slug: rows[0].slug || id,
+            limit,
+        });
+        res.json({ success: true, count: listings.length, data: listings });
+    } catch (err) {
+        console.error('GET /neighborhoods/:id/listings error:', err.message);
         res.status(500).json({ success: false, error: err.message });
     }
 });

@@ -505,10 +505,26 @@ async function getProperties(filters = {}) {
         conditions.push(`price <= $${idx++}`);
         values.push(filters.max_price);
     }
+    if (filters.neighborhood_slug) {
+        try {
+            const { rows: nhRows } = await pool.query(
+                `SELECT name FROM neighborhoods WHERE slug = $1 OR LOWER(REPLACE(name, ' ', '-')) = LOWER($1) LIMIT 1`,
+                [String(filters.neighborhood_slug).toLowerCase()],
+            );
+            if (nhRows[0]?.name) {
+                filters.neighbourhood = nhRows[0].name;
+            }
+        } catch (e) {
+            /* neighborhoods table optional */
+        }
+    }
     if (filters.neighbourhood) {
-        const term = `%${filters.neighbourhood.toLowerCase()}%`;
-        conditions.push(`(LOWER(neighborhood) LIKE $${idx++} OR LOWER(address) LIKE $${idx - 1} OR LOWER(area) LIKE $${idx - 1})`);
+        const term = `%${String(filters.neighbourhood).toLowerCase()}%`;
+        conditions.push(
+            `(LOWER(COALESCE(neighborhood, '')) LIKE $${idx} OR LOWER(COALESCE(neighbourhood, '')) LIKE $${idx} OR LOWER(COALESCE(address, '')) LIKE $${idx} OR LOWER(COALESCE(area, '')) LIKE $${idx})`,
+        );
         values.push(term);
+        idx++;
     }
 
     if (filters.category || filters.property_type) {

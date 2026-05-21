@@ -137,9 +137,10 @@ router.post('/uploads/plan', (req, res) => {
  */
 router.get('/', async (req, res) => {
     try {
-        const { neighbourhood, category, property_type, bedrooms, bathrooms, type, status, min_price, max_price, featured, limit } = req.query;
+        const { neighbourhood, neighborhood_slug, category, property_type, bedrooms, bathrooms, type, status, min_price, max_price, featured, limit } = req.query;
         const filters = {
             neighbourhood,
+            neighborhood_slug,
             category,
             property_type,
             bedrooms,
@@ -348,7 +349,7 @@ router.post('/', async (req, res) => {
                     $39, $40,
                     $41, $42, $43,
                     $44, $45, $46, $47,
-                    $48,
+                    $48, $49, $50, $51,
                     NOW(), NOW()
                  ) RETURNING *`,
                 [
