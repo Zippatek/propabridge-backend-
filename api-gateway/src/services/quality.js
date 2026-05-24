@@ -15,7 +15,9 @@ const { pool } = require('../config/database');
 async function getPropertyHealthScore(propertyId) {
     const { rows } = await pool.query(
         `SELECT severity FROM property_audits 
-         WHERE property_id = $1 AND status = 'OPEN'`,
+         WHERE property_id = $1 
+           AND status = 'OPEN' 
+           AND last_seen_at >= NOW() - INTERVAL '7 days'`,
         [propertyId]
     );
 
@@ -41,7 +43,9 @@ async function getBatchHealthScores(propertyIds) {
 
     const { rows } = await pool.query(
         `SELECT property_id, severity FROM property_audits 
-         WHERE property_id = ANY($1) AND status = 'OPEN'`,
+         WHERE property_id = ANY($1) 
+           AND status = 'OPEN' 
+           AND last_seen_at >= NOW() - INTERVAL '7 days'`,
         [propertyIds]
     );
 

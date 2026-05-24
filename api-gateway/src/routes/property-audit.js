@@ -324,6 +324,13 @@ async function geminiGenerateContent({ model, systemInstruction, userText, maxOu
     }
 }
 
+const CANONICAL_AI_ISSUE_TYPES = new Set([
+    'contradiction',
+    'suspicious_value',
+    'formatting_issue',
+    'inconsistent_metadata'
+]);
+
 const AI_SYSTEM = `You are an expert data-quality auditor for Nigerian real-estate listings.
 You will receive a JSON array of property rows. For each row you must report any anomalies, contradictions, or suspect values.
 
@@ -337,10 +344,10 @@ HARD RULES — NEVER VIOLATE:
 - If a field is plausible given the other fields, do not flag it.
 - Do NOT comment on missing fields — those are handled by the rule checker.
 - Be concise and specific. Each message must reference an actual value from the row.
-- You MUST provide a stable issueType for each finding (e.g., 'contradiction', 'suspicious_value', 'formatting_issue').
+- You MUST provide a stable issueType for each finding. Choose strictly from: 'contradiction', 'suspicious_value', 'formatting_issue', 'inconsistent_metadata'.
 
 Respond with ONLY a JSON object of shape:
-{"results":[{"propertyId":"<id>","issues":[{"field":"<col>","severity":"low|medium|high","message":"<short>","suggestion":"<optional>","issueType":"<slug>"}]}]}
+{"results":[{"propertyId":"<id>","issues":[{"field":"<col>","severity":"low|medium|high","message":"<short>","suggestion":"<optional>","issueType":"'contradiction'|'suspicious_value'|'formatting_issue'|'inconsistent_metadata'"}]}]}
 If a row has no issues, return an empty issues array for it. Do not wrap in markdown.`;
 
 function compactRow(p) {
@@ -431,12 +438,23 @@ async function runScan(limit, { useAi = true } = {}) {
                 if (!slot || !Array.isArray(r.issues)) continue;
                 for (const issue of r.issues) {
                     if (!issue || !issue.field || !issue.message) continue;
+
+                    // Priority 5: Deduplicate Rules vs AI findings
+                    const hasRuleViolation = slot.issues.some(ruleIssue => ruleIssue.field === String(issue.field));
+                    if (hasRuleViolation) continue;
+
+                    // Priority 2: Canonicalize AI issue types
+                    const rawType = String(issue.issueType || '').toLowerCase().trim();
+                    const validatedType = CANONICAL_AI_ISSUE_TYPES.has(rawType)
+                        ? rawType
+                        : 'inconsistent_metadata';
+
                     slot.issues.push({
                         field: String(issue.field),
                         severity: ['low', 'medium', 'high'].includes(issue.severity) ? issue.severity : 'low',
                         message: String(issue.message),
                         suggestion: issue.suggestion ? String(issue.suggestion) : undefined,
-                        issue_type: issue.issueType ? String(issue.issueType) : 'ai_anomaly',
+                        issue_type: validatedType,
                         source: 'ai',
                     });
                 }
@@ -444,7 +462,8 @@ async function runScan(limit, { useAi = true } = {}) {
         }
     }
     const items = Array.from(byId.values()).filter(x => x.issues.length > 0);
-    return { items, scanned: props.length, flagged: items.length };
+    const scannedPropertyIds = props.map(p => String(p.id));
+    return { items, scanned: props.length, flagged: items.length, scannedPropertyIds };
 }
 
 // ─── AI auto-fill (deterministic whitelist, no verification_status) ──────────
@@ -746,6 +765,9 @@ function parseIssueRef(ref) {
     return { auditId: s };
 }
 
+const ANTHROPIC_URL = 'https://api.anthropic.com/v1/messages';
+const ANTHROPIC_MODEL = 'claude-3-5-sonnet-20241022';
+
 async function aiAutofixSuggest(row, targetFields) {
     const apiKey = process.env.ANTHROPIC_API_KEY;
     if (!apiKey) return { error: 'ANTHROPIC_API_KEY not configured' };
@@ -803,12 +825,23 @@ async function runScanSingleProperty(propertyId, { useAi = true } = {}) {
                 if (!Array.isArray(r.issues)) continue;
                 for (const issue of r.issues) {
                     if (!issue || !issue.field || !issue.message) continue;
+
+                    // Priority 5: Deduplicate Rules vs AI findings
+                    const hasRuleViolation = issues.some(ruleIssue => ruleIssue.field === String(issue.field));
+                    if (hasRuleViolation) continue;
+
+                    // Priority 2: Canonicalize AI issue types
+                    const rawType = String(issue.issueType || '').toLowerCase().trim();
+                    const validatedType = CANONICAL_AI_ISSUE_TYPES.has(rawType)
+                        ? rawType
+                        : 'inconsistent_metadata';
+
                     issues.push({
                         field: String(issue.field),
                         severity: ['low', 'medium', 'high'].includes(issue.severity) ? issue.severity : 'low',
                         message: String(issue.message),
                         suggestion: issue.suggestion ? String(issue.suggestion) : undefined,
-                        issue_type: issue.issueType ? String(issue.issueType) : 'ai_anomaly',
+                        issue_type: validatedType,
                         source: 'ai',
                     });
                 }
@@ -1048,7 +1081,14 @@ async function runPropertyAutofixJob({
                 skipped.push({ field, reason: 'Empty value' });
                 continue;
             }
-            const v = raw.trim();
+            let v = raw.trim();
+            if (field === 'city') {
+                // Priority 3: Title-case city names and normalize spacing
+                v = v.split(/\s+/).map(w => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase()).join(' ');
+            } else if (field === 'property_type') {
+                // Priority 3: Lowercase and slugify property type
+                v = v.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+            }
             if (row[field] === v) continue;
             proposed[field] = v;
             before[field] = row[field];
@@ -1169,7 +1209,7 @@ router.post('/dispatch', verifyAdminRole, express.json(), async (req, res) => {
 
         try {
             await client.query('BEGIN');
-            const propertyIds = result.items.map(it => it.propertyId);
+            const scannedPropertyIds = result.scannedPropertyIds || [];
 
             for (const item of result.items) {
                 for (const issue of item.issues) {
@@ -1178,9 +1218,9 @@ router.post('/dispatch', verifyAdminRole, express.json(), async (req, res) => {
                 }
             }
 
-            // Reconciliation Pass: Resolve issues that were NOT seen in this scan for these properties
-            if (propertyIds.length > 0) {
-                resolvedCount = await resolveStaleIssues(client, propertyIds, scanId);
+            // Reconciliation Pass: Resolve issues that were NOT seen in this scan for these scanned properties
+            if (scannedPropertyIds.length > 0) {
+                resolvedCount = await resolveStaleIssues(client, scannedPropertyIds, scanId);
             }
 
             await client.query('COMMIT');

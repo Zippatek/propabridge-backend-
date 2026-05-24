@@ -14,7 +14,8 @@ try:
         user=os.getenv("DB_USER"),
         password=os.getenv("DB_PASSWORD"),
         database=os.getenv("DB_NAME"),
-        sslmode="require" # equivalent to ssl: { rejectUnauthorized: false }
+        sslmode="require", # equivalent to ssl: { rejectUnauthorized: false }
+        connect_timeout=3
     )
 except Exception as e:
     print(f"Error connecting to PostgreSQL database: {e}")
