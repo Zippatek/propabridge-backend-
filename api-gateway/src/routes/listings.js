@@ -297,6 +297,10 @@ router.post('/', async (req, res) => {
         return res.status(400).json({ success: false, error: 'title and property_type are required' });
     }
 
+    if (b.video_url && !/^https?:\/\//i.test(b.video_url)) {
+        return res.status(400).json({ success: false, error: 'Invalid video URL. Must start with http:// or https://' });
+    }
+
     try {
         if (isAdmin) {
             // Admin path — write straight to `properties` and skip fraud evaluation.
@@ -307,9 +311,9 @@ router.post('/', async (req, res) => {
             const str = (v) => (v === undefined || v === null || v === '' ? null : String(v));
             const rawImages = Array.isArray(b.images) ? b.images : [];
             // 🔥 HARD CDN LOCK: Normalize all incoming images
-            const normalizedImages = await Promise.all(
+            const normalizedImages = (await Promise.all(
                 rawImages.map(img => normalizeImage(typeof img === 'string' ? img : img.url))
-            );
+            )).filter(Boolean);
             
             let cover_url = b.cover_image_url || normalizedImages[0] || null;
             if (cover_url) {
@@ -382,7 +386,7 @@ router.post('/', async (req, res) => {
                     b.verification_status,
                     b.agency_id || null,
                     JSON.stringify(amenities),
-                    b.cover_image_url || images[0] || null,
+                    cover_url,
                     b.currency,
                     b.payment_plan || null,
                     num(b.service_charge_ngn_per_year),
@@ -579,8 +583,8 @@ router.patch('/:id', requireAdmin, async (req, res) => {
     const b = req.body || {};
 
     // URL protocol validation for video_url
-    if (b.video_url && !b.video_url.startsWith('http')) {
-        return res.status(400).json({ success: false, error: 'Invalid video URL. Must start with http or https.' });
+    if (b.video_url && !/^https?:\/\//i.test(b.video_url)) {
+        return res.status(400).json({ success: false, error: 'Invalid video URL. Must start with http:// or https://' });
     }
 
     const sets = [];

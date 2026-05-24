@@ -17,8 +17,11 @@
  *                   strictly told to never fabricate facts.
 
  *
- * The AI layer is best-effort: if ANTHROPIC_API_KEY is not set or the call
- * fails, we still return rule findings.
+ * The AI batch scan layer is best-effort: if GOOGLE_API_KEY / GEMINI_API_KEY is not
+ * set or the call fails, we still return rule findings.
+ *
+ * The AI-assisted Autofix suggestion layer uses Anthropic Claude (claude-3-5-sonnet-20241022)
+ * and requires ANTHROPIC_API_KEY.
  */
 
 const express = require('express');
@@ -768,9 +771,23 @@ function parseIssueRef(ref) {
 const ANTHROPIC_URL = 'https://api.anthropic.com/v1/messages';
 const ANTHROPIC_MODEL = 'claude-3-5-sonnet-20241022';
 
-async function aiAutofixSuggest(row, targetFields) {
+async function aiAutofixSuggest(row, targetFields, userContext) {
     const apiKey = process.env.ANTHROPIC_API_KEY;
-    if (!apiKey) return { error: 'ANTHROPIC_API_KEY not configured' };
+    if (!apiKey) {
+        return {
+            ok: false,
+            message: 'ANTHROPIC_API_KEY not configured',
+            provider_detail: undefined
+        };
+    }
+
+    const uc = userContext && String(userContext).trim() ? String(userContext).trim().slice(0, 2000) : '';
+    const payload = {
+        row: rowJsonForAutofixAi(row),
+        targetFields,
+    };
+    if (uc) payload.user_context = uc;
+
     const body = {
         model: ANTHROPIC_MODEL,
         max_tokens: 2500,
@@ -778,10 +795,7 @@ async function aiAutofixSuggest(row, targetFields) {
         messages: [
             {
                 role: 'user',
-                content: JSON.stringify({
-                    row: rowJsonForAutofixAi(row),
-                    targetFields,
-                }),
+                content: JSON.stringify(payload),
             },
         ],
     };
@@ -798,17 +812,31 @@ async function aiAutofixSuggest(row, targetFields) {
         if (!res.ok) {
             const t = await res.text().catch(() => '');
             console.error('[property-audit autofix ai]', res.status, t);
-            return { error: `Anthropic error (${res.status})` };
+            return {
+                ok: false,
+                message: `Anthropic error (${res.status})`,
+                provider_detail: truncateProviderDetail(t)
+            };
         }
         const json = await res.json();
         const text = (json.content || []).filter(c => c.type === 'text').map(c => c.text).join('').trim();
         const m = text.match(/\{[\s\S]*\}/);
-        if (!m) return { error: 'AI returned no JSON object' };
+        if (!m) {
+            return {
+                ok: false,
+                message: 'AI returned no JSON object',
+                provider_detail: truncateProviderDetail(text)
+            };
+        }
         const parsed = JSON.parse(m[0]);
-        return { parsed };
+        return { ok: true, parsed };
     } catch (e) {
         console.error('[property-audit autofix ai] failed:', e.message);
-        return { error: e.message };
+        return {
+            ok: false,
+            message: e.message || 'Anthropic request failed',
+            provider_detail: undefined
+        };
     }
 }
 
