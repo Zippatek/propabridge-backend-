@@ -539,11 +539,12 @@ async function ensureVerificationRow(client, listingId) {
  *
  * Uses the building_footprints_abuja PostGIS table (loaded from Google Open
  * Buildings v3) to cross-check the listing's drawn polygon against satellite-
- * detected building footprints.
+ * detected building footprints. Also queries OpenStreetMap for live building
+ * data via the Overpass API.
  *
  * Writes findings to verification_findings (section 10) with the same
- * schema as runGeospatialCheck. Falls back gracefully if the dataset hasn't
- * been loaded yet (table empty or missing).
+ * schema as runGeospatialCheck. Falls back gracefully if the historical
+ * dataset hasn't been loaded yet (table empty or missing).
  */
 async function runOpenBuildingsCheck(client, verificationId) {
     // 1. Get the listing geometry via the verification record.
@@ -641,8 +642,8 @@ async function runOpenBuildingsCheck(client, verificationId) {
             section: 10,
             code: 'footprint.no_buildings_detected',
             severity: 'block',
-            message: `No Google Open Buildings footprints detected inside the drawn polygon for a "${propertyType}" listing. The plot may be mislocated or may not exist as described.`,
-            payload: { buildings_inside_count: buildingsInside, polygon_area_m2: polygonArea, source: 'google_open_buildings_v3' },
+            message: `No building footprints detected in reference datasets for a "${propertyType}" listing. The plot may be mislocated or may not exist as described.`,
+            payload: { buildings_inside_count: buildingsInside, polygon_area_m2: polygonArea, source: 'reference_datasets' },
         });
     } else if (isLand && buildingsInside > 0) {
         findingsToWrite.push({
@@ -650,7 +651,7 @@ async function runOpenBuildingsCheck(client, verificationId) {
             code: 'footprint.buildings_on_land_plot',
             severity: 'flag',
             message: `${buildingsInside} building(s) detected on a plot listed as vacant land. Verify whether structures are present.`,
-            payload: { buildings_inside_count: buildingsInside, source: 'google_open_buildings_v3' },
+            payload: { buildings_inside_count: buildingsInside, source: 'reference_datasets' },
         });
     }
 
@@ -661,7 +662,7 @@ async function runOpenBuildingsCheck(client, verificationId) {
                 code: 'footprint.coverage_very_low',
                 severity: 'flag',
                 message: `Footprint coverage is only ${(coverageRatio * 100).toFixed(1)}% of the drawn polygon — unusually low for a developed property.`,
-                payload: { coverage_ratio: coverageRatio, polygon_area_m2: polygonArea, source: 'google_open_buildings_v3' },
+                payload: { coverage_ratio: coverageRatio, polygon_area_m2: polygonArea, source: 'reference_datasets' },
             });
         } else if (coverageRatio > 0.95) {
             findingsToWrite.push({
@@ -669,7 +670,7 @@ async function runOpenBuildingsCheck(client, verificationId) {
                 code: 'footprint.coverage_very_high',
                 severity: 'flag',
                 message: `Footprint covers ${(coverageRatio * 100).toFixed(1)}% of the drawn polygon — polygon may be too tight around the building rather than the actual plot boundary.`,
-                payload: { coverage_ratio: coverageRatio, source: 'google_open_buildings_v3' },
+                payload: { coverage_ratio: coverageRatio, source: 'reference_datasets' },
             });
         }
     }

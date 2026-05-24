@@ -56,6 +56,8 @@ spec:
           value: 480235407496-clsma3ccnpi0ki2djs72muuuhqdo44el.apps.googleusercontent.com
         - name: GOOGLE_CALENDAR_CLIENT_SECRET
           value: REPLACE_WITH_SECRET
+        - name: GOOGLE_MAPS_KEY
+          value: REPLACE_WITH_SECRET
         startupProbe:
           failureThreshold: 1
           periodSeconds: 240

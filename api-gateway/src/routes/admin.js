@@ -1,11 +1,14 @@
 const express = require('express');
+const https = require('https');
 const router = express.Router();
 const { Storage } = require('@google-cloud/storage');
+const { GoogleGenerativeAI } = require('@google/generative-ai');
 const { pool } = require('../config/database');
 const { normalizeListingType } = require('../utils/normalizeListingType');
 const verification = require('../services/verification');
 const { CDN_DOMAIN } = require('../services/media/uploadToCDN');
 const { toPublicMediaUrl } = require('../services/media/publicMediaUrl');
+const { fetchOsmBuildings, mergeFootprints } = require('../services/overpass');
 
 /** Accepts property id (including PB- prefixed) or listing_verifications.id UUID in the URL. */
 async function resolveListingIdForVerificationParam(db, rawParam) {
@@ -974,26 +977,35 @@ router.post('/manual-footprint-check', verifyAdminRole, async (req, res) => {
         // Build a geography to intersect against.
         let searchGeogSql;
         const params = [];
+        let latN = null, lngN = null;
 
         if (polygon_geojson) {
-            // Accept either a raw JSON string or an already-parsed object.
             let polyStr = typeof polygon_geojson === 'string'
                 ? polygon_geojson.trim()
                 : JSON.stringify(polygon_geojson);
             try {
-                JSON.parse(polyStr); // validate JSON
+                JSON.parse(polyStr);
             } catch {
                 return res.status(400).json({ error: 'polygon_geojson is not valid JSON.' });
             }
             params.push(polyStr);
             searchGeogSql = `ST_GeogFromText('SRID=4326;' || ST_AsText(ST_GeomFromGeoJSON($1::text)))`;
+            // Derive centroid for OSM query
+            try {
+                const geom = JSON.parse(polyStr);
+                const coords = geom.type === 'Feature' ? geom.geometry?.coordinates?.[0] : geom.coordinates?.[0];
+                if (coords && coords.length > 0) {
+                    lngN = coords.reduce((s, c) => s + c[0], 0) / coords.length;
+                    latN = coords.reduce((s, c) => s + c[1], 0) / coords.length;
+                }
+            } catch { /* fallback to lat/lng params */ }
         } else if (latitude != null && longitude != null) {
-            const lat = parseFloat(latitude);
-            const lng = parseFloat(longitude);
-            if (isNaN(lat) || isNaN(lng)) {
+            latN = parseFloat(latitude);
+            lngN = parseFloat(longitude);
+            if (isNaN(latN) || isNaN(lngN)) {
                 return res.status(400).json({ error: 'latitude and longitude must be valid numbers.' });
             }
-            params.push(lng, lat);
+            params.push(lngN, latN);
             searchGeogSql = `ST_Buffer(ST_GeogFromText('SRID=4326;POINT(' || $1 || ' ' || $2 || ')'), 25)`;
         } else {
             return res.status(400).json({
@@ -1001,97 +1013,123 @@ router.post('/manual-footprint-check', verifyAdminRole, async (req, res) => {
             });
         }
 
-        // Check if table has data.
-        const { rows: cnt } = await pool.query(
-            `SELECT COUNT(*)::int AS n FROM building_footprints_abuja LIMIT 1`
-        ).catch(() => ({ rows: [{ n: 0 }] }));
+        // Fallback lat/lng from body if polygon centroid failed
+        if (latN == null && latitude != null) latN = parseFloat(latitude);
+        if (lngN == null && longitude != null) lngN = parseFloat(longitude);
 
-        if (!cnt[0] || cnt[0].n === 0) {
-            return res.status(503).json({
-                error: 'Building footprints dataset not yet loaded.',
-                hint: 'Run scripts/load_abuja_buildings.py to populate building_footprints_abuja.',
-            });
-        }
+        // Run Open Buildings PostGIS query + OSM Overpass query in parallel
+        const obQueryPromise = (async () => {
+            try {
+                const { rows: cnt } = await pool.query(
+                    `SELECT COUNT(*)::int AS n FROM building_footprints_abuja LIMIT 1`
+                ).catch(() => ({ rows: [{ n: 0 }] }));
+                if (!cnt[0] || cnt[0].n === 0) return { available: false, features: [], stats: {} };
 
-        // Spatial query — always includes geometries for the map.
-        const spatialSql = `
-            WITH search_geog AS (SELECT ${searchGeogSql} AS geog)
-            SELECT
-              COUNT(*)::int                                      AS buildings_inside_count,
-              COALESCE(SUM(bf.area_in_meters), 0)::numeric      AS total_footprint_area_m2,
-              ST_Area((SELECT geog FROM search_geog))::numeric  AS polygon_area_m2,
-              json_agg(
-                  json_build_object(
-                    'type', 'Feature',
-                    'geometry', ST_AsGeoJSON(bf.geom::geometry)::json,
-                    'properties', json_build_object(
-                      'confidence', bf.confidence,
-                      'area_in_meters', bf.area_in_meters
-                    )
-                  ) ORDER BY bf.confidence DESC
-              ) FILTER (WHERE bf.id IS NOT NULL) AS building_features
-            FROM (
-              SELECT bf.id, bf.geom, bf.confidence, bf.area_in_meters
-              FROM building_footprints_abuja bf, search_geog
-              WHERE ST_Intersects(bf.geom, search_geog.geog)
-                AND bf.confidence >= 0.7
-              LIMIT 200
-            ) bf, search_geog`;
+                const spatialSql = `
+                    WITH search_geog AS (SELECT ${searchGeogSql} AS geog)
+                    SELECT
+                      COUNT(*)::int AS buildings_inside_count,
+                      COALESCE(SUM(bf.area_in_meters), 0)::numeric AS total_footprint_area_m2,
+                      ST_Area((SELECT geog FROM search_geog))::numeric AS polygon_area_m2,
+                      json_agg(
+                          json_build_object(
+                            'type', 'Feature',
+                            'geometry', ST_AsGeoJSON(bf.geom::geometry)::json,
+                            'properties', json_build_object(
+                              'source', 'open_buildings',
+                              'confidence', bf.confidence,
+                              'area_in_meters', bf.area_in_meters
+                            )
+                          ) ORDER BY bf.confidence DESC
+                      ) FILTER (WHERE bf.id IS NOT NULL) AS building_features
+                    FROM (
+                      SELECT bf.id, bf.geom, bf.confidence, bf.area_in_meters
+                      FROM building_footprints_abuja bf, search_geog
+                      WHERE ST_Intersects(bf.geom, search_geog.geog)
+                        AND bf.confidence >= 0.7
+                      LIMIT 200
+                    ) bf, search_geog`;
+                const { rows } = await pool.query(spatialSql, params);
+                const r = rows[0] || {};
+                return {
+                    available: true,
+                    features: r.building_features || [],
+                    stats: {
+                        buildings_inside_count: Number(r.buildings_inside_count) || 0,
+                        total_footprint_area_m2: Number(r.total_footprint_area_m2) || 0,
+                        polygon_area_m2: Number(r.polygon_area_m2) || null,
+                    },
+                };
+            } catch (e) {
+                console.warn('[footprint-check] OB query failed:', e.message);
+                return { available: false, features: [], stats: {} };
+            }
+        })();
 
-        const { rows } = await pool.query(spatialSql, params);
-        const r = rows[0] || {};
-        const buildingsInside = Number(r.buildings_inside_count) || 0;
-        const footprintArea = Number(r.total_footprint_area_m2) || 0;
-        const polygonArea = Number(r.polygon_area_m2) || null;
-        const coverageRatio = polygonArea && polygonArea > 0
-            ? footprintArea / polygonArea
-            : null;
+        const osmQueryPromise = (latN != null && lngN != null)
+            ? fetchOsmBuildings(latN, lngN, 80)
+            : Promise.resolve([]);
 
-        // Derive findings.
+        const [obResult, osmFeatures] = await Promise.all([obQueryPromise, osmQueryPromise]);
+
+        // Merge and deduplicate
+        const obForMerge = (obResult.features || []).map(f => ({
+            geom: f.geometry,
+            confidence: f.properties?.confidence || 0,
+        }));
+        const { merged, stats: mergeStats } = mergeFootprints(obForMerge, osmFeatures);
+
+        const totalBuildings = merged.length;
+        const buildingsInside = obResult.stats?.buildings_inside_count || 0;
+        const footprintArea = Number(obResult.stats?.total_footprint_area_m2) || 0;
+        const polygonArea = obResult.stats?.polygon_area_m2 || null;
+        const coverageRatio = polygonArea && polygonArea > 0 ? footprintArea / polygonArea : null;
+
+        // Derive findings
         const findings = [];
         const propType = (property_type || '').toLowerCase();
-        const isLand = ['land', 'plots'].includes(propType);
+        const isLand = ['land', 'plots', 'plot'].includes(propType);
 
-        if (!isLand && buildingsInside === 0) {
+        if (!isLand && totalBuildings === 0) {
             findings.push({
                 code: 'footprint.no_buildings_detected',
                 severity: 'block',
                 state: 'fail',
-                message: `No Google Open Buildings footprints detected inside the search area${propType ? ` for a "${propType}" property` : ''}. The coordinates may be mislocated or no structures are present.`,
-                details: { buildings_inside_count: buildingsInside, polygon_area_m2: polygonArea },
+                message: `No building footprints detected in reference datasets (Google Open Buildings + OpenStreetMap)${propType ? ` for a "${propType}" property` : ''}. The coordinates may be mislocated or no structures are present.`,
+                details: { total_buildings: totalBuildings, polygon_area_m2: polygonArea },
             });
-        } else if (isLand && buildingsInside > 0) {
+        } else if (isLand && totalBuildings > 0) {
             findings.push({
                 code: 'footprint.buildings_on_land_plot',
                 severity: 'flag',
                 state: 'fail',
-                message: `${buildingsInside} building(s) detected on what is declared as vacant land. Verify whether structures are present.`,
-                details: { buildings_inside_count: buildingsInside },
+                message: `${totalBuildings} building(s) detected on what is declared as vacant land. Verify whether structures are present.`,
+                details: { total_buildings: totalBuildings },
             });
-        } else if (buildingsInside > 0) {
+        } else if (totalBuildings > 0) {
+            const sourceParts = [];
+            if (mergeStats.open_buildings > 0) sourceParts.push(`${mergeStats.open_buildings} from Google Open Buildings`);
+            if (mergeStats.osm_only > 0) sourceParts.push(`${mergeStats.osm_only} from OpenStreetMap`);
+            if (mergeStats.both > 0) sourceParts.push(`${mergeStats.both} confirmed by both`);
             findings.push({
                 code: 'footprint.buildings_detected',
                 severity: 'info',
                 state: 'pass',
-                message: `${buildingsInside} building footprint(s) detected — consistent with a developed property. Total detected footprint: ${footprintArea.toFixed(0)} m².`,
-                details: { buildings_inside_count: buildingsInside, total_footprint_area_m2: footprintArea },
+                message: `${totalBuildings} building footprint(s) detected — ${sourceParts.join(', ')}. Total footprint: ${footprintArea.toFixed(0)} m².`,
+                details: { total_buildings: totalBuildings, total_footprint_area_m2: footprintArea, sources: mergeStats },
             });
         }
 
-        if (coverageRatio !== null && !isLand && buildingsInside > 0) {
+        if (coverageRatio !== null && !isLand && totalBuildings > 0) {
             if (coverageRatio < 0.01) {
                 findings.push({
-                    code: 'footprint.coverage_very_low',
-                    severity: 'flag',
-                    state: 'fail',
+                    code: 'footprint.coverage_very_low', severity: 'flag', state: 'fail',
                     message: `Footprint coverage is only ${(coverageRatio * 100).toFixed(1)}% of the drawn polygon — unusually low for a developed property.`,
                     details: { coverage_ratio: coverageRatio, polygon_area_m2: polygonArea, footprint_area_m2: footprintArea },
                 });
             } else if (coverageRatio > 0.95) {
                 findings.push({
-                    code: 'footprint.coverage_very_high',
-                    severity: 'flag',
-                    state: 'fail',
+                    code: 'footprint.coverage_very_high', severity: 'flag', state: 'fail',
                     message: `Footprint covers ${(coverageRatio * 100).toFixed(1)}% of the polygon — the polygon may be drawn too tightly around the building.`,
                     details: { coverage_ratio: coverageRatio },
                 });
@@ -1099,20 +1137,391 @@ router.post('/manual-footprint-check', verifyAdminRole, async (req, res) => {
         }
 
         res.json({
-            available: true,
-            polygon_area_m2: polygonArea ? Number(polygonArea.toFixed(2)) : null,
-            buildings_inside_count: buildingsInside,
+            available: obResult.available,
+            polygon_area_m2: polygonArea ? Number(Number(polygonArea).toFixed(2)) : null,
+            buildings_inside_count: totalBuildings,
             total_footprint_area_m2: Number(footprintArea.toFixed(2)),
             coverage_ratio: coverageRatio !== null ? Number(coverageRatio.toFixed(4)) : null,
             findings,
             listing_polygon: polygon_geojson ? (typeof polygon_geojson === 'string' ? JSON.parse(polygon_geojson) : polygon_geojson) : null,
             building_footprints: {
                 type: 'FeatureCollection',
-                features: r.building_features || [],
+                features: merged,
+            },
+            data_sources: {
+                open_buildings: { count: mergeStats.open_buildings + mergeStats.both, available: obResult.available },
+                osm: { count: mergeStats.osm_only + mergeStats.both, available: true },
+                confirmed_by_both: mergeStats.both,
             },
         });
     } catch (err) {
         console.error('[manual-footprint-check]', err.message);
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// ── POST /admin/manual-satellite-analysis ────────────────────────────────────
+// Runs Gemini Vision on the satellite image of raw coordinates. Gemini is the
+// LIVE GROUND TRUTH — what it sees on current satellite imagery is the primary
+// verification. Open Buildings (2023 snapshot) + OSM (live community-edited)
+// serve as corroborating reference datasets, not the source of truth.
+router.post('/manual-satellite-analysis', verifyAdminRole, async (req, res) => {
+    const { latitude, longitude, property_type, polygon_geojson } = req.body || {};
+    const lat = parseFloat(latitude);
+    const lng = parseFloat(longitude);
+    if (!lat || !lng || isNaN(lat) || isNaN(lng)) {
+        return res.status(400).json({ error: 'Valid latitude and longitude are required.' });
+    }
+
+    const googleKey = process.env.GOOGLE_MAPS_KEY || process.env.GOOGLE_CLOUD_API_KEY || process.env.GEMINI_API_KEY || '';
+    if (!googleKey) return res.status(503).json({ error: 'No Google API key configured for Maps Static API.' });
+
+    const geminiKey = process.env.GEMINI_API_KEY;
+    if (!geminiKey) return res.status(503).json({ error: 'GEMINI_API_KEY not configured.' });
+
+    try {
+        // Parse declared polygon if provided
+        let declaredPolygon = null;
+        let declaredPolygonWkt = null;
+        if (polygon_geojson) {
+            try {
+                const parsed = typeof polygon_geojson === 'string' ? JSON.parse(polygon_geojson) : polygon_geojson;
+                const geom = parsed.type === 'Feature' ? parsed.geometry : parsed;
+                if (geom?.type === 'Polygon' && Array.isArray(geom.coordinates?.[0])) {
+                    declaredPolygon = geom;
+                    declaredPolygonWkt = JSON.stringify(geom);
+                }
+            } catch {/* ignore malformed */ }
+        }
+
+        // 1. Fetch Open Buildings (PostGIS) + OSM Overpass buildings in parallel
+        const obPromise = (async () => {
+            try {
+                const sql = declaredPolygonWkt
+                    ? `SELECT ST_AsGeoJSON(bf.geom::geometry) AS geom, bf.confidence
+                       FROM building_footprints_abuja bf
+                       WHERE ST_Intersects(
+                           bf.geom,
+                           ST_GeogFromText('SRID=4326;' || ST_AsText(ST_GeomFromGeoJSON($1::text)))
+                       )
+                       ORDER BY bf.confidence DESC
+                       LIMIT 20`
+                    : `SELECT ST_AsGeoJSON(bf.geom::geometry) AS geom, bf.confidence
+                       FROM building_footprints_abuja bf
+                       WHERE ST_DWithin(
+                           bf.geom,
+                           ST_GeogFromText('SRID=4326;POINT(${lng} ${lat})'),
+                           40
+                       )
+                       ORDER BY bf.confidence DESC
+                       LIMIT 20`;
+                const { rows } = await pool.query(sql, declaredPolygonWkt ? [declaredPolygonWkt] : []);
+                return rows.map(r => ({ geom: JSON.parse(r.geom), confidence: Number(r.confidence) }));
+            } catch (e) {
+                console.warn('[manual-satellite-analysis] OB query failed (non-fatal):', e.message);
+                return [];
+            }
+        })();
+
+        const osmPromise = fetchOsmBuildings(lat, lng, 80);
+
+        const [obFootprints, osmFootprints] = await Promise.all([obPromise, osmPromise]);
+
+        // Merge and deduplicate
+        const { merged: allFootprints, stats: sourceStats } = mergeFootprints(obFootprints, osmFootprints);
+
+        // Helper: fetch and parse JSON from a URL (non-fatal)
+        async function fetchJson(url) {
+            return new Promise((resolve) => {
+                const request = https.get(url, (r) => {
+                    const chunks = [];
+                    r.on('data', c => chunks.push(c));
+                    r.on('end', () => {
+                        try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
+                        catch { resolve(null); }
+                    });
+                    r.on('error', () => resolve(null));
+                });
+                request.on('error', () => resolve(null));
+                request.setTimeout(10000, () => { request.destroy(); resolve(null); });
+            });
+        }
+
+        // 2. Build Static Maps URL with multi-source overlays
+        //    Orange = Open Buildings, Cyan = OSM-only, Green = Confirmed by both
+        //    Blue outline = declared plot boundary
+        //    Limit to 10 footprints total to keep URL under Google's ~8KB cap.
+        const obForOverlay = allFootprints.filter(f => f.properties?.source === 'open_buildings').slice(0, 5);
+        const osmForOverlay = allFootprints.filter(f => f.properties?.source === 'osm').slice(0, 3);
+        const bothForOverlay = allFootprints.filter(f => f.properties?.source === 'both').slice(0, 3);
+
+        const makePathParam = (features, color) => features.map(f => {
+            const coords = f.geometry?.coordinates?.[0] || [];
+            if (coords.length < 3) return null;
+            const points = coords.map(([x, y]) => `${y.toFixed(6)},${x.toFixed(6)}`).join('|');
+            return `path=color:${color}|weight:2|fillcolor:${color.slice(0, 7)}80|${points}`;
+        }).filter(Boolean);
+
+        const overlayPaths = [
+            ...makePathParam(obForOverlay, '0xf97316ff'),   // orange
+            ...makePathParam(osmForOverlay, '0x06b6d4ff'),  // cyan
+            ...makePathParam(bothForOverlay, '0x22c55eff'), // green
+        ];
+
+        let declaredPolygonPath = '';
+        if (declaredPolygon) {
+            const coords = declaredPolygon.coordinates[0] || [];
+            const points = coords.map(([x, y]) => `${y.toFixed(6)},${x.toFixed(6)}`).join('|');
+            declaredPolygonPath = `&path=color:0x2563ebff|weight:4|fillcolor:0x2563eb20|${points}`;
+        }
+
+        const staticUrlBase = `https://maps.googleapis.com/maps/api/staticmap?center=${lat},${lng}&zoom=18&size=640x640&maptype=satellite&key=${googleKey}`;
+        const staticUrl = `${staticUrlBase}${overlayPaths.length > 0 ? '&' + overlayPaths.join('&') : ''}${declaredPolygonPath}`;
+
+        // 3. Fetch satellite image + Street View in parallel
+        const streetViewUrl = `https://maps.googleapis.com/maps/api/streetview?size=640x400&location=${lat},${lng}&fov=90&pitch=10&key=${googleKey}`;
+        const streetViewMetaUrl = `https://maps.googleapis.com/maps/api/streetview/metadata?location=${lat},${lng}&key=${googleKey}`;
+
+        const [imageBuffer, streetViewBuffer, streetViewMeta] = await Promise.all([
+            new Promise((resolve, reject) => {
+                const request = https.get(staticUrl, (imgRes) => {
+                    const chunks = [];
+                    imgRes.on('data', c => chunks.push(c));
+                    imgRes.on('end', () => resolve(Buffer.concat(chunks)));
+                    imgRes.on('error', reject);
+                });
+                request.on('error', reject);
+                request.setTimeout(15000, () => { request.destroy(); reject(new Error('Static Maps timeout')); });
+            }),
+            new Promise((resolve) => {
+                const request = https.get(streetViewUrl, (r) => {
+                    const chunks = [];
+                    r.on('data', c => chunks.push(c));
+                    r.on('end', () => resolve(Buffer.concat(chunks)));
+                    r.on('error', () => resolve(null));
+                });
+                request.on('error', () => resolve(null));
+                request.setTimeout(10000, () => { request.destroy(); resolve(null); });
+            }),
+            fetchJson(streetViewMetaUrl).catch(() => null),
+        ]);
+
+        const base64Image = imageBuffer.toString('base64');
+        const streetViewAvailable = streetViewMeta?.status === 'OK';
+        const base64StreetView = (streetViewAvailable && streetViewBuffer)
+            ? streetViewBuffer.toString('base64')
+            : null;
+        const propType = property_type || 'property';
+        const propTypeLower = propType.toLowerCase();
+
+        // ── Property-type aware language ──────────────────────────────────────
+        function scopeNoun() {
+            if (['apartment', 'flat', 'studio', 'penthouse'].includes(propTypeLower)) return 'apartment building';
+            if (['land', 'plots', 'plot'].includes(propTypeLower)) return 'plot';
+            if (['commercial', 'office', 'shop', 'warehouse'].includes(propTypeLower)) return 'commercial property';
+            if (['villa', 'duplex', 'house', 'bungalow', 'terrace', 'detached', 'semi-detached'].includes(propTypeLower)) return 'house';
+            return 'property';
+        }
+        const noun = scopeNoun();
+
+        // ── Google Places location intelligence ───────────────────────────────
+        const [geocodeResp, placesResp] = await Promise.all([
+            fetchJson(`https://maps.googleapis.com/maps/api/geocode/json?latlng=${lat},${lng}&key=${googleKey}`),
+            fetchJson(`https://maps.googleapis.com/maps/api/place/nearbysearch/json?location=${lat},${lng}&radius=300&key=${googleKey}`),
+        ]);
+
+        const locationContext = {
+            formatted_address: null,
+            neighborhood: null,
+            district: null,
+            route: null,
+            nearby_landmarks: [],
+        };
+
+        if (geocodeResp?.results?.length > 0) {
+            locationContext.formatted_address = geocodeResp.results[0].formatted_address;
+            for (const result of geocodeResp.results) {
+                for (const comp of result.address_components || []) {
+                    if (comp.types.includes('neighborhood') && !locationContext.neighborhood) locationContext.neighborhood = comp.long_name;
+                    if ((comp.types.includes('sublocality') || comp.types.includes('sublocality_level_1')) && !locationContext.district) locationContext.district = comp.long_name;
+                    if (comp.types.includes('route') && !locationContext.route) locationContext.route = comp.long_name;
+                }
+            }
+        }
+        if (placesResp?.results?.length > 0) {
+            locationContext.nearby_landmarks = placesResp.results
+                .filter(p => !p.types?.includes('political'))
+                .slice(0, 8)
+                .map(p => ({ name: p.name, types: (p.types || []).slice(0, 2), vicinity: p.vicinity }));
+        }
+
+        // 4. Gemini Vision — live ground truth prompt
+        const genAI = new GoogleGenerativeAI(geminiKey);
+        const model = genAI.getGenerativeModel({ model: process.env.GEMINI_VISION_MODEL || 'gemini-2.5-flash' });
+
+        const totalOverlays = overlayPaths.length;
+        const hasDeclared = !!declaredPolygon;
+
+        const scopeInstruction = hasDeclared
+            ? `CRITICAL SCOPE: The BRIGHT BLUE OUTLINE in the image is the DECLARED BOUNDARY of the ${noun} for this listing. You must analyse ONLY what is INSIDE that blue boundary. Ignore everything outside it.`
+            : `No declared boundary was provided. Focus your analysis on the area within roughly 40m of the centre of the image only — not the wider neighbourhood.`;
+
+        // Multi-source overlay description
+        let overlayContext = '';
+        if (totalOverlays > 0) {
+            const parts = [];
+            if (obForOverlay.length > 0) parts.push(`${obForOverlay.length} ORANGE polygon(s) from Google Open Buildings (2023 historical snapshot)`);
+            if (osmForOverlay.length > 0) parts.push(`${osmForOverlay.length} CYAN polygon(s) from OpenStreetMap (community-edited, frequently updated)`);
+            if (bothForOverlay.length > 0) parts.push(`${bothForOverlay.length} GREEN polygon(s) confirmed by both datasets`);
+            overlayContext = `The image has building footprint overlays from multiple reference datasets: ${parts.join('; ')}. These are REFERENCE DATA — your visual analysis of the current satellite imagery is the PRIMARY verification method. Assess whether each overlay sits on a real building, is offset, or sits on open ground.`;
+        } else {
+            overlayContext = `No building footprint polygons are overlaid (none found in either reference dataset for this ${noun}). Your live satellite analysis is the sole verification source.`;
+        }
+
+        // ── Property-type-specific guidance ────────────────────────────────────
+        let typeGuidance = '';
+        if (['apartment', 'flat', 'studio', 'penthouse'].includes(propTypeLower)) {
+            typeGuidance = `IMPORTANT: This listing is for an INDIVIDUAL UNIT inside an apartment building, NOT the whole plot of land. The blue outline shows the apartment building's footprint. Expect ONE multi-storey building. "structures_visible" should typically be 1 (the apartment block itself).`;
+        } else if (['land', 'plots', 'plot'].includes(propTypeLower)) {
+            typeGuidance = `IMPORTANT: This listing is for VACANT LAND. The blue outline shows the plot boundary. You should NOT expect completed buildings inside. If you see permanent structures, that's a mismatch.`;
+        } else if (['commercial', 'office', 'shop', 'warehouse'].includes(propTypeLower)) {
+            typeGuidance = `IMPORTANT: This listing is a commercial property. Expect commercial-style structures (office blocks, retail, warehouses) — not residential dwellings.`;
+        } else if (['villa', 'duplex', 'house', 'bungalow', 'terrace', 'detached', 'semi-detached'].includes(propTypeLower)) {
+            typeGuidance = `IMPORTANT: This listing is a standalone house. Expect ONE (or a small cluster of related) residential structure(s) inside the blue boundary, typically with compound walls / private grounds.`;
+        }
+
+        // ── Location intelligence ─────────────────────────────────────────────
+        const locationSummary = [
+            locationContext.formatted_address ? `Address: ${locationContext.formatted_address}` : null,
+            locationContext.neighborhood ? `Neighbourhood: ${locationContext.neighborhood}` : null,
+            locationContext.district ? `District: ${locationContext.district}` : null,
+            locationContext.route ? `Street: ${locationContext.route}` : null,
+        ].filter(Boolean).join('\n');
+
+        const landmarksSummary = locationContext.nearby_landmarks.length > 0
+            ? `\nNearby landmarks (within 300m, from Google Places):\n` + locationContext.nearby_landmarks
+                .map(p => `  - ${p.name}${p.types?.length ? ` (${p.types.join(', ')})` : ''}${p.vicinity ? ` — ${p.vicinity}` : ''}`)
+                .join('\n')
+            : '';
+
+        const totalRefFootprints = allFootprints.length;
+
+        const prompt = `You are a senior satellite imagery analyst for Propabridge, Nigeria's verification-first real estate platform. Your visual analysis of the CURRENT satellite imagery is the PRIMARY verification method — you are the live ground truth.
+
+Listing type: ${propType}
+Coordinates: ${lat.toFixed(6)}, ${lng.toFixed(6)}
+${locationSummary || ''}${landmarksSummary}
+
+${typeGuidance}
+
+${scopeInstruction}
+
+${overlayContext}
+
+Use (a) the top-down satellite view, (b) the ground-level Street View photo if provided, and (c) the address/landmark context above to judge whether this location supports a genuine ${propType} listing.${streetViewAvailable ? ' The second image is a Google Street View photo taken near the property entrance — use it to verify building type, facade quality, road access, and street character.' : ''}
+
+Return ONLY valid JSON in this exact shape — all counts refer to ONLY what's inside the declared blue boundary:
+{
+  "structures_visible": <integer — buildings INSIDE the blue boundary, as seen on CURRENT satellite imagery>,
+  "footprints_overlaid": ${totalRefFootprints},
+  "footprints_correctly_aligned": <integer — reference footprints that match real buildings>,
+  "footprints_misaligned": <integer — reference footprints that are offset from actual buildings>,
+  "footprints_no_building": <integer — reference footprints on open ground with no building>,
+  "buildings_confirmed_live_only": <integer — buildings YOU can see on current satellite that have NO reference dataset overlay. These are structures confirmed by your live analysis.>,
+  "estimated_plot_size": "<small/medium/large/very large>",
+  "land_use": "<residential/commercial/mixed/industrial/vacant/under_construction>",
+  "construction_stage": "<completed/under_construction/foundation_only/vacant_land>",
+  "vegetation_coverage": "<none/sparse/moderate/dense>",
+  "road_access": "<direct/indirect/none>",
+  "road_quality": "<paved/unpaved/gated/none — from Street View if available, otherwise 'unknown'>",
+  "street_view_available": ${streetViewAvailable},
+  "street_view_observation": "<1–2 sentences describing what the Street View photo shows, or 'No Street View imagery available for this location' if not available>",
+  "neighbouring_density": "<low/medium/high — describes the area, not the boundary itself>",
+  "area_character": "<eg. 'upscale residential estate', 'mixed-use commercial strip', 'developing suburb', 'informal settlement' — based on imagery + landmarks>",
+  "location_supports_listing": "<yes/no/uncertain — does the address + landmarks + visible context support a \"${propType}\" listing here?>",
+  "anomalies": [<notable observations specific to inside the boundary>],
+  "property_type_match": "<match/mismatch/uncertain — does what's INSIDE the boundary match the declared \"${propType}\" type?>",
+  "dataset_accuracy": "<high/medium/low — how well do the reference overlays match reality at this location>",
+  "data_sources_summary": "<1 sentence summarising which data sources corroborate your findings>",
+  "confidence": <0.0–1.0>,
+  "ai_summary": "<4–5 sentences: (1) what's visible inside the boundary from current satellite imagery, (2) what Street View shows at ground level, (3) the area character based on address/landmarks, (4) how well the reference dataset overlays match reality, (5) whether the location supports a genuine ${propType} listing>"
+}`;
+
+        // Build the content parts
+        const contentParts = [
+            { inlineData: { data: base64Image, mimeType: 'image/png' } },
+        ];
+        if (base64StreetView) {
+            contentParts.push({ inlineData: { data: base64StreetView, mimeType: 'image/jpeg' } });
+        }
+        contentParts.push({ text: prompt });
+
+        const result = await model.generateContent(contentParts);
+
+        const raw = result.response.text().trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+        let analysis;
+        try { analysis = JSON.parse(raw); } catch {
+            return res.status(500).json({ error: 'Gemini returned non-JSON.', raw });
+        }
+
+        // 5. Derive findings — live ground truth framing
+        const findings = [];
+        if (analysis.property_type_match === 'mismatch') {
+            findings.push({ code: 'satellite.type_mismatch', severity: 'block', state: 'fail',
+                message: `Live satellite analysis does not match declared type "${propType}". ${analysis.ai_summary}` });
+        }
+        if (analysis.construction_stage === 'vacant_land' && !['land', 'plots', 'plot'].includes(propType.toLowerCase())) {
+            findings.push({ code: 'satellite.vacant_land', severity: 'block', state: 'fail',
+                message: `Live satellite shows vacant land but listing is declared as "${propType}".` });
+        }
+        if (analysis.construction_stage === 'foundation_only') {
+            findings.push({ code: 'satellite.foundation_only', severity: 'flag', state: 'fail',
+                message: 'Live satellite shows only foundation/slab — no completed structure visible.' });
+        }
+        // Reference dataset reconciliation findings
+        if (analysis.footprints_no_building > 0) {
+            findings.push({ code: 'satellite.dataset_phantom_buildings', severity: 'flag', state: 'fail',
+                message: `${analysis.footprints_no_building} reference dataset footprint(s) sit on open ground — outdated or low-confidence detections.` });
+        }
+        if (analysis.footprints_misaligned > 0) {
+            findings.push({ code: 'satellite.dataset_drift', severity: 'flag', state: 'fail',
+                message: `${analysis.footprints_misaligned} reference dataset footprint(s) appear offset from actual buildings — positional drift detected.` });
+        }
+        // Reframed: live-only buildings are a POSITIVE finding, not a dataset gap
+        if (analysis.buildings_confirmed_live_only > 0) {
+            findings.push({ code: 'satellite.live_confirmed_structures', severity: 'info', state: 'pass',
+                message: `${analysis.buildings_confirmed_live_only} structure(s) confirmed by live satellite analysis — not yet indexed in reference datasets. This is normal for recent construction.` });
+        }
+        if ((analysis.anomalies || []).length > 0) {
+            findings.push({ code: 'satellite.anomalies_detected', severity: 'flag', state: 'fail',
+                message: `AI flagged: ${analysis.anomalies.join('; ')}` });
+        }
+        if (analysis.structures_visible > 0 && analysis.property_type_match !== 'mismatch') {
+            const accNote = analysis.dataset_accuracy
+                ? ` Reference dataset accuracy at this location: ${analysis.dataset_accuracy}.`
+                : '';
+            findings.push({ code: 'satellite.structures_confirmed', severity: 'info', state: 'pass',
+                message: `Live satellite confirms ${analysis.structures_visible} structure(s) at this location, consistent with a "${propType}" listing.${accNote}` });
+        }
+
+        return res.json({
+            analysis,
+            findings,
+            overlay_count: totalRefFootprints,
+            location: locationContext,
+            street_view_available: streetViewAvailable,
+            street_view_url: streetViewAvailable
+                ? `https://maps.googleapis.com/maps/api/streetview?size=640x400&location=${lat},${lng}&fov=90&pitch=10&key=REDACTED`
+                : null,
+            data_sources: {
+                open_buildings: sourceStats.open_buildings + sourceStats.both,
+                osm: sourceStats.osm_only + sourceStats.both,
+                confirmed_by_both: sourceStats.both,
+                live_satellite_only: analysis.buildings_confirmed_live_only || 0,
+            },
+        });
+    } catch (err) {
+        console.error('[manual-satellite-analysis]', err.message);
         res.status(500).json({ error: err.message });
     }
 });

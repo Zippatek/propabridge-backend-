@@ -1,6 +1,8 @@
 const express = require('express');
 const router = express.Router();
 const { pool } = require('../config/database');
+const { resolveNeighborhoodCoverUrl } = require('../services/media/neighborhoodCover');
+const { listingCoverForNeighborhood } = require('../services/media/neighborhoodListingCover');
 
 const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
 
@@ -12,10 +14,15 @@ const verifyAdmin = (req, res, next) => {
     next();
 };
 
-function rowToNeighborhood(r) {
+async function rowToNeighborhood(r) {
+    const slug = r.slug || (r.name ? r.name.toLowerCase().replace(/[^a-z0-9]+/g, '-') : null);
+    let coverImage = resolveNeighborhoodCoverUrl(slug, r.name, r.city, r.cover_image);
+    const fromListing = await listingCoverForNeighborhood(r.name);
+    if (fromListing) coverImage = fromListing;
+
     return {
         id: r.id,
-        slug: r.slug || (r.name ? r.name.toLowerCase().replace(/[^a-z0-9]+/g, '-') : null),
+        slug,
         name: r.name,
         city: r.city,
         center: r.center,
@@ -26,7 +33,7 @@ function rowToNeighborhood(r) {
         population: r.population,
         demographics: r.demographics,
         reviews: r.reviews,
-        coverImage: r.cover_image,
+        coverImage,
         description: r.description,
     };
 }
@@ -46,9 +53,36 @@ router.get('/', async (req, res) => {
             `SELECT * FROM neighborhoods ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY name ASC LIMIT $${i}`,
             vals
         );
-        res.json({ success: true, neighborhoods: rows.map(rowToNeighborhood), total: rows.length });
+        const neighborhoods = await Promise.all(rows.map(rowToNeighborhood));
+        res.json({ success: true, neighborhoods, total: neighborhoods.length });
     } catch (err) {
         console.error('GET /neighborhoods error:', err.message);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+// GET /neighborhoods/:id/listings — properties in this neighborhood
+router.get('/:id/listings', async (req, res) => {
+    try {
+        const { id } = req.params;
+        const { getProperties } = require('../services/db');
+        const limit = Math.min(parseInt(req.query.limit, 10) || 50, 100);
+        const isUuid = /^[0-9a-f-]{36}$/i.test(id);
+        const { rows } = await pool.query(
+            isUuid
+                ? `SELECT name, slug FROM neighborhoods WHERE id = $1 LIMIT 1`
+                : `SELECT name, slug FROM neighborhoods WHERE slug = $1 OR LOWER(REPLACE(name, ' ', '-')) = LOWER($1) LIMIT 1`,
+            [id],
+        );
+        if (!rows.length) return res.status(404).json({ success: false, error: 'Neighborhood not found' });
+        const listings = await getProperties({
+            neighbourhood: rows[0].name,
+            neighborhood_slug: rows[0].slug || id,
+            limit,
+        });
+        res.json({ success: true, count: listings.length, data: listings });
+    } catch (err) {
+        console.error('GET /neighborhoods/:id/listings error:', err.message);
         res.status(500).json({ success: false, error: err.message });
     }
 });
@@ -65,7 +99,7 @@ router.get('/:id', async (req, res) => {
             [id]
         );
         if (!rows.length) return res.status(404).json({ success: false, error: 'Neighborhood not found' });
-        res.json({ success: true, data: rowToNeighborhood(rows[0]) });
+        res.json({ success: true, data: await rowToNeighborhood(rows[0]) });
     } catch (err) {
         res.status(500).json({ success: false, error: err.message });
     }
@@ -85,7 +119,7 @@ router.post('/', verifyAdmin, async (req, res) => {
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,
             [slug, name, city, center, safety_score, amenities, average_price, listing_count, population, demographics, reviews, cover_image, description]
         );
-        res.status(201).json({ success: true, data: rowToNeighborhood(rows[0]) });
+        res.status(201).json({ success: true, data: await rowToNeighborhood(rows[0]) });
     } catch (err) {
         if (err.code === '23505') return res.status(409).json({ success: false, error: 'Slug already exists' });
         res.status(500).json({ success: false, error: err.message });
@@ -110,7 +144,7 @@ router.patch('/:id', verifyAdmin, async (req, res) => {
             vals
         );
         if (!rows.length) return res.status(404).json({ success: false, error: 'Not found' });
-        res.json({ success: true, data: rowToNeighborhood(rows[0]) });
+        res.json({ success: true, data: await rowToNeighborhood(rows[0]) });
     } catch (err) {
         res.status(500).json({ success: false, error: err.message });
     }
