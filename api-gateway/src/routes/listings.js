@@ -12,6 +12,7 @@ const { parseSearchQuery } = require('../services/gemini');
 const vertex = require('../services/vertex');
 const { normalizeListingType } = require('../utils/normalizeListingType');
 const { normalizeImage } = require('../services/media/normalizeImage');
+const { assertCDN } = require('../services/media/validateImages');
 const { validateImages } = require('../services/media/validateImages');
 
 const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
@@ -78,7 +79,8 @@ router.post('/uploads/image', (req, res) => {
                 resumable: false,
                 public: true,
             });
-            const url = `https://storage.googleapis.com/${GCS_BUCKET}/${objectName}`;
+            const CDN_DOMAIN = process.env.CDN_DOMAIN || 'cdn.propabridge.com';
+            const url = `https://${CDN_DOMAIN}/${objectName}`;
             return res.status(201).json({ url, path: objectName });
         } catch (e) {
             console.error('[admin upload]', e.message);
@@ -304,15 +306,21 @@ router.post('/', async (req, res) => {
             const num = (v) => (v === undefined || v === null || v === '' ? null : Number(v));
             const str = (v) => (v === undefined || v === null || v === '' ? null : String(v));
             const rawImages = Array.isArray(b.images) ? b.images : [];
+            // 🔥 HARD CDN LOCK: Normalize all incoming images
+            const normalizedImages = await Promise.all(
+                rawImages.map(img => normalizeImage(typeof img === 'string' ? img : img.url))
+            );
             
-            // Phase 0: Freeze damage — block base64 uploads
-            // (Replaced by Phase 1: Full CDN Normalization)
-            const images = [];
-            for (const img of rawImages) {
-                const norm = await normalizeImage(img);
-                if (norm) images.push(norm);
+            let cover_url = b.cover_image_url || normalizedImages[0] || null;
+            if (cover_url) {
+                cover_url = await normalizeImage(cover_url);
             }
-            
+
+            // Final assertion gate
+            normalizedImages.forEach(assertCDN);
+            if (cover_url) assertCDN(cover_url);
+
+            const images = normalizedImages;
             const amenities = Array.isArray(b.amenities) ? b.amenities : [];
             const { rows } = await pool.query(
                 `INSERT INTO properties (
@@ -334,6 +342,7 @@ router.post('/', async (req, res) => {
                     units_available,
                     year_built,
                     plan_url, plan_file_name,
+                    video_url,
                     created_at, updated_at
                  ) VALUES (
                     $1, $2, $3, $4,
@@ -351,7 +360,7 @@ router.post('/', async (req, res) => {
                     $39, $40,
                     $41, $42, $43,
                     $44, $45, $46, $47,
-                    $48, $49, $50, $51,
+                    $48, $49, $50, $51, $52, $53,
                     NOW(), NOW()
                  ) RETURNING *`,
                 [
@@ -406,6 +415,7 @@ router.post('/', async (req, res) => {
                     b.year_built != null ? parseInt(b.year_built, 10) : null,
                     b.plan_url || null,
                     b.plan_file_name || null,
+                    b.video_url || null,
                 ]
             );
             const created = rows[0];
@@ -558,6 +568,7 @@ const ADMIN_PATCH_FIELDS = [
     'units_available',
     'year_built',
     'plan_url', 'plan_file_name',
+    'video_url',
 ];
 // JSONB columns — must be JSON.stringify'd and cast with ::jsonb so node-postgres
 // doesn't serialise JS arrays as PostgreSQL array literals {…} which JSONB rejects.
@@ -566,6 +577,12 @@ const ADMIN_PATCH_TEXT_ARRAY_FIELDS = new Set(['search_keywords', 'title_documen
 
 router.patch('/:id', requireAdmin, async (req, res) => {
     const b = req.body || {};
+
+    // URL protocol validation for video_url
+    if (b.video_url && !b.video_url.startsWith('http')) {
+        return res.status(400).json({ success: false, error: 'Invalid video URL. Must start with http or https.' });
+    }
+
     const sets = [];
     const values = [];
     let i = 1;

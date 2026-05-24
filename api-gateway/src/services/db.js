@@ -143,9 +143,18 @@ async function syncPropertyMedia(client, propertyId, newUrls) {
     );
     const currentUrls = currentRows.map(r => r.url);
     
+    // 🔥 HARD CDN LOCK: Normalize and Assert before any DB operation
+    const { normalizeImage } = require('./media/normalizeImage');
+    const { assertCDN } = require('./media/validateImages');
+    
+    const normalizedUrls = await Promise.all(
+        newUrls.map(url => normalizeImage(url))
+    );
+    normalizedUrls.forEach(assertCDN);
+
     // 2. Identify changes
-    const urlsToInsert = newUrls.filter(url => !currentUrls.includes(url));
-    const urlsToDelete = currentUrls.filter(url => !newUrls.includes(url));
+    const urlsToInsert = normalizedUrls.filter(url => !currentUrls.includes(url));
+    const urlsToDelete = currentUrls.filter(url => !normalizedUrls.includes(url));
     
     // 3. Delete removed
     if (urlsToDelete.length > 0) {
@@ -158,8 +167,8 @@ async function syncPropertyMedia(client, propertyId, newUrls) {
     // 4. Insert new
     for (let i = 0; i < urlsToInsert.length; i++) {
         const url = urlsToInsert[i];
-        // Position is calculated based on its index in the newUrls array
-        const position = newUrls.indexOf(url);
+        // Position is calculated based on its index in the normalizedUrls array
+        const position = normalizedUrls.indexOf(url);
         await client.query(
             'INSERT INTO property_media (property_id, url, position) VALUES ($1, $2, $3)',
             [propertyId, url, position]
@@ -461,6 +470,7 @@ function mapPropertyRow(row, media = null) {
             cover_image_url: row.cover_image_url,
             images,
         }),
+        video_url: row.video_url || null,
     };
 }
 
@@ -647,7 +657,7 @@ async function updateProperty(propertyId, updates) {
         const allowedFields = [
             'title', 'overview', 'description', 'price', 'property_type', 'bedrooms', 'bathrooms',
             'neighborhood', 'city', 'address', 'status', 'featured', 'fraud_score', 'fraud_flags',
-            'amenities', 'verification_status'
+            'amenities', 'verification_status', 'video_url'
         ];
 
         let cleanImages = null;
