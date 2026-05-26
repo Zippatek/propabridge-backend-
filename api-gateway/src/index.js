@@ -60,6 +60,9 @@ const limiter = rateLimit({
 });
 app.use(limiter);
 
+// Healthcheck endpoint (Bypasses logging)
+app.use('/health', healthRoutes);
+
 // Request Logger
 app.use((req, res, next) => {
   logger.info(`${req.method} ${req.path}`, {
@@ -72,7 +75,6 @@ app.use((req, res, next) => {
 });
 
 // Routes
-app.use('/health', healthRoutes);
 
 app.use('/auth', require('./routes/auth'));
 app.use('/ai', require('./routes/ai'));
