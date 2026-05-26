@@ -147,9 +147,9 @@ async function syncPropertyMedia(client, propertyId, newUrls) {
     const { normalizeImage } = require('./media/normalizeImage');
     const { assertCDN } = require('./media/validateImages');
     
-    const normalizedUrls = await Promise.all(
+    const normalizedUrls = (await Promise.all(
         newUrls.map(url => normalizeImage(url))
-    );
+    )).filter(Boolean);
     normalizedUrls.forEach(assertCDN);
 
     // 2. Identify changes
@@ -176,9 +176,9 @@ async function syncPropertyMedia(client, propertyId, newUrls) {
     }
     
     // 5. Update positions for existing ones if they moved
-    const urlsToKeep = newUrls.filter(url => currentUrls.includes(url));
+    const urlsToKeep = normalizedUrls.filter(url => currentUrls.includes(url));
     for (const url of urlsToKeep) {
-        const position = newUrls.indexOf(url);
+        const position = normalizedUrls.indexOf(url);
         await client.query(
             'UPDATE property_media SET position = $1 WHERE property_id = $2 AND url = $3',
             [position, propertyId, url]

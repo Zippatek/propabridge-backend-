@@ -36,7 +36,25 @@ function validateImages(input) {
         }
     }
 }
+/**
+ * Asserts that a given URL is a valid absolute HTTPS URL matching the public CDN domain.
+ * @param {string} url
+ * @throws {Error}
+ */
+function assertCDN(url) {
+    if (typeof url !== 'string' || !url.startsWith('https://')) {
+        throw new Error(`Invalid image URL: ${url}`);
+    }
+    const allowed =
+        url.startsWith(`${GCS_PUBLIC_BASE}/`) ||
+        url.startsWith('https://storage.googleapis.com/') ||
+        url.startsWith(`https://${CDN_DOMAIN}/`);
+    if (!allowed) {
+        throw new Error(`Non-public media URL: ${url}`);
+    }
+}
 
 module.exports = {
-    validateImages
+    validateImages,
+    assertCDN
 };
