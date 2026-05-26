@@ -5,6 +5,7 @@
 
 const { Storage } = require('@google-cloud/storage');
 const { v4: uuidv4 } = require('uuid');
+const sharp = require('sharp');
 
 // Use the same credential logic as firebase.js to ensure we can connect in the sandbox/prod
 const storageConfig = {
@@ -36,12 +37,28 @@ const { gcsPublicUrl, cdnPublicUrl } = require('./publicMediaUrl');
  * @returns {Promise<string>} - Public absolute URL
  */
 async function uploadToCDN(buffer, contentType = 'image/jpeg', objectPrefix = 'properties/') {
-    const ext = (contentType.split('/')[1] || 'jpeg').replace('jpeg', 'jpg');
+    let uploadBuffer = buffer;
+    let uploadContentType = contentType;
+
+    // Automatically compress and normalize images to WebP
+    if (contentType && contentType.startsWith('image/')) {
+        try {
+            uploadBuffer = await sharp(buffer)
+                .rotate() // Auto-orient based on EXIF data
+                .webp({ quality: 80 }) // Compress to WebP at 80% quality
+                .toBuffer();
+            uploadContentType = 'image/webp';
+        } catch (err) {
+            console.error('[media-compress] sharp compression failed, uploading raw:', err.message);
+        }
+    }
+
+    const ext = (uploadContentType.split('/')[1] || 'webp').replace('jpeg', 'jpg');
     const fileName = `${objectPrefix.replace(/\/?$/, '/')}${uuidv4()}.${ext === 'jpg' ? 'jpg' : ext}`;
     const file = bucket.file(fileName);
 
-    await file.save(buffer, {
-        metadata: { contentType },
+    await file.save(uploadBuffer, {
+        metadata: { contentType: uploadContentType },
         resumable: false,
         public: true,
     });
