@@ -58,7 +58,10 @@ async function uploadToCDN(buffer, contentType = 'image/jpeg', objectPrefix = 'p
     const file = bucket.file(fileName);
 
     await file.save(uploadBuffer, {
-        metadata: { contentType: uploadContentType },
+        metadata: { 
+            contentType: uploadContentType,
+            cacheControl: 'public, max-age=31536000, immutable'
+        },
         resumable: false,
         public: true,
     });
