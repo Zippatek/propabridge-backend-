@@ -563,7 +563,10 @@ async function getProperties(filters = {}) {
     const limit = filters.limit || 50;
 
     const query = `
-        SELECT * FROM properties
+        SELECT *,
+            (SELECT lv.trust_score      FROM listing_verifications lv WHERE lv.listing_id = properties.id::text) AS trust_score,
+            (SELECT lv.trust_score_band FROM listing_verifications lv WHERE lv.listing_id = properties.id::text) AS trust_score_band
+        FROM properties
         ${whereClause}
         ORDER BY featured DESC, COALESCE(sort_order, 0) DESC, updated_at DESC
         LIMIT ${limit}
@@ -577,7 +580,10 @@ async function getProperties(filters = {}) {
 
 async function getProperty(propertyId) {
     const result = await pool.query(
-        `SELECT * FROM properties WHERE details->>'external_property_id' = $1 OR id::text = $1 OR slug = $1`,
+        `SELECT *,
+            (SELECT lv.trust_score      FROM listing_verifications lv WHERE lv.listing_id = properties.id::text) AS trust_score,
+            (SELECT lv.trust_score_band FROM listing_verifications lv WHERE lv.listing_id = properties.id::text) AS trust_score_band
+        FROM properties WHERE details->>'external_property_id' = $1 OR id::text = $1 OR slug = $1`,
         [propertyId]
     );
     if (!result.rows[0]) return null;
