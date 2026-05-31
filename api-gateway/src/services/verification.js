@@ -713,10 +713,332 @@ async function runOpenBuildingsCheck(client, verificationId) {
     };
 }
 
+/**
+ * runSatelliteVisionCheck(client, verificationId)
+ *
+ * The persisted, listing-attached version of the admin "manual-satellite-analysis"
+ * sandbox. Pulls the listing's coordinates / polygon / type from the DB, runs the
+ * Gemini dual-image (satellite + Street View) reconciliation against the Open
+ * Buildings footprints, and writes the result as section-10 findings + §10 audit
+ * fields. Best-effort: returns a status object instead of throwing when keys or
+ * geometry are missing.
+ */
+async function runSatelliteVisionCheck(client, verificationId) {
+    const https = require('https');
+    const googleKey = process.env.GOOGLE_MAPS_KEY || process.env.GOOGLE_CLOUD_API_KEY || '';
+    const geminiKey = process.env.GEMINI_API_KEY || '';
+    if (!googleKey || !geminiKey) {
+        return { status: 'unavailable', note: 'GOOGLE_MAPS_KEY / GEMINI_API_KEY not configured' };
+    }
+
+    // 1. Geometry + type from the verification/listing record.
+    const { rows: vr } = await client.query(
+        `SELECT lv.id,
+                ST_AsGeoJSON(lv.plot_polygon::geometry)::text AS polygon_geojson,
+                ST_Y(lv.centroid::geometry) AS centroid_lat,
+                ST_X(lv.centroid::geometry) AS centroid_lng,
+                p.polygon_geojson AS raw_polygon_geojson,
+                p.latitude, p.longitude, p.property_type
+         FROM listing_verifications lv
+         LEFT JOIN properties p ON p.id::text = lv.listing_id::text
+         WHERE lv.id = $1`,
+        [verificationId]
+    );
+    if (vr.length === 0) return { status: 'not_found' };
+    const v = vr[0];
+
+    const lat = v.latitude != null ? Number(v.latitude) : (v.centroid_lat != null ? Number(v.centroid_lat) : null);
+    const lng = v.longitude != null ? Number(v.longitude) : (v.centroid_lng != null ? Number(v.centroid_lng) : null);
+    if (lat == null || lng == null || isNaN(lat) || isNaN(lng)) {
+        return { status: 'no_geometry', note: 'No coordinates or centroid available' };
+    }
+
+    // Parse declared polygon for scoping.
+    let declaredPolygon = null;
+    const rawPoly = v.polygon_geojson || v.raw_polygon_geojson;
+    if (rawPoly) {
+        try {
+            const parsed = typeof rawPoly === 'string' ? JSON.parse(rawPoly) : rawPoly;
+            const geom = parsed.type === 'Feature' ? parsed.geometry : parsed;
+            if (geom?.type === 'Polygon' && Array.isArray(geom.coordinates?.[0])) declaredPolygon = geom;
+        } catch { /* ignore */ }
+    }
+
+    // 2. Footprints scoped to polygon (or 40m radius fallback).
+    let footprints = [];
+    try {
+        const sql = declaredPolygon
+            ? `SELECT ST_AsGeoJSON(bf.geom::geometry) AS geom, bf.confidence
+               FROM building_footprints_abuja bf
+               WHERE ST_Intersects(bf.geom, ST_GeogFromText('SRID=4326;' || ST_AsText(ST_GeomFromGeoJSON($1::text))))
+               ORDER BY bf.confidence DESC LIMIT 20`
+            : `SELECT ST_AsGeoJSON(bf.geom::geometry) AS geom, bf.confidence
+               FROM building_footprints_abuja bf
+               WHERE ST_DWithin(bf.geom, ST_GeogFromText('SRID=4326;POINT(${lng} ${lat})'), 40)
+               ORDER BY bf.confidence DESC LIMIT 20`;
+        const { rows } = await client.query(sql, declaredPolygon ? [JSON.stringify(declaredPolygon)] : []);
+        footprints = rows.map(r => ({ geom: JSON.parse(r.geom), confidence: Number(r.confidence) }));
+    } catch (e) {
+        // dataset not loaded — proceed with imagery-only analysis
+    }
+
+    // 3. Static Maps URL with footprint + declared-boundary overlays.
+    const footprintPaths = footprints.slice(0, 10).map(fp => {
+        const pts = (fp.geom.coordinates[0] || []).map(([x, y]) => `${y.toFixed(6)},${x.toFixed(6)}`).join('|');
+        return `path=color:0xf97316ff|weight:2|fillcolor:0xf9731680|${pts}`;
+    });
+    let declaredPath = '';
+    if (declaredPolygon) {
+        const pts = (declaredPolygon.coordinates[0] || []).map(([x, y]) => `${y.toFixed(6)},${x.toFixed(6)}`).join('|');
+        declaredPath = `&path=color:0x2563ebff|weight:4|fillcolor:0x2563eb20|${pts}`;
+    }
+    const staticUrl =
+        `https://maps.googleapis.com/maps/api/staticmap?center=${lat},${lng}&zoom=18&size=640x640&maptype=satellite&key=${googleKey}` +
+        `${footprintPaths.length ? '&' + footprintPaths.join('&') : ''}${declaredPath}`;
+    const streetViewUrl = `https://maps.googleapis.com/maps/api/streetview?size=640x400&location=${lat},${lng}&fov=90&pitch=10&key=${googleKey}`;
+    const streetViewMetaUrl = `https://maps.googleapis.com/maps/api/streetview/metadata?location=${lat},${lng}&key=${googleKey}`;
+
+    const getBuf = (url) => new Promise((resolve) => {
+        https.get(url, (r) => { const c = []; r.on('data', d => c.push(d)); r.on('end', () => resolve(Buffer.concat(c))); r.on('error', () => resolve(null)); }).on('error', () => resolve(null));
+    });
+    const getJson = (url) => new Promise((resolve) => {
+        https.get(url, (r) => { const c = []; r.on('data', d => c.push(d)); r.on('end', () => { try { resolve(JSON.parse(Buffer.concat(c).toString('utf8'))); } catch { resolve(null); } }); r.on('error', () => resolve(null)); }).on('error', () => resolve(null));
+    });
+
+    const [satBuf, svBuf, svMeta] = await Promise.all([getBuf(staticUrl), getBuf(streetViewUrl), getJson(streetViewMetaUrl)]);
+    if (!satBuf) return { status: 'error', note: 'satellite image fetch failed' };
+    const svAvailable = svMeta?.status === 'OK';
+
+    const propType = (v.property_type || 'property');
+    const ptl = propType.toLowerCase();
+    const isLand = ['land', 'plots', 'plot'].includes(ptl);
+
+    // 4. Gemini reconciliation.
+    const { GoogleGenerativeAI } = require('@google/generative-ai');
+    const genAI = new GoogleGenerativeAI(geminiKey);
+    const model = genAI.getGenerativeModel({ model: process.env.GEMINI_VISION_MODEL || 'gemini-2.5-flash' });
+
+    const scopeLine = declaredPolygon
+        ? 'The BRIGHT BLUE OUTLINE is the DECLARED BOUNDARY for this listing. Analyse ONLY what is inside it.'
+        : 'No declared boundary provided — analyse only within ~40m of the image centre.';
+    const overlayLine = footprintPaths.length
+        ? `${footprints.length} ORANGE polygon(s) are building footprints from our reference dataset. Reconcile each against the live imagery.`
+        : 'No footprint polygons overlaid.';
+
+    const prompt = `You are a satellite + street imagery analyst verifying a "${propType}" listing in Abuja, Nigeria at ${lat.toFixed(6)},${lng.toFixed(6)}.
+${scopeLine}
+${overlayLine}
+${svAvailable ? 'A second image is a ground-level Google Street View — use it to verify building type, facade and road quality.' : 'No Street View imagery available.'}
+Return ONLY valid JSON:
+{
+  "structures_visible": <int inside boundary>,
+  "footprints_overlaid": ${footprints.length},
+  "footprints_correctly_aligned": <int>,
+  "footprints_misaligned": <int>,
+  "footprints_no_building": <int>,
+  "buildings_confirmed_live": <int real buildings visible inside boundary, regardless of dataset>,
+  "construction_stage": "<completed/under_construction/foundation_only/vacant_land>",
+  "road_quality": "<paved/unpaved/gated/none/unknown>",
+  "street_view_available": ${svAvailable},
+  "anomalies": [<short strings>],
+  "property_type_match": "<match/mismatch/uncertain>",
+  "dataset_accuracy": "<high/medium/low>",
+  "confidence": <0.0-1.0>,
+  "ai_summary": "<3-4 sentences>"
+}`;
+
+    const parts = [{ inlineData: { data: satBuf.toString('base64'), mimeType: 'image/png' } }];
+    if (svAvailable && svBuf) parts.push({ inlineData: { data: svBuf.toString('base64'), mimeType: 'image/jpeg' } });
+    parts.push({ text: prompt });
+
+    let analysis;
+    try {
+        const result = await model.generateContent(parts);
+        const raw = result.response.text().trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+        analysis = JSON.parse(raw);
+    } catch (e) {
+        return { status: 'error', note: `Gemini failed: ${e.message}` };
+    }
+
+    // 5. Derive findings.
+    const toWrite = [];
+    if (analysis.property_type_match === 'mismatch') {
+        toWrite.push({ code: 'satellite.type_mismatch', severity: 'block',
+            message: `Imagery does not match declared type "${propType}". ${analysis.ai_summary || ''}`.trim() });
+    }
+    if (analysis.construction_stage === 'vacant_land' && !isLand) {
+        toWrite.push({ code: 'satellite.vacant_land', severity: 'block',
+            message: `Imagery shows vacant land but listing is declared as "${propType}".` });
+    }
+    if (analysis.construction_stage === 'foundation_only') {
+        toWrite.push({ code: 'satellite.foundation_only', severity: 'flag',
+            message: 'Imagery shows only foundation/slab — no completed structure visible.' });
+    }
+    if (Number(analysis.footprints_no_building) > 0) {
+        toWrite.push({ code: 'satellite.dataset_phantom_buildings', severity: 'flag',
+            message: `${analysis.footprints_no_building} overlaid footprint(s) sit on open ground — likely outdated/low-confidence dataset entries.` });
+    }
+    if (Number(analysis.footprints_misaligned) > 0) {
+        toWrite.push({ code: 'satellite.dataset_drift', severity: 'flag',
+            message: `${analysis.footprints_misaligned} overlaid footprint(s) appear offset from actual buildings.` });
+    }
+    if (Array.isArray(analysis.anomalies) && analysis.anomalies.length > 0) {
+        toWrite.push({ code: 'satellite.anomalies_detected', severity: 'flag',
+            message: `AI flagged: ${analysis.anomalies.join('; ')}` });
+    }
+    if (Number(analysis.structures_visible) > 0 && analysis.property_type_match !== 'mismatch') {
+        toWrite.push({ code: 'satellite.structures_confirmed', severity: 'info',
+            message: `AI confirms ${analysis.structures_visible} structure(s) on live imagery, consistent with a "${propType}" listing.` });
+    }
+
+    // Replace prior open satellite findings (re-runs replace, not append).
+    await client.query(
+        `DELETE FROM verification_findings WHERE verification_id = $1 AND code LIKE 'satellite.%' AND state = 'open'`,
+        [verificationId]
+    );
+    for (const f of toWrite) {
+        await client.query(
+            `INSERT INTO verification_findings (verification_id, section, code, severity, message, payload)
+             VALUES ($1, 10, $2, $3, $4, $5)`,
+            [verificationId, f.code, f.severity, f.message, JSON.stringify(analysis)]
+        );
+    }
+
+    // 6. §10 audit fields.
+    await client.query(
+        `UPDATE listing_verifications
+         SET model_confidence       = $1,
+             roof_present           = $2,
+             geospatial_anomalies   = $3,
+             updated_at             = NOW()
+         WHERE id = $4`,
+        [
+            analysis.confidence != null ? Number(analysis.confidence) : null,
+            ['completed', 'under_construction'].includes(analysis.construction_stage) ? true
+                : (analysis.construction_stage === 'vacant_land' ? false : null),
+            Array.isArray(analysis.anomalies) ? analysis.anomalies.slice(0, 20) : [],
+            verificationId,
+        ]
+    );
+
+    return { status: 'complete', analysis, findings_written: toWrite.length, street_view_available: svAvailable };
+}
+
+/**
+ * computeTrustScore(client, verificationId)
+ *
+ * Rolls every persisted finding + the coverage of automated checks into a
+ * single 0–100 number that buyers, Propa, and the admin queue all key off.
+ *
+ * Philosophy:
+ *   • Detection ≠ decision. This does not flip verification_status — it just
+ *     quantifies trust so a human (or the buyer) can reason about it.
+ *   • Transparency builds trust: the breakdown explains exactly why the number
+ *     is what it is, finding by finding.
+ *   • A score is only meaningful if checks actually ran. If the geospatial /
+ *     footprint family never ran (no polygon, dataset not loaded), the score is
+ *     capped and banded 'provisional' — we don't pretend to vouch for what we
+ *     never looked at.
+ *
+ * Scoring:
+ *   base 100, minus penalties from findings by severity × state:
+ *     open block   −35   waived block   −12
+ *     open flag    −10   waived flag    −4
+ *     open info      0   resolved/ack     0
+ *   floored at 0, ceil 100.
+ *
+ * Bands: provisional (coverage gap) · high ≥80 · medium ≥55 · low <55
+ */
+const TRUST_PENALTIES = {
+    open:         { block: 35, flag: 10, info: 0 },
+    waived:       { block: 12, flag: 4,  info: 0 },
+    acknowledged: { block: 0,  flag: 0,  info: 0 },
+    resolved:     { block: 0,  flag: 0,  info: 0 },
+};
+
+async function computeTrustScore(client, verificationId) {
+    const { rows: vr } = await client.query(
+        `SELECT id, detected_built_footprint_sqm, imagery_source, model_confidence,
+                title_file_no, title_type, asking_price_ngn
+         FROM listing_verifications WHERE id = $1`,
+        [verificationId]
+    );
+    if (vr.length === 0) return null;
+    const v = vr[0];
+
+    const { rows: findings } = await client.query(
+        `SELECT code, severity, state FROM verification_findings WHERE verification_id = $1`,
+        [verificationId]
+    );
+
+    // 1. Penalty accumulation.
+    let score = 100;
+    const penalties = [];
+    for (const f of findings) {
+        const byState = TRUST_PENALTIES[f.state] || TRUST_PENALTIES.open;
+        const points = byState[f.severity] || 0;
+        if (points > 0) {
+            score -= points;
+            penalties.push({ code: f.code, severity: f.severity, state: f.state, points: -points });
+        }
+    }
+
+    // 2. Coverage — which automated check families actually ran.
+    const coverage = {
+        anomaly: !!(v.title_file_no || v.asking_price_ngn),     // anomaly checks had data to chew on
+        geospatial: v.detected_built_footprint_sqm != null || !!v.imagery_source,
+        satellite: v.model_confidence != null && Number(v.model_confidence) > 0,
+    };
+
+    // 3. Provisional cap — never vouch beyond what we measured.
+    let capped = false;
+    let cap_reason = null;
+    if (!coverage.geospatial && !coverage.satellite) {
+        if (score > 75) { score = 75; capped = true; cap_reason = 'no_geospatial_or_satellite_check'; }
+    } else if (!coverage.geospatial || !coverage.satellite) {
+        if (score > 88) { score = 88; capped = true; cap_reason = 'partial_automated_coverage'; }
+    }
+
+    score = Math.max(0, Math.min(100, Math.round(score)));
+
+    let band;
+    if (capped && !coverage.geospatial && !coverage.satellite) band = 'provisional';
+    else if (score >= 80) band = 'high';
+    else if (score >= 55) band = 'medium';
+    else band = 'low';
+
+    const breakdown = {
+        base: 100,
+        penalties,
+        coverage,
+        capped,
+        cap_reason,
+        finding_counts: {
+            open_block: findings.filter((f) => f.state === 'open' && f.severity === 'block').length,
+            open_flag: findings.filter((f) => f.state === 'open' && f.severity === 'flag').length,
+            total: findings.length,
+        },
+        computed_at: new Date().toISOString(),
+    };
+
+    await client.query(
+        `UPDATE listing_verifications
+         SET trust_score = $1, trust_score_band = $2,
+             trust_score_breakdown = $3, trust_score_computed_at = NOW(),
+             updated_at = NOW()
+         WHERE id = $4`,
+        [score, band, JSON.stringify(breakdown), verificationId]
+    );
+
+    return { trust_score: score, trust_score_band: band, breakdown };
+}
+
 module.exports = {
     createSubmission,
     runAnomalyChecks,
     runGeospatialCheck,
     runOpenBuildingsCheck,
+    runSatelliteVisionCheck,
     ensureVerificationRow,
+    computeTrustScore,
 };

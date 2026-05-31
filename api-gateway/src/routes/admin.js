@@ -337,6 +337,8 @@ router.get('/verifications', verifyAdminRole, async (req, res) => {
                 lv.plot_number,
                 lv.title_file_no,
                 lv.asking_price_ngn,
+                lv.trust_score,
+                lv.trust_score_band,
                 COUNT(vf.id) FILTER (WHERE vf.state = 'open' AND vf.severity = 'block') AS open_blocks,
                 COUNT(vf.id) FILTER (WHERE vf.state = 'open' AND vf.severity = 'flag')  AS open_flags
              FROM properties l
@@ -416,8 +418,9 @@ router.post('/verifications/:listingId/geospatial-recheck', verifyAdminRole, asy
             return res.status(404).json({ error: 'Property not found' });
         }
         const result = await verification.runGeospatialCheck(client, verificationId);
+        const trust = await verification.computeTrustScore(client, verificationId);
         await client.query('COMMIT');
-        res.json(result);
+        res.json({ ...result, trust });
     } catch (err) {
         await client.query('ROLLBACK');
         res.status(500).json({ error: err.message });
@@ -456,8 +459,20 @@ router.post('/verifications/:listingId/recheck', verifyAdminRole, async (req, re
             console.warn('[recheck] Open Buildings check failed (non-fatal):', e.message);
         }
 
+        // Satellite + Street View vision (Gemini). Best-effort — persists its own
+        // findings + §10 fields. A failure here must not abort the recheck.
+        let satelliteResult = null;
+        try {
+            satelliteResult = await verification.runSatelliteVisionCheck(client, verificationId);
+        } catch (e) {
+            console.warn('[recheck] Satellite vision check failed (non-fatal):', e.message);
+        }
+
+        // Roll everything up into the composite trust score.
+        const trust = await verification.computeTrustScore(client, verificationId);
+
         await client.query('COMMIT');
-        res.json({ findings, footprint_check: footprintResult });
+        res.json({ findings, footprint_check: footprintResult, satellite_check: satelliteResult, trust });
     } catch (err) {
         await client.query('ROLLBACK');
         res.status(500).json({ error: err.message });
@@ -485,7 +500,14 @@ router.patch('/findings/:findingId', verifyAdminRole, async (req, res) => {
             [state, note || null, req.params.findingId]
         );
         if (rows.length === 0) return res.status(404).json({ error: 'Finding not found' });
-        res.json(rows[0]);
+        // Resolving/waiving a finding changes the trust math — recompute.
+        let trust = null;
+        try {
+            trust = await verification.computeTrustScore(pool, rows[0].verification_id);
+        } catch (e) {
+            console.warn('[findings] trust recompute failed (non-fatal):', e.message);
+        }
+        res.json({ ...rows[0], trust });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -550,8 +572,10 @@ router.post('/verifications/:listingId/decision', verifyAdminRole, async (req, r
             [decision, listingId]
         );
 
+        const trust = await verification.computeTrustScore(client, verificationId);
+
         await client.query('COMMIT');
-        res.json({ listing: lrows[0] });
+        res.json({ listing: lrows[0], trust });
     } catch (err) {
         await client.query('ROLLBACK');
         res.status(500).json({ error: err.message });
