@@ -14,6 +14,7 @@ const { normalizeListingType } = require('../utils/normalizeListingType');
 const { normalizeImage } = require('../services/media/normalizeImage');
 const { assertCDN } = require('../services/media/validateImages');
 const { validateImages } = require('../services/media/validateImages');
+const { evaluateListing } = require('../services/fraud');
 
 const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
 
@@ -441,6 +442,13 @@ router.post('/', async (req, res) => {
             return res.status(404).json({ success: false, error: 'User record not found' });
         }
         const ownerId = userRows[0].id;
+        
+        // Evaluate fraud risk
+        const fraudCheck = await evaluateListing(ownerId, b);
+        const fraud_score = fraudCheck.fraud_score || 0;
+        const fraud_flags = fraudCheck.flags || [];
+        const isHighRisk = fraudCheck.risk_level === 'high' || fraud_score > 0.8;
+
         const { createProperty } = require('../services/db');
         const newProperty = await createProperty({
             title, description, price, property_type, bedrooms, bathrooms,
@@ -449,12 +457,17 @@ router.post('/', async (req, res) => {
             address: (b.location && b.location.address) || null,
             owner_id: ownerId,
             agency_id: b.agency_id || null,
-            status: 'pending_review',
-            fraud_score: 0,
-            fraud_flags: [],
+            status: isHighRisk ? 'flagged_fraud' : 'pending_review',
+            fraud_score,
+            fraud_flags,
             images: b.images || [],
             amenities: b.amenities || [],
         });
+        
+        if (isHighRisk) {
+            console.warn(`[Fraud Service] Listing ${newProperty.property_id} flagged for high risk:`, fraud_flags);
+        }
+
         return res.status(201).json({ success: true, listing: newProperty });
     } catch (error) {
         console.error('POST /listings error:', error.message);
