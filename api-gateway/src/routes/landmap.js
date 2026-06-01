@@ -123,6 +123,27 @@ router.get('/listings/:id/plots', async (req, res) => {
     }
 });
 
+// GET /landmap/plots/:id — single plot (read-only) + parent listing context.
+router.get('/plots/:id', async (req, res) => {
+    try {
+        const { rows } = await pool.query(
+            `SELECT pl.*, pr.title AS listing_title, pr.slug AS listing_slug
+               FROM plots pl
+               LEFT JOIN properties pr ON pr.id::text = pl.listing_id
+              WHERE pl.id = $1 LIMIT 1`,
+            [req.params.id]
+        );
+        if (rows.length === 0) return res.status(404).json({ error: 'Plot not found' });
+        const r = rows[0];
+        res.json({
+            plot: publicPlot(r),
+            listing: { id: r.listing_id, title: r.listing_title, slug: r.listing_slug },
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
 // ─────────────────────────────────────────────────────────────────────────────
 // ADMIN — Plot Studio CRUD
 // ─────────────────────────────────────────────────────────────────────────────
@@ -331,6 +352,30 @@ router.post('/reservations', requireAdmin, async (req, res) => {
               WHERE id = $1`,
             [b.plot_id, String(b.user_id)]
         );
+
+        // Build an installment schedule: deposit (due now) then equal monthly
+        // payments for the remaining balance.
+        if (plan === 'installments') {
+            const remaining = total - deposit;
+            const months = installments - 1;
+            const per = months > 0 ? Math.round(remaining / months) : 0;
+            await client.query(
+                `INSERT INTO payment_schedule (reservation_id, seq, due_date, amount, status)
+                 VALUES ($1, 1, CURRENT_DATE, $2, 'due')`,
+                [reservation.id, deposit]
+            );
+            let allocated = 0;
+            for (let m = 1; m <= months; m++) {
+                // Last installment absorbs rounding remainder.
+                const amt = m === months ? (remaining - allocated) : per;
+                allocated += per;
+                await client.query(
+                    `INSERT INTO payment_schedule (reservation_id, seq, due_date, amount, status)
+                     VALUES ($1, $2, CURRENT_DATE + ($3 || ' months')::interval, $4, 'due')`,
+                    [reservation.id, m + 1, String(m), amt]
+                );
+            }
+        }
 
         // Initialize Paystack for the deposit.
         const reference = `pb_${reservation.id.slice(0, 8)}_${Date.now()}`;
