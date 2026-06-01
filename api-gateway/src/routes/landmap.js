@@ -65,7 +65,7 @@ async function geomMetrics(client, geojson) {
             ST_Y(ST_Centroid(g.geom::geometry)) AS lat,
             ST_X(ST_Centroid(g.geom::geometry)) AS lng,
             ST_Area(g.geom)                      AS area
-         FROM (SELECT ST_GeogFromGeoJSON($1) AS geom) g`,
+         FROM (SELECT ST_GeomFromGeoJSON($1)::geography AS geom) g`,
         [JSON.stringify(geojson)]
     );
     return rows[0] || {};
@@ -178,7 +178,7 @@ router.post('/listings/:id/plots/bulk', requireAdmin, async (req, res) => {
                     (listing_id, plot_number, label, geom, geojson,
                      centroid_lat, centroid_lng, area_sqm, price, dimensions_text,
                      is_corner, premium, sort_order)
-                 VALUES ($1,$2,$3, ST_GeogFromGeoJSON($4), $5, $6,$7,$8,$9,$10,$11,$12,$13)
+                 VALUES ($1,$2,$3, ST_GeomFromGeoJSON($4)::geography, $5, $6,$7,$8,$9,$10,$11,$12,$13)
                  ON CONFLICT (listing_id, plot_number)
                  DO UPDATE SET
                     label = EXCLUDED.label,

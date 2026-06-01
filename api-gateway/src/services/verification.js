@@ -230,8 +230,8 @@ async function createSubmission(client, { listingId, agencyId, userId, body }) {
         try {
             await client.query(
                 `UPDATE listing_verifications
-                 SET plot_polygon = ST_GeogFromGeoJSON($1::text),
-                     centroid     = ST_Centroid(ST_GeogFromGeoJSON($1::text)::geometry)::geography
+                 SET plot_polygon = ST_GeomFromGeoJSON($1::text)::geography,
+                     centroid     = ST_Centroid(ST_GeomFromGeoJSON($1::text))::geography
                  WHERE id = $2`,
                 [JSON.stringify(body.plot_polygon_geojson), verification.id]
             );
