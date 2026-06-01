@@ -124,4 +124,32 @@ router.post('/followup', async (req, res) => {
     }
 });
 
+/**
+ * @swagger
+ * /ai/generate-listing:
+ *   post:
+ *     tags: [AI Agent]
+ *     summary: Generate a property description using AI and location intelligence
+ */
+router.post('/generate-listing', async (req, res) => {
+    try {
+        const { propertyData, lat, lng } = req.body;
+        if (!propertyData) {
+            return res.status(400).json({ error: 'Property data is required' });
+        }
+
+        const mapsService = require('../services/maps');
+        let locationIntelligence = null;
+        let addressFallback = propertyData.neighborhood ? `${propertyData.neighborhood}, ${propertyData.city || 'Abuja'}, Nigeria` : null;
+        
+        locationIntelligence = await mapsService.getLocationIntelligence(lat, lng, addressFallback);
+
+        const description = await gemini.generateListingDescription({ propertyData, locationIntelligence });
+        res.json({ description, locationIntelligence });
+    } catch (err) {
+        console.error('[Generate Listing Error]', err);
+        res.status(500).json({ error: err.message });
+    }
+});
+
 module.exports = router;

@@ -1168,4 +1168,26 @@ router.patch('/admin/commissions/:id', verifyAdminRole, async (req, res) => {
     }
 });
 
+router.post('/ai/generate-listing', verifyAgencyToken, async (req, res) => {
+    try {
+        const { propertyData, lat, lng } = req.body;
+        if (!propertyData) {
+            return res.status(400).json({ error: 'Property data is required' });
+        }
+
+        const mapsService = require('../services/maps');
+        const gemini = require('../services/gemini');
+        
+        let locationIntelligence = null;
+        let addressFallback = propertyData.neighborhood ? `${propertyData.neighborhood}, ${propertyData.city || 'Abuja'}, Nigeria` : null;
+        locationIntelligence = await mapsService.getLocationIntelligence(lat, lng, addressFallback);
+
+        const description = await gemini.generateListingDescription({ propertyData, locationIntelligence });
+        res.json({ description, locationIntelligence });
+    } catch (err) {
+        console.error('[Agency Generate Listing Error]', err);
+        res.status(500).json({ error: err.message });
+    }
+});
+
 module.exports = router;
