@@ -1,7 +1,7 @@
 /**
  * URLs safe to return to the admin dashboard (must match dashboard CSP img-src).
  */
-const { toPublicMediaUrl } = require('./publicMediaUrl');
+const { toPublicMediaUrl, CDN_DOMAIN, gcsPublicUrl } = require('./publicMediaUrl');
 
 const EXACT_HOSTS = new Set(['storage.googleapis.com', 'cdn.propabridge.com']);
 
@@ -30,8 +30,18 @@ function isCspLoadableUrl(url) {
  * Drops legacy Unsplash / Framer / placeholder URLs that break the admin UI.
  */
 function toCspSafePublicUrl(url) {
-    const resolved = toPublicMediaUrl(url);
-    if (!resolved || !isCspLoadableUrl(resolved)) return null;
+    let resolved = toPublicMediaUrl(url);
+    if (!resolved) return null;
+    try {
+        const host = new URL(resolved).hostname.toLowerCase();
+        if (host === CDN_DOMAIN) {
+            const path = new URL(resolved).pathname.replace(/^\/+/, '');
+            if (path) resolved = gcsPublicUrl(path);
+        }
+    } catch {
+        /* keep resolved */
+    }
+    if (!isCspLoadableUrl(resolved)) return null;
     return resolved;
 }
 
