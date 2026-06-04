@@ -364,9 +364,10 @@ router.get('/listings', verifyAdminRole, async (req, res) => {
             params.slice(0, -2)
         );
 
+        const { toCspSafePublicUrl } = require('../services/media/cspSafeMediaUrl');
         const items = rows.map((row) => ({
             ...row,
-            cover_image_url: toPublicMediaUrl(row.cover_image_url) || row.cover_image_url,
+            cover_image_url: toCspSafePublicUrl(row.cover_image_url) || null,
         }));
 
         res.json({ items, total: parseInt(countRows[0].count) });

@@ -13,6 +13,7 @@ const {
     resolveCoverImageUrl,
     applyGalleryAndCover,
 } = require('./media/publicMediaUrl');
+const { filterCspSafeUrls, toCspSafePublicUrl } = require('./media/cspSafeMediaUrl');
 
 // Taxonomy cache to avoid repeated joins and provide failure isolation
 const taxonomyCache = {
@@ -90,8 +91,14 @@ async function resolvePropertyMedia(properties) {
     });
 
     for (const p of list) {
-        p.images = toPublicMediaUrls(map[p.id] || []);
+        let urls = filterCspSafeUrls(map[p.id] || []);
+        if (urls.length === 0 && Array.isArray(p.images)) {
+            urls = filterCspSafeUrls(p.images);
+        }
+        p.images = urls;
         applyGalleryAndCover(p);
+        p.images = filterCspSafeUrls(p.images);
+        p.cover_image_url = toCspSafePublicUrl(p.cover_image_url) || null;
     }
 
     assertValidImages(list);
