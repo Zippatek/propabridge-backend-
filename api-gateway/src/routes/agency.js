@@ -318,8 +318,9 @@ router.post('/listings', verifyAgencyToken, async (req, res) => {
             `INSERT INTO properties (
                 agency_id, title, listing_type, price, address, neighborhood, city,
                 bedrooms, bathrooms, overview, amenities,
+                developer_id,
                 status, verification_status, created_at, updated_at
-             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'pending','submitted',NOW(),NOW())
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'pending','submitted',NOW(),NOW())
              RETURNING *`,
             [
                 req.agency.agency_id,
@@ -333,6 +334,7 @@ router.post('/listings', verifyAgencyToken, async (req, res) => {
                 b.bathrooms != null ? String(b.bathrooms) : null,
                 b.description || null,
                 JSON.stringify(b.amenities || []),
+                b.developer_id || null,
             ]
         );
         const listing = listingRows[0];
@@ -378,7 +380,7 @@ router.post('/listings', verifyAgencyToken, async (req, res) => {
 const COSMETIC_FIELDS = new Set(['description', 'images', 'amenities', 'status']);
 const LISTING_FIELDS = [
     'title', 'price', 'location', 'description', 'status',
-    'bedrooms', 'bathrooms', 'images', 'amenities',
+    'bedrooms', 'bathrooms', 'images', 'amenities', 'developer_id',
 ];
 const VERIFICATION_FIELDS = [
     'address_line', 'city', 'lga_or_area_council', 'cadastral_zone', 'plot_number',

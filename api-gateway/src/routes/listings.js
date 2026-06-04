@@ -348,6 +348,7 @@ router.post('/', async (req, res) => {
                     year_built,
                     plan_url, plan_file_name,
                     video_url,
+                    developer_id,
                     created_at, updated_at
                  ) VALUES (
                     $1, $2, $3, $4,
@@ -365,7 +366,7 @@ router.post('/', async (req, res) => {
                     $39, $40,
                     $41, $42, $43,
                     $44, $45, $46, $47,
-                    $48, $49, $50, $51, $52, $53,
+                    $48, $49, $50, $51, $52, $53, $54,
                     NOW(), NOW()
                  ) RETURNING *`,
                 [
@@ -421,6 +422,7 @@ router.post('/', async (req, res) => {
                     b.plan_url || null,
                     b.plan_file_name || null,
                     b.video_url || null,
+                    b.developer_id || null,
                 ]
             );
             const created = rows[0];
@@ -586,6 +588,7 @@ const ADMIN_PATCH_FIELDS = [
     'year_built',
     'plan_url', 'plan_file_name',
     'video_url',
+    'developer_id',
 ];
 // JSONB columns — must be JSON.stringify'd and cast with ::jsonb so node-postgres
 // doesn't serialise JS arrays as PostgreSQL array literals {…} which JSONB rejects.

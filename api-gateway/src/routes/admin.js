@@ -39,6 +39,15 @@ const verifyAdminRole = (req, res, next) => {
     next();
 };
 
+function slugifyDeveloperName(name) {
+    return String(name || '')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 120) || 'developer';
+}
+
 /** Upcoming / all appointments (agency + consumer scheduler rows), soonest first. */
 router.get('/appointments', verifyAdminRole, async (req, res) => {
     try {
@@ -204,6 +213,95 @@ router.patch('/fraud-alerts/:alertId', verifyAdminRole, async (req, res) => {
 // Listings management (canonical: `properties`)
 // ─────────────────────────────────────────────────────────────────────────────
 
+// GET /admin/developers — catalog for listing assignment
+router.get('/developers', verifyAdminRole, async (req, res) => {
+    try {
+        const q = req.query.q ? `%${String(req.query.q).trim()}%` : null;
+        const limit = Math.min(parseInt(req.query.limit, 10) || 200, 500);
+        const params = [];
+        let where = '';
+        if (q) {
+            where = 'WHERE d.name ILIKE $1';
+            params.push(q);
+        }
+        params.push(limit);
+        const { rows } = await pool.query(
+            `SELECT d.id::text AS id, d.name, d.slug, d.created_at, d.updated_at
+             FROM developers d
+             ${where}
+             ORDER BY d.name ASC
+             LIMIT $${params.length}`,
+            params
+        );
+        res.json({ items: rows });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.post('/developers', verifyAdminRole, async (req, res) => {
+    const name = req.body && req.body.name ? String(req.body.name).trim() : '';
+    if (!name) return res.status(400).json({ error: 'name is required' });
+    const slug = slugifyDeveloperName(name);
+    try {
+        const existing = await pool.query(
+            `SELECT id::text AS id, name, slug, created_at, updated_at
+             FROM developers WHERE LOWER(name) = LOWER($1) LIMIT 1`,
+            [name]
+        );
+        if (existing.rows[0]) return res.status(200).json(existing.rows[0]);
+
+        const { rows } = await pool.query(
+            `INSERT INTO developers (name, slug, created_at, updated_at)
+             VALUES ($1, $2, NOW(), NOW())
+             RETURNING id::text AS id, name, slug, created_at, updated_at`,
+            [name, slug]
+        );
+        res.status(201).json(rows[0]);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.patch('/developers/:id', verifyAdminRole, async (req, res) => {
+    const name = req.body && req.body.name ? String(req.body.name).trim() : '';
+    if (!name) return res.status(400).json({ error: 'name is required' });
+    try {
+        const { rows } = await pool.query(
+            `UPDATE developers SET name = $1, slug = $2, updated_at = NOW()
+             WHERE id::text = $3
+             RETURNING id::text AS id, name, slug, created_at, updated_at`,
+            [name, slugifyDeveloperName(name), req.params.id]
+        );
+        if (rows.length === 0) return res.status(404).json({ error: 'Developer not found' });
+        res.json(rows[0]);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// GET /admin/listings/developer-report — all properties with developer (for PDF export)
+router.get('/listings/developer-report', verifyAdminRole, async (req, res) => {
+    try {
+        const { rows } = await pool.query(
+            `SELECT
+                l.id::text AS id,
+                l.title,
+                l.city,
+                l.verification_status,
+                d.id::text AS developer_id,
+                d.name AS developer_name
+             FROM properties l
+             LEFT JOIN developers d ON d.id = l.developer_id
+             WHERE l.deleted_at IS NULL
+             ORDER BY COALESCE(d.name, ''), l.title ASC NULLS LAST`
+        );
+        res.json({ items: rows, total: rows.length, generated_at: new Date().toISOString() });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
 // GET /admin/listings — paginated list with optional search
 router.get('/listings', verifyAdminRole, async (req, res) => {
     try {
@@ -246,12 +344,15 @@ router.get('/listings', verifyAdminRole, async (req, res) => {
                 l.verification_status,
                 l.year_built,
                 l.units_available,
+                l.developer_id::text AS developer_id,
+                d.name AS developer_name,
                 l.created_at,
                 l.updated_at,
                 a.name AS agency_name,
                 a.id   AS agency_id
              FROM properties l
              LEFT JOIN agencies a ON a.id = l.agency_id
+             LEFT JOIN developers d ON d.id = l.developer_id
              ${where}
              ORDER BY l.created_at DESC
              LIMIT $${idx} OFFSET $${idx + 1}`,

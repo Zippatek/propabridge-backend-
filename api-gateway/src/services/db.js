@@ -580,10 +580,13 @@ async function getProperties(filters = {}) {
 
 async function getProperty(propertyId) {
     const result = await pool.query(
-        `SELECT *,
-            (SELECT lv.trust_score      FROM listing_verifications lv WHERE lv.listing_id = properties.id::text) AS trust_score,
-            (SELECT lv.trust_score_band FROM listing_verifications lv WHERE lv.listing_id = properties.id::text) AS trust_score_band
-        FROM properties WHERE details->>'external_property_id' = $1 OR id::text = $1 OR slug = $1`,
+        `SELECT p.*,
+            d.name AS developer_name,
+            (SELECT lv.trust_score      FROM listing_verifications lv WHERE lv.listing_id = p.id::text) AS trust_score,
+            (SELECT lv.trust_score_band FROM listing_verifications lv WHERE lv.listing_id = p.id::text) AS trust_score_band
+        FROM properties p
+        LEFT JOIN developers d ON d.id = p.developer_id
+        WHERE p.details->>'external_property_id' = $1 OR p.id::text = $1 OR p.slug = $1`,
         [propertyId]
     );
     if (!result.rows[0]) return null;
