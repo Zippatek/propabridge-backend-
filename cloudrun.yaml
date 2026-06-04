@@ -58,6 +58,10 @@ spec:
           value: REPLACE_WITH_SECRET
         - name: GOOGLE_MAPS_KEY
           value: REPLACE_WITH_SECRET
+        - name: GOOGLE_SHEETS_SPREADSHEET_ID
+          value: "1Y2w6zKxtZ-rTQnVEkM0wsaZ58VRomn3l1DRwnGNw6RQ"
+        - name: GOOGLE_SHEETS_TAB_NAME
+          value: Sheet1
         startupProbe:
           failureThreshold: 1
           periodSeconds: 240

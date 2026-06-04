@@ -60,6 +60,20 @@ function assertValidImages(properties) {
     }
 }
 
+/** Coerce property id for property_media joins (admin routes use id::text). */
+function normalizePropertyId(id) {
+    if (id == null) return null;
+    if (typeof id === 'string' && /^\d+$/.test(id)) return parseInt(id, 10);
+    if (typeof id === 'number' && Number.isFinite(id)) return id;
+    return id;
+}
+
+function mediaUrlsFromMap(map, propertyId) {
+    const key = normalizePropertyId(propertyId);
+    if (key == null) return [];
+    return map[key] || map[propertyId] || [];
+}
+
 /**
  * PHASE 3 — SINGLE MEDIA RESOLVER
  * Batch-resolves media for properties and attaches them to the images key.
@@ -71,8 +85,9 @@ async function resolvePropertyMedia(properties) {
     const list = isArray ? properties : [properties];
     if (list.length === 0) return properties;
 
-    const ids = list.map(p => p.id);
-    
+    const ids = list.map((p) => normalizePropertyId(p.id)).filter((id) => id != null);
+    if (ids.length === 0) return properties;
+
     // Fetch from property_media (source of truth)
     const { rows } = await pool.query(
         `SELECT property_id, url FROM property_media 
@@ -91,7 +106,7 @@ async function resolvePropertyMedia(properties) {
     });
 
     for (const p of list) {
-        let urls = filterCspSafeUrls(map[p.id] || []);
+        let urls = filterCspSafeUrls(mediaUrlsFromMap(map, p.id));
         if (urls.length === 0 && Array.isArray(p.images)) {
             urls = filterCspSafeUrls(p.images);
         }

@@ -99,9 +99,18 @@ PROPA_FORCE_MIGRATIONS=1 npm run db:migrate
 
 ### 2. Deploy the api-gateway
 
-Standard cloudbuild flow — no env-var changes needed. The agency module reuses:
+Standard cloudbuild flow. The agency module reuses:
 - `DB_*` for Postgres
 - `ADMIN_BACKEND_TOKEN` for the admin-only endpoints (`x-admin-token`)
+
+**Google Sheets export (admin listings):**
+
+- Enable **Google Sheets API** in the GCP project.
+- Share the [Property listings spreadsheet](https://docs.google.com/spreadsheets/d/1Y2w6zKxtZ-rTQnVEkM0wsaZ58VRomn3l1DRwnGNw6RQ/edit) with the Cloud Run service account (or local `GOOGLE_APPLICATION_CREDENTIALS` email) as **Editor**.
+- Optional env (defaults are set in `cloudrun.yaml`):
+  - `GOOGLE_SHEETS_SPREADSHEET_ID=1Y2w6zKxtZ-rTQnVEkM0wsaZ58VRomn3l1DRwnGNw6RQ`
+  - `GOOGLE_SHEETS_TAB_NAME=Sheet1`
+- Dashboard: **Sync to Google Sheet** calls `POST /admin/listings/sync-sheet` (replaces the old PDF export).
 
 ```bash
 gcloud builds submit --config cloudbuild.yaml

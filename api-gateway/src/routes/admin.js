@@ -280,23 +280,122 @@ router.patch('/developers/:id', verifyAdminRole, async (req, res) => {
     }
 });
 
-// GET /admin/listings/developer-report — all properties with developer (for PDF export)
-router.get('/listings/developer-report', verifyAdminRole, async (req, res) => {
+const { syncListingsToSheet } = require('../services/googleSheets');
+
+/** Active listings only; optional search/status filters. */
+function buildAdminListingsWhere({ q, status, duplicatesOnly }) {
+    const conditions = ['l.deleted_at IS NULL'];
+    const params = [];
+    let idx = 1;
+
+    if (q) {
+        conditions.push(`(l.title ILIKE $${idx} OR l.city ILIKE $${idx})`);
+        params.push(q);
+        idx++;
+    }
+    if (status) {
+        conditions.push(`l.verification_status = $${idx}`);
+        params.push(status);
+        idx++;
+    }
+    if (duplicatesOnly === 'true' || duplicatesOnly === '1') {
+        conditions.push(`l.slug IS NOT NULL AND (
+            SELECT COUNT(*)::int FROM properties dup
+            WHERE dup.deleted_at IS NULL AND dup.slug = l.slug
+        ) > 1`);
+    }
+
+    return { where: `WHERE ${conditions.join(' AND ')}`, params, nextIdx: idx };
+}
+
+const ADMIN_LISTING_SELECT = `
+    l.id::text AS id,
+    l.title,
+    l.slug,
+    l.city,
+    l.neighborhood,
+    l.listing_type,
+    l.property_type,
+    l.bedrooms,
+    l.bathrooms,
+    l.size_sqm,
+    l.price,
+    l.previous_price,
+    l.cover_image_url,
+    l.featured,
+    l.verification_status,
+    l.year_built,
+    l.units_available,
+    l.developer_id::text AS developer_id,
+    d.name AS developer_name,
+    l.created_at,
+    l.updated_at,
+    a.name AS agency_name,
+    a.id   AS agency_id,
+    (l.slug IS NOT NULL AND (
+        SELECT COUNT(*)::int FROM properties dup
+        WHERE dup.deleted_at IS NULL AND dup.slug = l.slug
+    ) > 1) AS duplicate_slug`;
+
+async function fetchAllAdminListingsForExport() {
+    const { rows } = await pool.query(
+        `SELECT ${ADMIN_LISTING_SELECT}
+         FROM properties l
+         LEFT JOIN agencies a ON a.id = l.agency_id
+         LEFT JOIN developers d ON d.id = l.developer_id
+         WHERE l.deleted_at IS NULL
+         ORDER BY COALESCE(d.name, ''), l.title ASC NULLS LAST`,
+    );
+    return rows;
+}
+
+async function adminListingsStatusBreakdown() {
+    const { rows } = await pool.query(
+        `SELECT verification_status, COUNT(*)::int AS count
+         FROM properties l
+         WHERE l.deleted_at IS NULL
+         GROUP BY verification_status
+         ORDER BY verification_status`,
+    );
+    return rows;
+}
+
+// POST /admin/listings/sync-sheet — rewrite Property listings Google Sheet from DB
+router.post('/listings/sync-sheet', verifyAdminRole, async (req, res) => {
+    try {
+        const rows = await fetchAllAdminListingsForExport();
+        if (rows.length === 0) {
+            return res.status(400).json({ error: 'No active listings to export.' });
+        }
+        const sheet = await syncListingsToSheet(rows);
+        res.json({
+            ok: true,
+            generated_at: new Date().toISOString(),
+            total: rows.length,
+            duplicate_slug_count: rows.filter((r) => r.duplicate_slug).length,
+            ...sheet,
+        });
+    } catch (err) {
+        console.error('[admin POST /listings/sync-sheet]', err.message);
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// GET /admin/listings/duplicate-slugs — slug groups with more than one active row
+router.get('/listings/duplicate-slugs', verifyAdminRole, async (req, res) => {
     try {
         const { rows } = await pool.query(
-            `SELECT
-                l.id::text AS id,
-                l.title,
-                l.city,
-                l.verification_status,
-                d.id::text AS developer_id,
-                d.name AS developer_name
+            `SELECT l.slug,
+                    COUNT(*)::int AS count,
+                    array_agg(l.id::text ORDER BY l.created_at DESC) AS ids,
+                    array_agg(l.title ORDER BY l.created_at DESC) AS titles
              FROM properties l
-             LEFT JOIN developers d ON d.id = l.developer_id
-             WHERE l.deleted_at IS NULL
-             ORDER BY COALESCE(d.name, ''), l.title ASC NULLS LAST`
+             WHERE l.deleted_at IS NULL AND l.slug IS NOT NULL AND TRIM(l.slug) <> ''
+             GROUP BY l.slug
+             HAVING COUNT(*) > 1
+             ORDER BY COUNT(*) DESC, l.slug`,
         );
-        res.json({ items: rows, total: rows.length, generated_at: new Date().toISOString() });
+        res.json({ items: rows, total: rows.length });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -305,72 +404,44 @@ router.get('/listings/developer-report', verifyAdminRole, async (req, res) => {
 // GET /admin/listings — paginated list with optional search
 router.get('/listings', verifyAdminRole, async (req, res) => {
     try {
-        const limit  = Math.min(parseInt(req.query.limit)  || 50, 200);
-        const offset = parseInt(req.query.offset) || 0;
+        const limit  = Math.min(parseInt(req.query.limit, 10)  || 50, 500);
+        const offset = parseInt(req.query.offset, 10) || 0;
         const q      = req.query.q ? `%${req.query.q}%` : null;
-        const status = req.query.status || null; // verified | submitted | rejected | draft
+        const status = req.query.status || null;
+        const duplicatesOnly = req.query.duplicates_only;
 
-        const conditions = [];
-        const params     = [];
-        let   idx        = 1;
-
-        if (q) {
-            conditions.push(`(l.title ILIKE $${idx} OR l.city ILIKE $${idx})`);
-            params.push(q); idx++;
-        }
-        if (status) {
-            conditions.push(`l.verification_status = $${idx}`);
-            params.push(status); idx++;
-        }
-
-        const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
-        params.push(limit, offset);
+        const { where, params, nextIdx: idx } = buildAdminListingsWhere({ q, status, duplicatesOnly });
+        const queryParams = [...params, limit, offset];
 
         const { rows } = await pool.query(
-            `SELECT
-                l.id::text AS id,
-                l.title,
-                l.slug,
-                l.city,
-                l.listing_type,
-                l.property_type,
-                l.bedrooms,
-                l.bathrooms,
-                l.size_sqm,
-                l.price,
-                l.previous_price,
-                l.cover_image_url,
-                l.featured,
-                l.verification_status,
-                l.year_built,
-                l.units_available,
-                l.developer_id::text AS developer_id,
-                d.name AS developer_name,
-                l.created_at,
-                l.updated_at,
-                a.name AS agency_name,
-                a.id   AS agency_id
+            `SELECT ${ADMIN_LISTING_SELECT}
              FROM properties l
              LEFT JOIN agencies a ON a.id = l.agency_id
              LEFT JOIN developers d ON d.id = l.developer_id
              ${where}
              ORDER BY l.created_at DESC
              LIMIT $${idx} OFFSET $${idx + 1}`,
-            params
+            queryParams,
         );
 
         const { rows: countRows } = await pool.query(
-            `SELECT COUNT(*) FROM properties l ${where}`,
-            params.slice(0, -2)
+            `SELECT COUNT(*)::int AS count FROM properties l ${where}`,
+            params,
         );
 
-        const { toCspSafePublicUrl } = require('../services/media/cspSafeMediaUrl');
-        const items = rows.map((row) => ({
-            ...row,
-            cover_image_url: toCspSafePublicUrl(row.cover_image_url) || null,
-        }));
+        const { resolvePropertyMedia } = require('../services/db');
+        const items = await resolvePropertyMedia(
+            rows.map((row) => ({ ...row, images: [] })),
+        );
 
-        res.json({ items, total: parseInt(countRows[0].count) });
+        const status_breakdown = await adminListingsStatusBreakdown();
+
+        res.json({
+            items,
+            total: countRows[0]?.count ?? 0,
+            status_breakdown,
+            duplicate_slug_count: items.filter((r) => r.duplicate_slug).length,
+        });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
