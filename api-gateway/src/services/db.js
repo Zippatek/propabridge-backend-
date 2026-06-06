@@ -865,6 +865,78 @@ async function saveSubscription(email) {
     return result.rows[0];
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// CONTACT MESSAGES (FEEDBACK INBOX)
+// ─────────────────────────────────────────────────────────────────────────────
+
+async function saveContactMessage(msg) {
+    const result = await pool.query(
+        `INSERT INTO contact_messages (id, name, phone, email, message, status, source, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW())
+         RETURNING *`,
+        [
+            msg.id,
+            msg.name,
+            msg.phone || null,
+            msg.email,
+            msg.message,
+            msg.status || 'unread',
+            msg.source || 'contact_form'
+        ]
+    );
+    return result.rows[0];
+}
+
+async function getContactMessages(filters = {}) {
+    const conditions = [];
+    const values = [];
+    let idx = 1;
+
+    if (filters.status && filters.status !== 'all') {
+        conditions.push(`status = $${idx++}`);
+        values.push(filters.status);
+    }
+
+    if (filters.search) {
+        const term = `%${filters.search.toLowerCase()}%`;
+        conditions.push(`(LOWER(name) LIKE $${idx} OR LOWER(email) LIKE $${idx} OR LOWER(phone) LIKE $${idx})`);
+        values.push(term);
+        idx++;
+    }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const limit = parseInt(filters.limit) || 100;
+
+    const query = `
+        SELECT * FROM contact_messages
+        ${whereClause}
+        ORDER BY created_at DESC
+        LIMIT ${limit}
+    `;
+
+    const result = await pool.query(query, values);
+    return result.rows;
+}
+
+async function getContactMessage(id) {
+    const result = await pool.query(
+        `SELECT * FROM contact_messages WHERE id = $1`,
+        [id]
+    );
+    return result.rows[0] || null;
+}
+
+async function updateContactMessageStatus(id, status) {
+    const result = await pool.query(
+        `UPDATE contact_messages
+         SET status = $1, updated_at = NOW()
+         WHERE id = $2
+         RETURNING *`,
+        [status, id]
+    );
+    return result.rows[0];
+}
+
 async function getPropertyFilters() {
     // Refresh cache if empty or older than 5 minutes (lazy loading)
     if (taxonomyCache.list.length === 0 || (Date.now() - taxonomyCache.lastUpdated > 300000)) {
@@ -888,6 +960,8 @@ module.exports = {
     saveAppointment, getAppointmentById, getAppointments, updateAppointment, checkAppointmentConflict,
     // Subscriptions
     saveSubscription,
+    // Contact Messages
+    saveContactMessage, getContactMessages, getContactMessage, updateContactMessageStatus,
     // Filters
     getPropertyFilters,
 };
