@@ -79,6 +79,55 @@ function formatListingInsertError(err) {
     return err.message || 'Could not save listing';
 }
 
+function formatNairaAmount(amount) {
+    const n = typeof amount === 'number' ? amount : parseFloat(String(amount).replace(/[^\d.-]/g, ''));
+    if (!Number.isFinite(n) || n <= 0) return null;
+    return `₦${n.toLocaleString('en-NG', { maximumFractionDigits: 0 })}`;
+}
+
+/** Public-site label stored in properties.details.price_label */
+function buildListingPriceLabel(price, unit, listingType) {
+    const formatted = formatNairaAmount(price);
+    if (!formatted) return null;
+    const u = unit || 'total';
+    if (u === 'per_sqm') return `${formatted} per sqm`;
+    if (u === 'per_year' || (u === 'total' && listingType === 'rent')) return `${formatted}/year`;
+    return formatted;
+}
+
+function pricingDetailsPatch(body) {
+    if (
+        body.price === undefined
+        && body.pricing_unit === undefined
+        && body.price_label === undefined
+    ) {
+        return null;
+    }
+    const listingType = body.listing_type !== undefined
+        ? normalizeListingType(body.listing_type)
+        : undefined;
+    const unit = body.pricing_unit || 'total';
+    let label = body.price_label;
+    if ((label === undefined || label === null || label === '') && body.price != null && body.price !== '') {
+        label = buildListingPriceLabel(body.price, unit, listingType);
+    }
+    const patch = {};
+    if (label) patch.price_label = label;
+    if (body.pricing_unit !== undefined) patch.pricing_unit = unit;
+    return Object.keys(patch).length ? patch : null;
+}
+
+async function syncPricingDetails(clientOrPool, propertyId, body) {
+    const patch = pricingDetailsPatch(body);
+    if (!patch) return;
+    await clientOrPool.query(
+        `UPDATE properties
+         SET details = COALESCE(details, '{}'::jsonb) || $1::jsonb, updated_at = NOW()
+         WHERE id::text = $2`,
+        [JSON.stringify(patch), String(propertyId)],
+    );
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Admin multipart uploads — MUST be registered before GET /:id so paths like
 // /uploads/plan are never mistaken for a listing id (defensive; also matches
@@ -477,13 +526,15 @@ router.post('/', async (req, res) => {
                 ]
             );
             const created = rows[0];
-            
+
+            await syncPricingDetails(pool, created.id, b);
+
             // Mirror images into property_media so the normalised table stays populated.
             if (images.length > 0) {
                 await syncPropertyMedia(pool, created.id, images)
                     .catch(err => console.error('[admin POST /listings] property_media sync failed:', err.message));
             }
-            return res.status(201).json({ success: true, listing: created });
+            return res.status(201).json({ success: true, listing: await getProperty(created.id) || created });
         }
 
         // Legacy user-session path — preserved minimally. Requires owner mapping.
@@ -661,7 +712,11 @@ router.patch('/:id', requireAdmin, async (req, res) => {
     for (const k of ADMIN_PATCH_FIELDS) {
         if (b[k] !== undefined) {
             sets.push(`${k} = $${i++}`);
-            values.push(k === 'listing_type' ? normalizeListingType(b[k]) : b[k]);
+            let val = b[k];
+            if (k === 'listing_type') val = normalizeListingType(b[k]);
+            else if (k === 'developer_id') val = parseOptionalUuid(b[k]);
+            else if (k === 'year_built' || k === 'units_available') val = parseOptionalInt(b[k]);
+            values.push(val);
         }
     }
     // Mirror description → overview so the legacy `overview` column (read by
@@ -682,6 +737,11 @@ router.patch('/:id', requireAdmin, async (req, res) => {
             values.push(Array.isArray(b[k]) ? b[k] : []);
         }
     }
+    const detailsPatch = pricingDetailsPatch(b);
+    if (detailsPatch) {
+        sets.push(`details = COALESCE(details, '{}'::jsonb) || $${i++}::jsonb`);
+        values.push(JSON.stringify(detailsPatch));
+    }
     if (sets.length === 0) return res.status(400).json({ error: 'No fields to update' });
     sets.push('updated_at = NOW()');
     values.push(req.params.id);
@@ -694,7 +754,8 @@ router.patch('/:id', requireAdmin, async (req, res) => {
             values
         );
         if (rows.length === 0) return res.status(404).json({ error: 'Listing not found' });
-        res.json(rows[0]);
+        const mapped = await getProperty(req.params.id);
+        res.json(mapped || rows[0]);
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
