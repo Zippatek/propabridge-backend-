@@ -111,12 +111,12 @@ class PaymentService {
       const accountData = dvaRes.data.data;
       
       // 4. Save to DB
-      const insertQuery = \`
+      const insertQuery = `
         INSERT INTO virtual_accounts 
         (user_id, customer_id, customer_code, bank_name, account_number, account_name)
         VALUES ($1, $2, $3, $4, $5, $6)
         RETURNING *
-      \`;
+      `;
       
       const newDva = await client.query(insertQuery, [
         userId,

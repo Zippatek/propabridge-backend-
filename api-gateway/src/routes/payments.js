@@ -22,7 +22,7 @@ router.post('/checkout', requireAdmin, async (req, res) => {
     if (!user_id || !user_email) return res.status(400).json({ success: false, message: 'User ID and email required' });
     
     // Generate a unique reference
-    const reference = \`PB-\${Date.now()}-\${Math.floor(Math.random() * 1000)}\`;
+    const reference = `PB-\${Date.now()}-\${Math.floor(Math.random() * 1000)}`;
 
     // Initialize Paystack checkout
     const paymentData = await PaymentService.initializePayment({
@@ -35,11 +35,11 @@ router.post('/checkout', requireAdmin, async (req, res) => {
     // Save initial transaction record
     const client = await pool.connect();
     try {
-      await client.query(\`
+      await client.query(`
         INSERT INTO payments 
         (user_id, reservation_id, provider, amount, currency, type, paystack_reference, status)
         VALUES ($1, $2, 'paystack', $3, 'NGN', $4, $5, 'initialized')
-      \`, [user_id, reservation_id || null, amount, type || 'full', reference]);
+      `, [user_id, reservation_id || null, amount, type || 'full', reference]);
     } finally {
       client.release();
     }
