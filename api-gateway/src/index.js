@@ -96,6 +96,7 @@ app.use('/agency', require('./routes/agency'));
 app.use('/blogs', require('./routes/blogs'));
 app.use('/neighborhoods', require('./routes/neighborhoods'));
 app.use('/newsletter', require('./routes/newsletter'));
+app.use('/payments', require('./routes/payments'));
 
 
 // Serve static frontend for testing
@@ -136,7 +137,7 @@ server.listen(PORT, async () => {
 
   // Boot-time idempotent migrations (tracked in schema_migrations).
   try {
-    const { runStartupMigrations, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns, ensurePropertyTextMetadataAndAuditTables, ensureOpenBuildingsInfra, ensureLandMapInfra } = require('./db/auto-migrate');
+    const { runStartupMigrations, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns, ensurePropertyTextMetadataAndAuditTables, ensureOpenBuildingsInfra, ensureLandMapInfra, ensurePaymentInfra } = require('./db/auto-migrate');
     try {
       const r = await runStartupMigrations();
       if (r.applied > 0) {
@@ -156,8 +157,11 @@ server.listen(PORT, async () => {
     await ensureLandMapInfra().catch(e =>
       console.error('[Startup] LandMap infra safeguard failed (non-fatal):', e.message)
     );
+    await ensurePaymentInfra().catch(e =>
+      console.error('[Startup] Payment infra safeguard failed (non-fatal):', e.message)
+    );
   } catch (e) {
-    console.error('[Startup] appointments.updated_at safeguard failed:', e.message);
+    console.error('[Startup] Database safeguard failed:', e.message);
   }
 
   // Hourly session pruning — removes sessions inactive beyond SESSION_TTL_HOURS (default: 72h)

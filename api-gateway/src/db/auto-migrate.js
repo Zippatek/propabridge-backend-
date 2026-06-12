@@ -300,6 +300,30 @@ async function ensureLandMapInfra() {
     }
 }
 
+/**
+ * Ensure full payment infra including virtual accounts exists.
+ */
+async function ensurePaymentInfra() {
+    const client = await pool.connect();
+    try {
+        await client.query(`
+            CREATE TABLE IF NOT EXISTS virtual_accounts (
+                id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                user_id          VARCHAR(255) NOT NULL UNIQUE,
+                customer_id      VARCHAR(255) NOT NULL,
+                customer_code    VARCHAR(255) NOT NULL,
+                bank_name        VARCHAR(255) NOT NULL,
+                account_number   VARCHAR(255) NOT NULL,
+                account_name     VARCHAR(255) NOT NULL,
+                status           VARCHAR(32) DEFAULT 'active',
+                created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+        `);
+    } finally {
+        client.release();
+    }
+}
+
 module.exports = {
     runStartupMigrations,
     ensureAppointmentsUpdatedAtColumn,
@@ -307,4 +331,5 @@ module.exports = {
     ensurePropertyTextMetadataAndAuditTables,
     ensureOpenBuildingsInfra,
     ensureLandMapInfra,
+    ensurePaymentInfra,
 };
