@@ -13,6 +13,7 @@ const {
     resolveCoverImageUrl,
     applyGalleryAndCover,
 } = require('./media/publicMediaUrl');
+const { filterCspSafeUrls, toCspSafePublicUrl } = require('./media/cspSafeMediaUrl');
 
 // Taxonomy cache to avoid repeated joins and provide failure isolation
 const taxonomyCache = {
@@ -59,6 +60,20 @@ function assertValidImages(properties) {
     }
 }
 
+/** Coerce property id for property_media joins (admin routes use id::text). */
+function normalizePropertyId(id) {
+    if (id == null) return null;
+    if (typeof id === 'string' && /^\d+$/.test(id)) return parseInt(id, 10);
+    if (typeof id === 'number' && Number.isFinite(id)) return id;
+    return id;
+}
+
+function mediaUrlsFromMap(map, propertyId) {
+    const key = normalizePropertyId(propertyId);
+    if (key == null) return [];
+    return map[key] || map[propertyId] || [];
+}
+
 /**
  * PHASE 3 — SINGLE MEDIA RESOLVER
  * Batch-resolves media for properties and attaches them to the images key.
@@ -70,8 +85,9 @@ async function resolvePropertyMedia(properties) {
     const list = isArray ? properties : [properties];
     if (list.length === 0) return properties;
 
-    const ids = list.map(p => p.id);
-    
+    const ids = list.map((p) => normalizePropertyId(p.id)).filter((id) => id != null);
+    if (ids.length === 0) return properties;
+
     // Fetch from property_media (source of truth)
     const { rows } = await pool.query(
         `SELECT property_id, url FROM property_media 
@@ -90,8 +106,14 @@ async function resolvePropertyMedia(properties) {
     });
 
     for (const p of list) {
-        p.images = toPublicMediaUrls(map[p.id] || []);
+        let urls = filterCspSafeUrls(mediaUrlsFromMap(map, p.id));
+        if (urls.length === 0 && Array.isArray(p.images)) {
+            urls = filterCspSafeUrls(p.images);
+        }
+        p.images = urls;
         applyGalleryAndCover(p);
+        p.images = filterCspSafeUrls(p.images);
+        p.cover_image_url = toCspSafePublicUrl(p.cover_image_url) || null;
     }
 
     assertValidImages(list);
@@ -580,10 +602,13 @@ async function getProperties(filters = {}) {
 
 async function getProperty(propertyId) {
     const result = await pool.query(
-        `SELECT *,
-            (SELECT lv.trust_score      FROM listing_verifications lv WHERE lv.listing_id = properties.id::text) AS trust_score,
-            (SELECT lv.trust_score_band FROM listing_verifications lv WHERE lv.listing_id = properties.id::text) AS trust_score_band
-        FROM properties WHERE details->>'external_property_id' = $1 OR id::text = $1 OR slug = $1`,
+        `SELECT p.*,
+            d.name AS developer_name,
+            (SELECT lv.trust_score      FROM listing_verifications lv WHERE lv.listing_id = p.id::text) AS trust_score,
+            (SELECT lv.trust_score_band FROM listing_verifications lv WHERE lv.listing_id = p.id::text) AS trust_score_band
+        FROM properties p
+        LEFT JOIN developers d ON d.id = p.developer_id
+        WHERE p.details->>'external_property_id' = $1 OR p.id::text = $1 OR p.slug = $1`,
         [propertyId]
     );
     if (!result.rows[0]) return null;
@@ -871,6 +896,78 @@ async function saveSubscription(email) {
     return result.rows[0];
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// CONTACT MESSAGES (FEEDBACK INBOX)
+// ─────────────────────────────────────────────────────────────────────────────
+
+async function saveContactMessage(msg) {
+    const result = await pool.query(
+        `INSERT INTO contact_messages (id, name, phone, email, message, status, source, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW())
+         RETURNING *`,
+        [
+            msg.id,
+            msg.name,
+            msg.phone || null,
+            msg.email,
+            msg.message,
+            msg.status || 'unread',
+            msg.source || 'contact_form'
+        ]
+    );
+    return result.rows[0];
+}
+
+async function getContactMessages(filters = {}) {
+    const conditions = [];
+    const values = [];
+    let idx = 1;
+
+    if (filters.status && filters.status !== 'all') {
+        conditions.push(`status = $${idx++}`);
+        values.push(filters.status);
+    }
+
+    if (filters.search) {
+        const term = `%${filters.search.toLowerCase()}%`;
+        conditions.push(`(LOWER(name) LIKE $${idx} OR LOWER(email) LIKE $${idx} OR LOWER(phone) LIKE $${idx})`);
+        values.push(term);
+        idx++;
+    }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const limit = parseInt(filters.limit) || 100;
+
+    const query = `
+        SELECT * FROM contact_messages
+        ${whereClause}
+        ORDER BY created_at DESC
+        LIMIT ${limit}
+    `;
+
+    const result = await pool.query(query, values);
+    return result.rows;
+}
+
+async function getContactMessage(id) {
+    const result = await pool.query(
+        `SELECT * FROM contact_messages WHERE id = $1`,
+        [id]
+    );
+    return result.rows[0] || null;
+}
+
+async function updateContactMessageStatus(id, status) {
+    const result = await pool.query(
+        `UPDATE contact_messages
+         SET status = $1, updated_at = NOW()
+         WHERE id = $2
+         RETURNING *`,
+        [status, id]
+    );
+    return result.rows[0];
+}
+
 async function getPropertyFilters() {
     // Refresh cache if empty or older than 5 minutes (lazy loading)
     if (taxonomyCache.list.length === 0 || (Date.now() - taxonomyCache.lastUpdated > 300000)) {
@@ -894,6 +991,8 @@ module.exports = {
     saveAppointment, getAppointmentById, getAppointments, updateAppointment, checkAppointmentConflict,
     // Subscriptions
     saveSubscription,
+    // Contact Messages
+    saveContactMessage, getContactMessages, getContactMessage, updateContactMessageStatus,
     // Filters
     getPropertyFilters,
 };

@@ -62,6 +62,11 @@ function objectPathFromUrl(url) {
             const parts = u.pathname.split('/').filter(Boolean);
             if (parts[0] === GCS_BUCKET) return parts.slice(1).join('/');
         }
+        // Virtual-hosted bucket URL: https://<bucket>.storage.googleapis.com/<object>
+        if (u.hostname.endsWith('.storage.googleapis.com')) {
+            const bucket = u.hostname.slice(0, -'.storage.googleapis.com'.length);
+            if (bucket === GCS_BUCKET) return u.pathname.replace(/^\/+/, '');
+        }
     } catch {
         return null;
     }
@@ -97,6 +102,22 @@ function toPublicMediaUrl(url) {
 
     if (path) {
         return MEDIA_PUBLIC_MODE === 'cdn' ? cdnPublicUrl(path) : gcsPublicUrl(path);
+    }
+
+    // Already a public HTTPS URL we recognise — return as-is (CSP allows storage.googleapis.com).
+    try {
+        const u = new URL(trimmed);
+        const host = u.hostname.toLowerCase();
+        if (
+            host === GCS_HOST ||
+            host.endsWith('.storage.googleapis.com') ||
+            host === CDN_DOMAIN ||
+            host.endsWith('.googleusercontent.com')
+        ) {
+            return trimmed;
+        }
+    } catch {
+        /* fall through */
     }
 
     return null;
