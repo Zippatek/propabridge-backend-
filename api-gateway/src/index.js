@@ -100,6 +100,7 @@ app.use('/payments', require('./routes/payments'));
 app.use('/contact-messages', require('./routes/contact-messages'));
 app.use('/pending-listings', require('./routes/pending-listings'));
 app.use('/events', require('./routes/events'));
+app.use('/call-recordings', require('./routes/call-recordings'));
 
 
 // Serve static frontend for testing
