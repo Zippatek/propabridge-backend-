@@ -98,6 +98,7 @@ app.use('/neighborhoods', require('./routes/neighborhoods'));
 app.use('/newsletter', require('./routes/newsletter'));
 app.use('/payments', require('./routes/payments'));
 app.use('/contact-messages', require('./routes/contact-messages'));
+app.use('/pending-listings', require('./routes/pending-listings'));
 
 
 // Serve static frontend for testing
