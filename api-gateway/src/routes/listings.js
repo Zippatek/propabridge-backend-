@@ -586,6 +586,7 @@ const ADMIN_PATCH_FIELDS = [
     'year_built',
     'plan_url', 'plan_file_name',
     'video_url',
+    'virtual_tour_url',
 ];
 // JSONB columns — must be JSON.stringify'd and cast with ::jsonb so node-postgres
 // doesn't serialise JS arrays as PostgreSQL array literals {…} which JSONB rejects.
@@ -595,9 +596,12 @@ const ADMIN_PATCH_TEXT_ARRAY_FIELDS = new Set(['search_keywords', 'title_documen
 router.patch('/:id', requireAdmin, async (req, res) => {
     const b = req.body || {};
 
-    // URL protocol validation for video_url
+    // URL protocol validation for video_url and virtual_tour_url
     if (b.video_url && !/^https?:\/\//i.test(b.video_url)) {
         return res.status(400).json({ success: false, error: 'Invalid video URL. Must start with http:// or https://' });
+    }
+    if (b.virtual_tour_url && !/^https?:\/\//i.test(b.virtual_tour_url)) {
+        return res.status(400).json({ success: false, error: 'Invalid virtual tour URL. Must start with http:// or https://' });
     }
 
     const sets = [];
