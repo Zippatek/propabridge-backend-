@@ -388,15 +388,15 @@ const seedDatabase = async () => {
         }
 
         // Optional: Check if default "Propabridge admin user" exists
-        let userId = 'default-admin-id';
+        let userId = '00000000-0000-0000-0000-000000000000';
         try {
             let userResult = await client.query("SELECT id FROM users WHERE email = 'team@propabridge.com'");
             if (userResult && userResult.rows && userResult.rows.length === 0) {
                 const insertUserResult = await client.query(`
-                    INSERT INTO users (firebase_uid, email, role)
-                    VALUES ($1, $2, $3)
+                    INSERT INTO users (firebase_uid, email, role, kyc_status)
+                    VALUES ($1, $2, $3, $4)
                     RETURNING id
-                `, ['propabridge_system_uid', 'team@propabridge.com', 'admin']);
+                `, ['propabridge_system_uid', 'team@propabridge.com', 'admin', 'pending']);
                 if (insertUserResult.rows) userId = insertUserResult.rows[0].id;
             } else if (userResult && userResult.rows) {
                 userId = userResult.rows[0].id;
@@ -455,4 +455,8 @@ const seedDatabase = async () => {
     }
 };
 
-seedDatabase();
+if (require.main === module) {
+    seedDatabase();
+}
+
+module.exports = { seedDatabase };

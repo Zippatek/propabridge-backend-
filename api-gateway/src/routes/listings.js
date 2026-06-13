@@ -365,7 +365,7 @@ router.get('/:id', async (req, res) => {
         if (!listing) return res.status(404).json({ error: 'Listing not found' });
         
         // Update views in properties table
-        await pool.query('UPDATE properties SET views = views + 1 WHERE details->>\'external_property_id\' = $1 OR id::text = $1', [req.params.id]).catch(() => { });
+        await pool.query('UPDATE properties SET views = views + 1 WHERE property_id = $1 OR details->>\'external_property_id\' = $1 OR id::text = $1', [req.params.id]).catch(() => { });
         
         // 🔒 HARD VALIDATION GATE
         try {

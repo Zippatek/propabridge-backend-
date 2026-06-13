@@ -168,6 +168,26 @@ server.listen(PORT, async () => {
     console.error('[Startup] Database safeguard failed:', e.message);
   }
 
+  // Auto-seed in-memory database if running in local memory mode and empty
+  const dbConfig = require('./config/database');
+  if (dbConfig.isMock) {
+    console.log('ℹ️  In-memory DB fallback detected. Checking for properties to seed...');
+    try {
+      const { rows } = await dbConfig.pool.query('SELECT COUNT(*) FROM properties');
+      const count = parseInt(rows[0].count);
+      if (count === 0) {
+        console.log('🌱 No properties found in memory DB. Seeding initial properties...');
+        const { seedDatabase } = require('./db/seed_listings');
+        await seedDatabase();
+        console.log('✅ In-memory DB seeded successfully.');
+      } else {
+        console.log(`ℹ️  Memory DB already has ${count} properties. Skipping seeding.`);
+      }
+    } catch (seedErr) {
+      console.error('❌ Failed to check/seed memory database:', seedErr.message);
+    }
+  }
+
   // Hourly session pruning — removes sessions inactive beyond SESSION_TTL_HOURS (default: 72h)
   const PRUNE_INTERVAL_MS = 60 * 60 * 1000; // every 1 hour
   setInterval(async () => {

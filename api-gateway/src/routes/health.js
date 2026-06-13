@@ -1,6 +1,6 @@
 const express = require('express');
 const router = express.Router();
-const { pool, isMock } = require('../config/database');
+const db = require('../config/database');
 const { auth } = require('../config/firebase');
 
 router.get('/', async (req, res) => {
@@ -16,10 +16,10 @@ router.get('/', async (req, res) => {
     };
 
     try {
-        if (isMock) {
+        if (db.isMock) {
             healthcheck.checks.database = 'MOCK';
         } else {
-            const client = await pool.connect();
+            const client = await db.pool.connect();
             await client.query('SELECT 1');
             client.release();
             healthcheck.checks.database = 'CONNECTED';

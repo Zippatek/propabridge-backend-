@@ -64,9 +64,9 @@ async function generatePropertyId(cityCode) {
 
     // Find the highest numeric suffix already used for this city prefix in the properties table
     const result = await pool.query(
-        `SELECT details->>'external_property_id' as property_id FROM properties
-         WHERE details->>'external_property_id' LIKE $1
-         ORDER BY details->>'external_property_id' DESC
+        `SELECT COALESCE(property_id, details->>'external_property_id') as property_id FROM properties
+         WHERE property_id LIKE $1 OR details->>'external_property_id' LIKE $1
+         ORDER BY COALESCE(property_id, details->>'external_property_id') DESC
          LIMIT 1`,
         [`${prefix}%`]
     );
