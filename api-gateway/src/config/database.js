@@ -248,8 +248,26 @@ class LazyPool extends EventEmitter {
                     // ignore
                 }
                 try {
-                    memDb.public.none('CREATE TABLE listing_verifications (id UUID PRIMARY KEY, listing_id VARCHAR(255), trust_score INTEGER, trust_score_band VARCHAR(255));');
-                    console.log('[pg-mem] Created listing_verifications table.');
+                    memDb.public.none('ALTER TABLE listing_verifications ADD COLUMN trust_score INTEGER;');
+                    console.log('[pg-mem] Added trust_score column.');
+                } catch (e) {
+                    // ignore
+                }
+                try {
+                    memDb.public.none('ALTER TABLE listing_verifications ADD COLUMN trust_score_band VARCHAR;');
+                    console.log('[pg-mem] Added trust_score_band column.');
+                } catch (e) {
+                    // ignore
+                }
+                try {
+                    memDb.public.none('ALTER TABLE listing_verifications ADD COLUMN trust_score_breakdown JSONB;');
+                    console.log('[pg-mem] Added trust_score_breakdown column.');
+                } catch (e) {
+                    // ignore
+                }
+                try {
+                    memDb.public.none('ALTER TABLE listing_verifications ADD COLUMN trust_score_computed_at TIMESTAMP;');
+                    console.log('[pg-mem] Added trust_score_computed_at column.');
                 } catch (e) {
                     // ignore
                 }
