@@ -145,4 +145,32 @@ async function generateFollowUp({ name, intent, location, budget, propertiesShow
     return result.response.text().trim();
 }
 
-module.exports = { chat, extractLeadData, parseSearchQuery, summarizeConversation, generateFollowUp };
+// ─── Generate Listing Description ─────────────────────────────────────────────
+async function generateListingDescription({ propertyData, locationIntelligence }) {
+    const model = getModel(0.8);
+    
+    // Format POIs nicely
+    let poiText = 'No location data provided.';
+    if (locationIntelligence) {
+        poiText = '';
+        const { schools, hospitals, malls } = locationIntelligence;
+        if (schools && schools.length > 0) {
+            poiText += `Schools:\n${schools.map(s => `- ${s.name} (${s.distanceKm}km away)`).join('\n')}\n\n`;
+        }
+        if (hospitals && hospitals.length > 0) {
+            poiText += `Hospitals:\n${hospitals.map(h => `- ${h.name} (${h.distanceKm}km away)`).join('\n')}\n\n`;
+        }
+        if (malls && malls.length > 0) {
+            poiText += `Malls & Shopping:\n${malls.map(m => `- ${m.name} (${m.distanceKm}km away)`).join('\n')}\n\n`;
+        }
+    }
+
+    const prompt = PROPERTY_DESCRIPTION_PROMPT
+        .replace('{{PROPERTY_DATA}}', JSON.stringify(propertyData, null, 2))
+        .replace('{{LOCATION_INTELLIGENCE}}', poiText);
+
+    const result = await model.generateContent(prompt);
+    return result.response.text().trim();
+}
+
+module.exports = { chat, extractLeadData, parseSearchQuery, summarizeConversation, generateFollowUp, generateListingDescription };

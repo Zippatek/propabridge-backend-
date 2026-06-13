@@ -35,7 +35,11 @@ try {
 // Security Middleware
 app.use(helmet({ contentSecurityPolicy: false }));
 app.use(cors());
-app.use(express.json({ limit: '15mb' }));
+app.use(express.json({
+  limit: '15mb',
+  // Stash the raw body so the Paystack webhook can verify its HMAC signature.
+  verify: (req, _res, buf) => { req.rawBody = buf; },
+}));
 app.use(express.urlencoded({ extended: true, limit: '15mb' }));
 
 // Prevent XSS attacks (Temporarily disabled for Node 18+ compatibility with body-parser)
@@ -85,13 +89,18 @@ app.use('/notifications', require('./routes/notifications'));
 app.use('/admin', require('./routes/admin'));
 app.use('/admin/property-audit', require('./routes/property-audit'));
 app.use('/listings', require('./routes/listings'));
+app.use('/landmap', require('./routes/landmap'));
 app.use('/properties', require('./routes/properties'));
 app.use('/upload', require('./routes/upload'));
 app.use('/agency', require('./routes/agency'));
 app.use('/blogs', require('./routes/blogs'));
 app.use('/neighborhoods', require('./routes/neighborhoods'));
 app.use('/newsletter', require('./routes/newsletter'));
+app.use('/payments', require('./routes/payments'));
 app.use('/contact-messages', require('./routes/contact-messages'));
+app.use('/pending-listings', require('./routes/pending-listings'));
+app.use('/events', require('./routes/events'));
+app.use('/call-recordings', require('./routes/call-recordings'));
 
 
 // Serve static frontend for testing
@@ -132,7 +141,7 @@ server.listen(PORT, async () => {
 
   // Boot-time idempotent migrations (tracked in schema_migrations).
   try {
-    const { runStartupMigrations, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns, ensurePropertyTextMetadataAndAuditTables, ensureOpenBuildingsInfra } = require('./db/auto-migrate');
+    const { runStartupMigrations, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns, ensurePropertyTextMetadataAndAuditTables, ensureOpenBuildingsInfra, ensureLandMapInfra, ensurePaymentInfra } = require('./db/auto-migrate');
     try {
       const r = await runStartupMigrations();
       if (r.applied > 0) {
@@ -149,8 +158,14 @@ server.listen(PORT, async () => {
     await ensureOpenBuildingsInfra().catch(e =>
       console.error('[Startup] Open Buildings infra safeguard failed (non-fatal):', e.message)
     );
+    await ensureLandMapInfra().catch(e =>
+      console.error('[Startup] LandMap infra safeguard failed (non-fatal):', e.message)
+    );
+    await ensurePaymentInfra().catch(e =>
+      console.error('[Startup] Payment infra safeguard failed (non-fatal):', e.message)
+    );
   } catch (e) {
-    console.error('[Startup] appointments.updated_at safeguard failed:', e.message);
+    console.error('[Startup] Database safeguard failed:', e.message);
   }
 
   // Auto-seed in-memory database if running in local memory mode and empty
@@ -187,8 +202,26 @@ server.listen(PORT, async () => {
     } catch (e) {
       console.error('[Scheduler] Agency session pruning failed:', e.message);
     }
+    try {
+      const { sweepExpiredHolds } = require('./routes/landmap');
+      const released = await sweepExpiredHolds();
+      if (released > 0) console.log(`[Scheduler] Released ${released} expired plot holds`);
+    } catch (e) {
+      console.error('[Scheduler] Plot hold sweep failed:', e.message);
+    }
   }, PRUNE_INTERVAL_MS);
   logger.info(`[Scheduler] Session TTL pruning active (every 1h, TTL: ${process.env.SESSION_TTL_HOURS || 72}h)`);
+
+  // Frequent sweep so expired plot soft-locks free up promptly (holds are minutes, not hours).
+  setInterval(async () => {
+    try {
+      const { sweepExpiredHolds } = require('./routes/landmap');
+      const released = await sweepExpiredHolds();
+      if (released > 0) console.log(`[Scheduler] Released ${released} expired plot holds`);
+    } catch (e) {
+      console.error('[Scheduler] Plot hold sweep failed:', e.message);
+    }
+  }, 2 * 60 * 1000);
 });
 
 // Graceful Shutdown

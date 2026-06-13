@@ -7,15 +7,126 @@ const { Storage } = require('@google-cloud/storage');
 const { GoogleGenerativeAI } = require('@google/generative-ai');
 const { pool } = require('../config/database');
 const { getProperties, getProperty, syncPropertyMedia } = require('../services/db');
-const { resolveCoverImageUrl } = require('../services/media/publicMediaUrl');
+const { resolveCoverImageUrl, toPublicMediaUrl, gcsPublicUrl } = require('../services/media/publicMediaUrl');
 const { parseSearchQuery } = require('../services/gemini');
 const vertex = require('../services/vertex');
 const { normalizeListingType } = require('../utils/normalizeListingType');
 const { normalizeImage } = require('../services/media/normalizeImage');
 const { assertCDN } = require('../services/media/validateImages');
 const { validateImages } = require('../services/media/validateImages');
+const { evaluateListing } = require('../services/fraud');
 
 const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
+
+function parseOptionalInt(v) {
+    if (v === undefined || v === null || v === '') return null;
+    const n = parseInt(String(v), 10);
+    return Number.isFinite(n) ? n : null;
+}
+
+function parseOptionalDate(v) {
+    if (v === undefined || v === null || v === '') return null;
+    const s = String(v).trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return null;
+    return s;
+}
+
+function parseOptionalUuid(v) {
+    if (v === undefined || v === null) return null;
+    const s = String(v).trim();
+    if (!s) return null;
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(s)) {
+        return null;
+    }
+    return s;
+}
+
+function finalizePublicMediaUrl(url) {
+    if (!url || typeof url !== 'string') return null;
+    const pub = toPublicMediaUrl(url.trim());
+    return pub && pub.startsWith('https://') ? pub : null;
+}
+
+async function resolveAdminListingImages(rawImages, coverHint) {
+    const normalized = (await Promise.all(
+        rawImages.map((img) => normalizeImage(typeof img === 'string' ? img : img?.url)),
+    ))
+        .map(finalizePublicMediaUrl)
+        .filter(Boolean);
+
+    let cover = coverHint ? finalizePublicMediaUrl(await normalizeImage(coverHint)) : null;
+    if (!cover && normalized.length > 0) cover = normalized[0];
+    const images = cover
+        ? [cover, ...normalized.filter((u) => u !== cover)]
+        : normalized;
+    return { images, cover_url: cover };
+}
+
+function formatListingInsertError(err) {
+    if (!err) return 'Could not save listing';
+    if (err.code === '42703' && /developer_id/i.test(err.message)) {
+        return 'Database is missing the developer_id column. Run migration 033_developers.sql on Cloud SQL.';
+    }
+    if (err.code === '22P02' && /uuid/i.test(err.message)) {
+        return 'Invalid developer — pick one from the list or leave it empty.';
+    }
+    if (err.code === '23514' && /listing_type/i.test(err.message)) {
+        return 'Invalid listing type for this database. Use sale or rent.';
+    }
+    if (err.code === '22007') {
+        return 'Invalid date in title or legal fields — check title issued date.';
+    }
+    return err.message || 'Could not save listing';
+}
+
+function formatNairaAmount(amount) {
+    const n = typeof amount === 'number' ? amount : parseFloat(String(amount).replace(/[^\d.-]/g, ''));
+    if (!Number.isFinite(n) || n <= 0) return null;
+    return `₦${n.toLocaleString('en-NG', { maximumFractionDigits: 0 })}`;
+}
+
+/** Public-site label stored in properties.details.price_label */
+function buildListingPriceLabel(price, unit, listingType) {
+    const formatted = formatNairaAmount(price);
+    if (!formatted) return null;
+    const u = unit || 'total';
+    if (u === 'per_sqm') return `${formatted} per sqm`;
+    if (u === 'per_year' || (u === 'total' && listingType === 'rent')) return `${formatted}/year`;
+    return formatted;
+}
+
+function pricingDetailsPatch(body) {
+    if (
+        body.price === undefined
+        && body.pricing_unit === undefined
+        && body.price_label === undefined
+    ) {
+        return null;
+    }
+    const listingType = body.listing_type !== undefined
+        ? normalizeListingType(body.listing_type)
+        : undefined;
+    const unit = body.pricing_unit || 'total';
+    let label = body.price_label;
+    if ((label === undefined || label === null || label === '') && body.price != null && body.price !== '') {
+        label = buildListingPriceLabel(body.price, unit, listingType);
+    }
+    const patch = {};
+    if (label) patch.price_label = label;
+    if (body.pricing_unit !== undefined) patch.pricing_unit = unit;
+    return Object.keys(patch).length ? patch : null;
+}
+
+async function syncPricingDetails(clientOrPool, propertyId, body) {
+    const patch = pricingDetailsPatch(body);
+    if (!patch) return;
+    await clientOrPool.query(
+        `UPDATE properties
+         SET details = COALESCE(details, '{}'::jsonb) || $1::jsonb, updated_at = NOW()
+         WHERE id::text = $2`,
+        [JSON.stringify(patch), String(propertyId)],
+    );
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Admin multipart uploads — MUST be registered before GET /:id so paths like
@@ -79,8 +190,7 @@ router.post('/uploads/image', (req, res) => {
                 resumable: false,
                 public: true,
             });
-            const CDN_DOMAIN = process.env.CDN_DOMAIN || 'cdn.propabridge.com';
-            const url = `https://${CDN_DOMAIN}/${objectName}`;
+            const url = gcsPublicUrl(objectName);
             return res.status(201).json({ url, path: objectName });
         } catch (e) {
             console.error('[admin upload]', e.message);
@@ -310,22 +420,13 @@ router.post('/', async (req, res) => {
             const num = (v) => (v === undefined || v === null || v === '' ? null : Number(v));
             const str = (v) => (v === undefined || v === null || v === '' ? null : String(v));
             const rawImages = Array.isArray(b.images) ? b.images : [];
-            // 🔥 HARD CDN LOCK: Normalize all incoming images
-            const normalizedImages = (await Promise.all(
-                rawImages.map(img => normalizeImage(typeof img === 'string' ? img : img.url))
-            )).filter(Boolean);
-            
-            let cover_url = b.cover_image_url || normalizedImages[0] || null;
-            if (cover_url) {
-                cover_url = await normalizeImage(cover_url);
-            }
+            const { images, cover_url } = await resolveAdminListingImages(
+                rawImages,
+                b.cover_image_url || rawImages[0] || null,
+            );
 
-            // Final assertion gate
-            normalizedImages.forEach(assertCDN);
-            if (cover_url) assertCDN(cover_url);
-
-            const images = normalizedImages;
             const amenities = Array.isArray(b.amenities) ? b.amenities : [];
+            const developerId = parseOptionalUuid(b.developer_id);
             const { rows } = await pool.query(
                 `INSERT INTO properties (
                     title, slug, overview, description,
@@ -347,6 +448,7 @@ router.post('/', async (req, res) => {
                     year_built,
                     plan_url, plan_file_name,
                     video_url,
+                    developer_id,
                     created_at, updated_at
                  ) VALUES (
                     $1, $2, $3, $4,
@@ -406,7 +508,7 @@ router.post('/', async (req, res) => {
                     b.title_type || null,
                     b.title_file_no || null,
                     b.title_holder_name || null,
-                    b.title_issued_date || null,
+                    parseOptionalDate(b.title_issued_date),
                     b.title_issuing_authority || null,
                     b.cadastral_zone || null,
                     b.plot_number || null,
@@ -415,21 +517,24 @@ router.post('/', async (req, res) => {
                     num(b.longitude),
                     num(b.built_up_area_sqm),
                     num(b.declared_plot_size_sqm),
-                    b.units_available != null ? parseInt(b.units_available, 10) : null,
-                    b.year_built != null ? parseInt(b.year_built, 10) : null,
+                    parseOptionalInt(b.units_available),
+                    parseOptionalInt(b.year_built),
                     b.plan_url || null,
                     b.plan_file_name || null,
                     b.video_url || null,
+                    developerId,
                 ]
             );
             const created = rows[0];
-            
+
+            await syncPricingDetails(pool, created.id, b);
+
             // Mirror images into property_media so the normalised table stays populated.
             if (images.length > 0) {
                 await syncPropertyMedia(pool, created.id, images)
                     .catch(err => console.error('[admin POST /listings] property_media sync failed:', err.message));
             }
-            return res.status(201).json({ success: true, listing: created });
+            return res.status(201).json({ success: true, listing: await getProperty(created.id) || created });
         }
 
         // Legacy user-session path — preserved minimally. Requires owner mapping.
@@ -441,6 +546,13 @@ router.post('/', async (req, res) => {
             return res.status(404).json({ success: false, error: 'User record not found' });
         }
         const ownerId = userRows[0].id;
+        
+        // Evaluate fraud risk
+        const fraudCheck = await evaluateListing(ownerId, b);
+        const fraud_score = fraudCheck.fraud_score || 0;
+        const fraud_flags = fraudCheck.flags || [];
+        const isHighRisk = fraudCheck.risk_level === 'high' || fraud_score > 0.8;
+
         const { createProperty } = require('../services/db');
         const newProperty = await createProperty({
             title, description, price, property_type, bedrooms, bathrooms,
@@ -449,16 +561,21 @@ router.post('/', async (req, res) => {
             address: (b.location && b.location.address) || null,
             owner_id: ownerId,
             agency_id: b.agency_id || null,
-            status: 'pending_review',
-            fraud_score: 0,
-            fraud_flags: [],
+            status: isHighRisk ? 'flagged_fraud' : 'pending_review',
+            fraud_score,
+            fraud_flags,
             images: b.images || [],
             amenities: b.amenities || [],
         });
+        
+        if (isHighRisk) {
+            console.warn(`[Fraud Service] Listing ${newProperty.property_id} flagged for high risk:`, fraud_flags);
+        }
+
         return res.status(201).json({ success: true, listing: newProperty });
     } catch (error) {
         console.error('POST /listings error:', error.message);
-        return res.status(500).json({ success: false, error: error.message });
+        return res.status(500).json({ success: false, error: formatListingInsertError(error) });
     }
 });
 
@@ -573,6 +690,8 @@ const ADMIN_PATCH_FIELDS = [
     'year_built',
     'plan_url', 'plan_file_name',
     'video_url',
+    'virtual_tour_url',
+    'developer_id',
 ];
 // JSONB columns — must be JSON.stringify'd and cast with ::jsonb so node-postgres
 // doesn't serialise JS arrays as PostgreSQL array literals {…} which JSONB rejects.
@@ -582,9 +701,12 @@ const ADMIN_PATCH_TEXT_ARRAY_FIELDS = new Set(['search_keywords', 'title_documen
 router.patch('/:id', requireAdmin, async (req, res) => {
     const b = req.body || {};
 
-    // URL protocol validation for video_url
+    // URL protocol validation for video_url and virtual_tour_url
     if (b.video_url && !/^https?:\/\//i.test(b.video_url)) {
         return res.status(400).json({ success: false, error: 'Invalid video URL. Must start with http:// or https://' });
+    }
+    if (b.virtual_tour_url && !/^https?:\/\//i.test(b.virtual_tour_url)) {
+        return res.status(400).json({ success: false, error: 'Invalid virtual tour URL. Must start with http:// or https://' });
     }
 
     const sets = [];
@@ -594,7 +716,11 @@ router.patch('/:id', requireAdmin, async (req, res) => {
     for (const k of ADMIN_PATCH_FIELDS) {
         if (b[k] !== undefined) {
             sets.push(`${k} = $${i++}`);
-            values.push(k === 'listing_type' ? normalizeListingType(b[k]) : b[k]);
+            let val = b[k];
+            if (k === 'listing_type') val = normalizeListingType(b[k]);
+            else if (k === 'developer_id') val = parseOptionalUuid(b[k]);
+            else if (k === 'year_built' || k === 'units_available') val = parseOptionalInt(b[k]);
+            values.push(val);
         }
     }
     // Mirror description → overview so the legacy `overview` column (read by
@@ -615,6 +741,11 @@ router.patch('/:id', requireAdmin, async (req, res) => {
             values.push(Array.isArray(b[k]) ? b[k] : []);
         }
     }
+    const detailsPatch = pricingDetailsPatch(b);
+    if (detailsPatch) {
+        sets.push(`details = COALESCE(details, '{}'::jsonb) || $${i++}::jsonb`);
+        values.push(JSON.stringify(detailsPatch));
+    }
     if (sets.length === 0) return res.status(400).json({ error: 'No fields to update' });
     sets.push('updated_at = NOW()');
     values.push(req.params.id);
@@ -627,7 +758,8 @@ router.patch('/:id', requireAdmin, async (req, res) => {
             values
         );
         if (rows.length === 0) return res.status(404).json({ error: 'Listing not found' });
-        res.json(rows[0]);
+        const mapped = await getProperty(req.params.id);
+        res.json(mapped || rows[0]);
     } catch (err) {
         res.status(500).json({ error: err.message });
     }

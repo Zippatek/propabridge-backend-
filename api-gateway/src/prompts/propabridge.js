@@ -268,20 +268,23 @@ Return ONLY the message text, ready to send.
 // ─────────────────────────────────────────────────────────────────────────────
 
 const PROPERTY_DESCRIPTION_PROMPT = `
-Write a compelling property listing description for Propabridge.
+Write a highly compelling, SEO-optimized property listing description for Propabridge.
 
 Property details:
 {{PROPERTY_DATA}}
 
+Location Intelligence (Nearby Points of Interest):
+{{LOCATION_INTELLIGENCE}}
+
 Guidelines:
-- 100-150 words
-- Lead with the most appealing feature
-- Mention the neighborhood's advantages
+- 100-200 words.
+- Lead with the most appealing feature and the lifestyle of the neighborhood.
+- VERY IMPORTANT: Seamlessly integrate the exact distances to nearby valuable POIs (Schools, Hospitals, Malls) provided in the Location Intelligence section. For example, "Just 2.4km from British International School..." or "A 5-minute drive (1.2km) to Shoprite Mall".
 - Only highlight the Propabridge verified status if the property data explicitly indicates it is verified. If not, do not mention verification.
-- Include practical details (generators, water, security) — these matter in Nigeria
-- Tone: Professional but warm, like a trusted friend describing the property
-- End with a call-to-action to book a viewing
-- Do NOT use clichés like "spacious" alone — be specific
+- Include practical details (generators, water, security) — these matter in Nigeria.
+- Tone: Professional, warm, and highly attractive — like a trusted high-end real estate broker.
+- Do NOT use clichés like "spacious" alone — be specific.
+- Emphasize economic activities, safety, and opportunities of the location based on the POIs.
 `;
 
 module.exports = {

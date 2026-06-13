@@ -13,6 +13,7 @@ const {
     resolveCoverImageUrl,
     applyGalleryAndCover,
 } = require('./media/publicMediaUrl');
+const { filterCspSafeUrls, toCspSafePublicUrl } = require('./media/cspSafeMediaUrl');
 
 // Taxonomy cache to avoid repeated joins and provide failure isolation
 const taxonomyCache = {
@@ -59,6 +60,20 @@ function assertValidImages(properties) {
     }
 }
 
+/** Coerce property id for property_media joins (admin routes use id::text). */
+function normalizePropertyId(id) {
+    if (id == null) return null;
+    if (typeof id === 'string' && /^\d+$/.test(id)) return parseInt(id, 10);
+    if (typeof id === 'number' && Number.isFinite(id)) return id;
+    return id;
+}
+
+function mediaUrlsFromMap(map, propertyId) {
+    const key = normalizePropertyId(propertyId);
+    if (key == null) return [];
+    return map[key] || map[propertyId] || [];
+}
+
 /**
  * PHASE 3 — SINGLE MEDIA RESOLVER
  * Batch-resolves media for properties and attaches them to the images key.
@@ -70,8 +85,9 @@ async function resolvePropertyMedia(properties) {
     const list = isArray ? properties : [properties];
     if (list.length === 0) return properties;
 
-    const ids = list.map(p => p.id);
-    
+    const ids = list.map((p) => normalizePropertyId(p.id)).filter((id) => id != null);
+    if (ids.length === 0) return properties;
+
     // Fetch from property_media (source of truth)
     const { rows } = await pool.query(
         `SELECT property_id, url FROM property_media 
@@ -90,8 +106,14 @@ async function resolvePropertyMedia(properties) {
     });
 
     for (const p of list) {
-        p.images = toPublicMediaUrls(map[p.id] || []);
+        let urls = filterCspSafeUrls(mediaUrlsFromMap(map, p.id));
+        if (urls.length === 0 && Array.isArray(p.images)) {
+            urls = filterCspSafeUrls(p.images);
+        }
+        p.images = urls;
         applyGalleryAndCover(p);
+        p.images = filterCspSafeUrls(p.images);
+        p.cover_image_url = toCspSafePublicUrl(p.cover_image_url) || null;
     }
 
     assertValidImages(list);
@@ -563,7 +585,10 @@ async function getProperties(filters = {}) {
     const limit = filters.limit || 50;
 
     const query = `
-        SELECT * FROM properties
+        SELECT *,
+            (SELECT lv.trust_score      FROM listing_verifications lv WHERE lv.listing_id = properties.id::text) AS trust_score,
+            (SELECT lv.trust_score_band FROM listing_verifications lv WHERE lv.listing_id = properties.id::text) AS trust_score_band
+        FROM properties
         ${whereClause}
         ORDER BY featured DESC, COALESCE(sort_order, 0) DESC, updated_at DESC
         LIMIT ${limit}
@@ -577,7 +602,13 @@ async function getProperties(filters = {}) {
 
 async function getProperty(propertyId) {
     const result = await pool.query(
-        `SELECT * FROM properties WHERE property_id = $1 OR details->>'external_property_id' = $1 OR id::text = $1 OR slug = $1`,
+        `SELECT p.*,
+            d.name AS developer_name,
+            (SELECT lv.trust_score      FROM listing_verifications lv WHERE lv.listing_id = p.id::text) AS trust_score,
+            (SELECT lv.trust_score_band FROM listing_verifications lv WHERE lv.listing_id = p.id::text) AS trust_score_band
+        FROM properties p
+        LEFT JOIN developers d ON d.id = p.developer_id
+        WHERE p.details->>'external_property_id' = $1 OR p.id::text = $1 OR p.slug = $1`,
         [propertyId]
     );
     if (!result.rows[0]) return null;

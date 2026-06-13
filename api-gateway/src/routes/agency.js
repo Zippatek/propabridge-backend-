@@ -318,8 +318,9 @@ router.post('/listings', verifyAgencyToken, async (req, res) => {
             `INSERT INTO properties (
                 agency_id, title, listing_type, price, address, neighborhood, city,
                 bedrooms, bathrooms, overview, amenities,
+                developer_id,
                 status, verification_status, created_at, updated_at
-             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'pending','submitted',NOW(),NOW())
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'pending','submitted',NOW(),NOW())
              RETURNING *`,
             [
                 req.agency.agency_id,
@@ -333,6 +334,7 @@ router.post('/listings', verifyAgencyToken, async (req, res) => {
                 b.bathrooms != null ? String(b.bathrooms) : null,
                 b.description || null,
                 JSON.stringify(b.amenities || []),
+                b.developer_id || null,
             ]
         );
         const listing = listingRows[0];
@@ -378,7 +380,7 @@ router.post('/listings', verifyAgencyToken, async (req, res) => {
 const COSMETIC_FIELDS = new Set(['description', 'images', 'amenities', 'status']);
 const LISTING_FIELDS = [
     'title', 'price', 'location', 'description', 'status',
-    'bedrooms', 'bathrooms', 'images', 'amenities',
+    'bedrooms', 'bathrooms', 'images', 'amenities', 'developer_id',
 ];
 const VERIFICATION_FIELDS = [
     'address_line', 'city', 'lga_or_area_council', 'cadastral_zone', 'plot_number',
@@ -1164,6 +1166,28 @@ router.patch('/admin/commissions/:id', verifyAdminRole, async (req, res) => {
             commission_ngn:  Number(c.commission_ngn),
         });
     } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.post('/ai/generate-listing', verifyAgencyToken, async (req, res) => {
+    try {
+        const { propertyData, lat, lng } = req.body;
+        if (!propertyData) {
+            return res.status(400).json({ error: 'Property data is required' });
+        }
+
+        const mapsService = require('../services/maps');
+        const gemini = require('../services/gemini');
+        
+        let locationIntelligence = null;
+        let addressFallback = propertyData.neighborhood ? `${propertyData.neighborhood}, ${propertyData.city || 'Abuja'}, Nigeria` : null;
+        locationIntelligence = await mapsService.getLocationIntelligence(lat, lng, addressFallback);
+
+        const description = await gemini.generateListingDescription({ propertyData, locationIntelligence });
+        res.json({ description, locationIntelligence });
+    } catch (err) {
+        console.error('[Agency Generate Listing Error]', err);
         res.status(500).json({ error: err.message });
     }
 });
