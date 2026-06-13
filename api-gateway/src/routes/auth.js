@@ -11,6 +11,23 @@ const router = require('express').Router();
 const { pool } = require('../config/database');
 const { v4: uuidv4 } = require('uuid');
 const bcrypt = require('bcryptjs');
+const multer = require('multer');
+
+const avatarUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 5 * 1024 * 1024 }, // 5MB
+    fileFilter: (req, file, cb) => {
+        if (file.mimetype.startsWith('image/')) cb(null, true);
+        else cb(new Error('Only image files are allowed'));
+    }
+});
+
+let uploadToCDN = null;
+try {
+    uploadToCDN = require('../services/media/uploadToCDN').uploadToCDN;
+} catch (e) {
+    // CDN upload not available in dev — will use base64 data URL fallback
+}
 
 // ─── POST /auth/register ──────────────────────────────────────────────────────
 router.post('/register', async (req, res) => {
@@ -111,6 +128,241 @@ router.post('/login', async (req, res) => {
     } catch (err) {
         console.error('[Auth Login]', err.message);
         res.status(500).json({ error: 'Login failed. Please try again.' });
+    }
+});
+
+const { requireUser } = require('../middleware/auth');
+
+// ─── POST /auth/google-sync ───────────────────────────────────────────────────
+router.post('/google-sync', async (req, res) => {
+    try {
+        const { email, name, googleId, imageUrl } = req.body;
+
+        if (!email) {
+            return res.status(400).json({ error: 'email is required' });
+        }
+
+        const emailLower = email.toLowerCase();
+        
+        // Find existing user by email
+        const existing = await pool.query(
+            'SELECT id, first_name, last_name, email, role, kyc_status FROM users WHERE email = $1 LIMIT 1',
+            [emailLower]
+        );
+
+        let user;
+        const firstName = (name || '').trim().split(' ')[0] || '';
+        const lastName = (name || '').trim().split(' ').slice(1).join(' ') || '';
+
+        if (existing.rows.length > 0) {
+            // User exists, update google_id, oauth_provider if not set
+            const userId = existing.rows[0].id;
+            await pool.query(
+                `UPDATE users 
+                 SET google_id = COALESCE(google_id, $1), 
+                     oauth_provider = COALESCE(oauth_provider, 'google'),
+                     first_name = COALESCE(first_name, $2),
+                     last_name = COALESCE(last_name, $3),
+                     profile_picture = COALESCE(profile_picture, $4),
+                     updated_at = NOW()
+                 WHERE id = $5`,
+                [googleId || null, firstName || null, lastName || null, imageUrl || null, userId]
+            );
+            
+            // Re-fetch updated user
+            const updated = await pool.query(
+                'SELECT id, first_name, last_name, email, role, kyc_status FROM users WHERE id = $1',
+                [userId]
+            );
+            user = updated.rows[0];
+        } else {
+            // Create new user
+            const userId = uuidv4();
+            const result = await pool.query(
+                `INSERT INTO users (id, first_name, last_name, email, role, kyc_status, google_id, oauth_provider, profile_picture, created_at, updated_at)
+                 VALUES ($1, $2, $3, $4, 'buyer', 'pending', $5, 'google', $6, NOW(), NOW())
+                 RETURNING id, first_name, last_name, email, role, kyc_status`,
+                [userId, firstName || null, lastName || null, emailLower, googleId || null, imageUrl || null]
+            );
+            user = result.rows[0];
+        }
+
+        res.json({
+            success: true,
+            user: {
+                id: user.id,
+                name: `${user.first_name || ''} ${user.last_name || ''}`.trim() || 'User',
+                email: user.email,
+                role: user.role,
+                kyc_status: user.kyc_status,
+            }
+        });
+    } catch (err) {
+        console.error('[Google Sync Error]', err.message);
+        res.status(500).json({ error: 'Google sync failed' });
+    }
+});
+
+// ─── GET /auth/profile ────────────────────────────────────────────────────────
+router.get('/profile', requireUser, async (req, res) => {
+    try {
+        const userId = req.user.id;
+        const result = await pool.query(
+            `SELECT id, first_name, last_name, email, phone, location, profile_picture, role, kyc_status, kyc_document, preferences, status, created_at, updated_at
+             FROM users WHERE id = $1 LIMIT 1`,
+            [userId]
+        );
+        if (result.rows.length === 0) {
+            return res.status(404).json({ error: 'User not found' });
+        }
+        res.json({
+            success: true,
+            user: result.rows[0]
+        });
+    } catch (err) {
+        console.error('[GET Profile]', err.message);
+        res.status(500).json({ error: 'Failed to retrieve profile' });
+    }
+});
+
+// ─── PUT /auth/profile ────────────────────────────────────────────────────────
+router.put('/profile', requireUser, async (req, res) => {
+    try {
+        const userId = req.user.id;
+        const { firstName, lastName, phone, location, preferences, kycDocument } = req.body;
+
+        const fields = [];
+        const values = [];
+        let index = 1;
+
+        if (firstName !== undefined) {
+            fields.push(`first_name = $${index++}`);
+            values.push(firstName);
+        }
+        if (lastName !== undefined) {
+            fields.push(`last_name = $${index++}`);
+            values.push(lastName);
+        }
+        if (phone !== undefined) {
+            fields.push(`phone = $${index++}`);
+            values.push(phone);
+        }
+        if (location !== undefined) {
+            fields.push(`location = $${index++}`);
+            values.push(location);
+        }
+        if (preferences !== undefined) {
+            fields.push(`preferences = $${index++}::jsonb`);
+            values.push(JSON.stringify(preferences));
+        }
+        if (kycDocument !== undefined) {
+            fields.push(`kyc_document = $${index++}::jsonb`);
+            values.push(JSON.stringify(kycDocument));
+            fields.push(`kyc_status = $${index++}`);
+            values.push('pending');
+        }
+
+        if (fields.length === 0) {
+            return res.json({ success: true, message: 'No fields to update' });
+        }
+
+        fields.push('updated_at = NOW()');
+        values.push(userId);
+
+        await pool.query(
+            `UPDATE users
+             SET ${fields.join(', ')}
+             WHERE id = $${index}`,
+            values
+        );
+
+        res.json({ success: true, message: 'Profile updated successfully' });
+    } catch (err) {
+        console.error('[PUT Profile]', err.message);
+        res.status(500).json({ error: 'Failed to update profile' });
+    }
+});
+
+// ─── DELETE /auth/profile ─────────────────────────────────────────────────────
+router.delete('/profile', requireUser, async (req, res) => {
+    try {
+        const userId = req.user.id;
+        await pool.query('DELETE FROM users WHERE id = $1', [userId]);
+        res.json({ success: true, message: 'Account deleted successfully' });
+    } catch (err) {
+        console.error('[DELETE Profile]', err.message);
+        res.status(500).json({ error: 'Failed to delete account' });
+    }
+});
+
+// ─── POST /auth/change-password ───────────────────────────────────────────────
+router.post('/change-password', requireUser, async (req, res) => {
+    try {
+        const userId = req.user.id;
+        const { currentPassword, newPassword } = req.body;
+
+        if (!currentPassword || !newPassword) {
+            return res.status(400).json({ error: 'Current and new password are required' });
+        }
+
+        const userResult = await pool.query('SELECT password_hash FROM users WHERE id = $1 LIMIT 1', [userId]);
+        if (userResult.rows.length === 0) {
+            return res.status(404).json({ error: 'User not found' });
+        }
+
+        const user = userResult.rows[0];
+        if (!user.password_hash) {
+            return res.status(400).json({ error: 'OAuth users do not have a password' });
+        }
+
+        const valid = await bcrypt.compare(currentPassword, user.password_hash);
+        if (!valid) {
+            return res.status(401).json({ error: 'Invalid current password' });
+        }
+
+        const newHash = await bcrypt.hash(newPassword, 12);
+        await pool.query('UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2', [newHash, userId]);
+
+        res.json({ success: true, message: 'Password updated successfully' });
+    } catch (err) {
+        console.error('[Change Password]', err.message);
+        res.status(500).json({ error: 'Failed to update password' });
+    }
+});
+
+// ─── POST /auth/avatar ───────────────────────────────────────────────────────
+router.post('/avatar', requireUser, avatarUpload.single('avatar'), async (req, res) => {
+    try {
+        const userId = req.user.id;
+
+        if (!req.file) {
+            return res.status(400).json({ error: 'No image file provided' });
+        }
+
+        let avatarUrl;
+
+        if (uploadToCDN) {
+            // Production path: upload to GCS CDN
+            avatarUrl = await uploadToCDN(
+                req.file.buffer,
+                req.file.mimetype,
+                'avatars/'
+            );
+        } else {
+            // Dev fallback: store as base64 data URL (in-memory DB only)
+            const b64 = req.file.buffer.toString('base64');
+            avatarUrl = `data:${req.file.mimetype};base64,${b64}`;
+        }
+
+        await pool.query(
+            'UPDATE users SET profile_picture = $1, updated_at = NOW() WHERE id = $2',
+            [avatarUrl, userId]
+        );
+
+        res.json({ success: true, avatar_url: avatarUrl });
+    } catch (err) {
+        console.error('[POST Avatar]', err.message);
+        res.status(500).json({ error: 'Failed to upload avatar' });
     }
 });
 

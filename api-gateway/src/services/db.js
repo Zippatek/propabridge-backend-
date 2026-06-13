@@ -75,7 +75,7 @@ async function resolvePropertyMedia(properties) {
     // Fetch from property_media (source of truth)
     const { rows } = await pool.query(
         `SELECT property_id, url FROM property_media 
-         WHERE property_id = ANY($1::integer[]) 
+         WHERE property_id = ANY($1::uuid[]) 
          ORDER BY property_id, position ASC`,
         [ids]
     );
@@ -112,7 +112,7 @@ async function getPropertyMedia(propertyIds) {
     try {
         const { rows } = await pool.query(
             `SELECT property_id, url FROM property_media 
-             WHERE property_id = ANY($1::integer[]) 
+             WHERE property_id = ANY($1::uuid[]) 
              ORDER BY property_id, position ASC`,
             [ids]
         );
@@ -431,9 +431,9 @@ function mapPropertyRow(row, media = null) {
     else if (city.includes("kano")) cityCode = "KAN";
     else if (city.includes("port harcourt")) cityCode = "PHC";
 
-    // Use external_property_id if available, else generate consistent ID
-    const property_id = (row.details && row.details.external_property_id) 
-        ? row.details.external_property_id 
+    // Use property_id column or external_property_id if available, else generate consistent ID
+    const property_id = row.property_id || (row.details && row.details.external_property_id) 
+        ? (row.property_id || row.details.external_property_id) 
         : `PB-${cityCode}-${String(row.id).padStart(4, '0')}`;
 
     // Spread the raw row first so every DB column (year_built, title_issued_date,
@@ -451,8 +451,8 @@ function mapPropertyRow(row, media = null) {
         priceLabel: priceLabel,
         areaLabel: row.details?.area_label || null,
         landArea: row.lot_size || row.details?.lot_size || null,
-        location: row.address,
-        neighbourhood: row.neighborhood || row.area,
+        location: row.address || row.location,
+        neighbourhood: row.neighborhood || row.neighbourhood || row.area,
         finishing: row.condition || row.construction_status || "Fully Finished",
         transaction_type: transaction_type,
         agent: row.agent?.name || "Propabridge",
@@ -550,7 +550,7 @@ async function getProperties(filters = {}) {
         conditions.push(`featured = true`);
     }
     if (filters.property_id) {
-        conditions.push(`(details->>'external_property_id' = $${idx++} OR id::text = $${idx - 1})`);
+        conditions.push(`(property_id = $${idx++} OR details->>'external_property_id' = $${idx - 1} OR id::text = $${idx - 1})`);
         values.push(filters.property_id);
     }
 
@@ -577,7 +577,7 @@ async function getProperties(filters = {}) {
 
 async function getProperty(propertyId) {
     const result = await pool.query(
-        `SELECT * FROM properties WHERE details->>'external_property_id' = $1 OR id::text = $1 OR slug = $1`,
+        `SELECT * FROM properties WHERE property_id = $1 OR details->>'external_property_id' = $1 OR id::text = $1 OR slug = $1`,
         [propertyId]
     );
     if (!result.rows[0]) return null;
@@ -679,7 +679,7 @@ async function updateProperty(propertyId, updates) {
             const query = `
                 UPDATE properties 
                 SET ${setClauses.join(', ')} 
-                WHERE id::text = $${idx} OR details->>'external_property_id' = $${idx}
+                WHERE property_id = $${idx} OR id::text = $${idx} OR details->>'external_property_id' = $${idx}
                 RETURNING *
             `;
 
@@ -712,7 +712,7 @@ async function updateProperty(propertyId, updates) {
 
 async function deleteProperty(propertyId) {
     const result = await pool.query(
-        `DELETE FROM properties WHERE id::text = $1 OR details->>'external_property_id' = $1 RETURNING id`,
+        `DELETE FROM properties WHERE property_id = $1 OR id::text = $1 OR details->>'external_property_id' = $1 RETURNING id`,
         [propertyId]
     );
     return result.rowCount > 0;

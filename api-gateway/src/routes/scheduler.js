@@ -151,10 +151,16 @@ router.get('/slots', async (req, res) => {
  *     tags: [Scheduler]
  *     summary: Get all scheduled appointments
  */
-router.get('/appointments', async (req, res) => {
+const { attachUser } = require('../middleware/auth');
+
+router.get('/appointments', attachUser, async (req, res) => {
     try {
+        const leadId = req.user ? req.user.id : (req.query.lead_id || req.query.user_id);
+        if (!leadId) {
+            return res.status(400).json({ error: 'lead_id is required' });
+        }
         const data = await getAppointments({
-            leadId: req.query.lead_id,
+            leadId,
             status: req.query.status,
         });
         res.json({ success: true, count: data.length, data });

@@ -10,6 +10,7 @@ CREATE TABLE IF NOT EXISTS users (
     role VARCHAR NOT NULL DEFAULT 'buyer' CHECK (role IN ('buyer', 'landlord', 'agent', 'admin')),
     first_name VARCHAR,
     last_name VARCHAR,
+    password_hash VARCHAR,
     profile_picture VARCHAR,
     bio TEXT,
     location VARCHAR,
@@ -62,16 +63,33 @@ CREATE TABLE listings (
     verified BOOLEAN DEFAULT false,
     featured BOOLEAN DEFAULT false,
     description TEXT,
+    overview TEXT,
     images JSONB,
     amenities JSONB,
     owner_id UUID REFERENCES users(id) ON DELETE CASCADE,
+    agency_id UUID,
+    listing_type VARCHAR,
+    verification_status VARCHAR DEFAULT 'draft',
+    details JSONB DEFAULT '{}'::jsonb,
     fraud_score NUMERIC,
     fraud_flags JSONB,
     views INTEGER DEFAULT 0,
     favorites INTEGER DEFAULT 0,
     match_score NUMERIC,
+    sort_order INTEGER DEFAULT 0,
+    deleted_at TIMESTAMP,
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP
+);
+
+-- Property Media Table
+CREATE TABLE IF NOT EXISTS property_media (
+    id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    property_id UUID NOT NULL REFERENCES listings(id) ON DELETE CASCADE,
+    url         TEXT NOT NULL,
+    type        VARCHAR(20) DEFAULT 'image',
+    position    INTEGER DEFAULT 0,
+    created_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 -- Chat Sessions Table (AI agent conversation sessions)
