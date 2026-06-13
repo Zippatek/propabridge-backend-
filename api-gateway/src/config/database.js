@@ -133,14 +133,89 @@ class LazyPool extends EventEmitter {
 
                 for (const file of files) {
                     let sql = fs.readFileSync(path.join(migrationsDir, file), 'utf8');
-                    // Clean pg-mem unsupported IF EXISTS / IF NOT EXISTS syntax
-                    sql = sql.replace(/\bIF\s+EXISTS\b/gi, '');
-                    sql = sql.replace(/\bIF\s+NOT\s+EXISTS\b/gi, '');
-                    try {
-                        memDb.public.none(sql);
-                    } catch (migrationErr) {
-                        // Suppress migration errors in pg-mem to stay robust
-                        // console.log(`[pg-mem] Skipped migration ${file} due to: ${migrationErr.message}`);
+                    
+                    // Clean pg-mem unsupported syntax
+                    // Replace GEOGRAPHY(...) and GEOMETRY(...) with TEXT
+                    sql = sql.replace(/\bGEOGRAPHY\s*\([^)]*\)/gi, 'TEXT');
+                    sql = sql.replace(/\bGEOMETRY\s*\([^)]*\)/gi, 'TEXT');
+                    
+                    // 1. Strip comments
+                    let cleanSql = sql.replace(/--.*$/gm, '');
+                    cleanSql = cleanSql.replace(/\/\*[\s\S]*?\*\//g, '');
+
+                    // 2. Split by semicolon, respecting single/double/dollar quotes
+                    const statements = [];
+                    let current = '';
+                    let inQuote = false;
+                    let quoteChar = null;
+                    let inDollarQuote = false;
+                    let dollarTag = null;
+
+                    for (let i = 0; i < cleanSql.length; i++) {
+                        const char = cleanSql[i];
+                        
+                        if (inDollarQuote) {
+                            current += char;
+                            if (char === '$' && cleanSql.slice(i - dollarTag.length + 1, i + 1) === dollarTag) {
+                                inDollarQuote = false;
+                                dollarTag = null;
+                            }
+                        } else if (inQuote) {
+                            current += char;
+                            if (char === quoteChar) {
+                                if (cleanSql[i - 1] !== '\\') {
+                                    inQuote = false;
+                                    quoteChar = null;
+                                }
+                            }
+                        } else {
+                            if (char === '\'' || char === '"') {
+                                inQuote = true;
+                                quoteChar = char;
+                                current += char;
+                            } else if (char === '$' && cleanSql.slice(i).match(/^\$[a-zA-Z_0-9]*\$/)) {
+                                const match = cleanSql.slice(i).match(/^\$[a-zA-Z_0-9]*\$/)[0];
+                                inDollarQuote = true;
+                                dollarTag = match;
+                                current += match;
+                                i += match.length - 1;
+                            } else if (char === ';') {
+                                statements.push(current.trim());
+                                current = '';
+                            } else {
+                                current += char;
+                            }
+                        }
+                    }
+                    if (current.trim()) {
+                        statements.push(current.trim());
+                    }
+
+                    // 3. Execute each statement
+                    for (let stmt of statements) {
+                        if (!stmt) continue;
+                        
+                        // Clean USING GIST (pg-mem doesn't support GIST indices)
+                        stmt = stmt.replace(/\bUSING\s+GIST\b/gi, '');
+                        // Strip IF EXISTS / IF NOT EXISTS since pg-mem fails on column-level checks
+                        stmt = stmt.replace(/\bIF\s+EXISTS\b/gi, '');
+                        stmt = stmt.replace(/\bIF\s+NOT\s+EXISTS\b/gi, '');
+
+                        try {
+                            memDb.public.none(stmt);
+                        } catch (stmtErr) {
+                            const msg = stmtErr.message.toLowerCase();
+                            // Skip common idempotent/safe database execution errors
+                            if (
+                                msg.includes('already exists') ||
+                                msg.includes('duplicate key') ||
+                                msg.includes('duplicate column') ||
+                                msg.includes('does not exist')
+                            ) {
+                                continue;
+                            }
+                            console.log(`[pg-mem] Warning: skipped statement in ${file} due to: ${stmtErr.message}`);
+                        }
                     }
                 }
                 console.log('[pg-mem] Migrations sequence completed.');
@@ -163,6 +238,93 @@ class LazyPool extends EventEmitter {
                     console.log('[pg-mem] Created compatibility view listings.');
                 } catch (e) {
                     // ignore if already exists
+                }
+
+                // Compatibility layer for migrations that fail/skip in pg-mem
+                try {
+                    memDb.public.none('CREATE TABLE developers (id UUID PRIMARY KEY, name VARCHAR(255), slug VARCHAR(255), created_at TIMESTAMPTZ, updated_at TIMESTAMPTZ);');
+                    console.log('[pg-mem] Created developers table.');
+                } catch (e) {
+                    // ignore
+                }
+                try {
+                    memDb.public.none('CREATE TABLE listing_verifications (id UUID PRIMARY KEY, listing_id VARCHAR(255), trust_score INTEGER, trust_score_band VARCHAR(255));');
+                    console.log('[pg-mem] Created listing_verifications table.');
+                } catch (e) {
+                    // ignore
+                }
+                try {
+                    memDb.public.none(`
+                        CREATE TABLE IF NOT EXISTS commissions (
+                            id                  UUID PRIMARY KEY,
+                            agency_id           UUID NOT NULL REFERENCES agencies(id) ON DELETE CASCADE,
+                            lead_id             VARCHAR REFERENCES leads(id) ON DELETE SET NULL,
+                            property_id         VARCHAR,
+                            property_title      VARCHAR,
+                            buyer_name          VARCHAR,
+                            sale_price_ngn      NUMERIC NOT NULL,
+                            commission_rate     NUMERIC NOT NULL,
+                            commission_ngn      NUMERIC NOT NULL,
+                            status              VARCHAR NOT NULL DEFAULT 'pending',
+                            closing_date        TIMESTAMP,
+                            paid_at             TIMESTAMP,
+                            payout_reference    VARCHAR,
+                            notes               TEXT,
+                            created_at          TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                            updated_at          TIMESTAMP
+                        );
+                    `);
+                    console.log('[pg-mem] Created commissions table.');
+                } catch (e) {
+                    // ignore
+                }
+                try {
+                    memDb.public.none('ALTER TABLE properties ADD COLUMN neighborhood VARCHAR;');
+                    console.log('[pg-mem] Added neighborhood column to properties.');
+                } catch (e) {
+                    // ignore
+                }
+                try {
+                    memDb.public.none('ALTER TABLE properties ADD COLUMN previous_price VARCHAR;');
+                    console.log('[pg-mem] Added previous_price column to properties.');
+                } catch (e) {
+                    // ignore
+                }
+                try {
+                    memDb.public.none('ALTER TABLE properties ADD COLUMN cover_image_url VARCHAR;');
+                    console.log('[pg-mem] Added cover_image_url column to properties.');
+                } catch (e) {
+                    // ignore
+                }
+                try {
+                    memDb.public.none('ALTER TABLE properties ADD COLUMN developer_id UUID;');
+                    console.log('[pg-mem] Added developer_id column to properties.');
+                } catch (e) {
+                    // ignore
+                }
+                try {
+                    memDb.public.none('ALTER TABLE properties ADD COLUMN units_available INTEGER;');
+                    console.log('[pg-mem] Added units_available column to properties.');
+                } catch (e) {
+                    // ignore
+                }
+                try {
+                    memDb.public.none('ALTER TABLE properties ADD COLUMN agency_id UUID;');
+                    console.log('[pg-mem] Added agency_id column to properties.');
+                } catch (e) {
+                    // ignore
+                }
+                try {
+                    memDb.public.none('ALTER TABLE properties ADD COLUMN is_land BOOLEAN DEFAULT FALSE;');
+                    console.log('[pg-mem] Added is_land column to properties.');
+                } catch (e) {
+                    // ignore
+                }
+                try {
+                    memDb.public.none('ALTER TABLE properties ADD COLUMN has_site_plan BOOLEAN DEFAULT FALSE;');
+                    console.log('[pg-mem] Added has_site_plan column to properties.');
+                } catch (e) {
+                    // ignore
                 }
             }
         } catch (initErr) {

@@ -299,10 +299,7 @@ function buildAdminListingsWhere({ q, status, duplicatesOnly }) {
         idx++;
     }
     if (duplicatesOnly === 'true' || duplicatesOnly === '1') {
-        conditions.push(`l.slug IS NOT NULL AND (
-            SELECT COUNT(*)::int FROM properties dup
-            WHERE dup.deleted_at IS NULL AND dup.slug = l.slug
-        ) > 1`);
+        conditions.push(`dup.slug IS NOT NULL`);
     }
 
     return { where: `WHERE ${conditions.join(' AND ')}`, params, nextIdx: idx };
@@ -332,10 +329,7 @@ const ADMIN_LISTING_SELECT = `
     l.updated_at,
     a.name AS agency_name,
     a.id   AS agency_id,
-    (l.slug IS NOT NULL AND (
-        SELECT COUNT(*)::int FROM properties dup
-        WHERE dup.deleted_at IS NULL AND dup.slug = l.slug
-    ) > 1) AS duplicate_slug`;
+    (dup.slug IS NOT NULL) AS duplicate_slug`;
 
 async function fetchAllAdminListingsForExport() {
     const { rows } = await pool.query(
@@ -343,6 +337,13 @@ async function fetchAllAdminListingsForExport() {
          FROM properties l
          LEFT JOIN agencies a ON a.id = l.agency_id
          LEFT JOIN developers d ON d.id = l.developer_id
+         LEFT JOIN (
+             SELECT slug FROM (
+                 SELECT slug, COUNT(*) as cnt FROM properties
+                 WHERE deleted_at IS NULL AND slug IS NOT NULL
+                 GROUP BY slug
+             ) t WHERE cnt > 1
+         ) dup ON dup.slug = l.slug
          WHERE l.deleted_at IS NULL
          ORDER BY COALESCE(d.name, ''), l.title ASC NULLS LAST`,
     );
@@ -418,6 +419,13 @@ router.get('/listings', verifyAdminRole, async (req, res) => {
              FROM properties l
              LEFT JOIN agencies a ON a.id = l.agency_id
              LEFT JOIN developers d ON d.id = l.developer_id
+             LEFT JOIN (
+                 SELECT slug FROM (
+                     SELECT slug, COUNT(*) as cnt FROM properties
+                     WHERE deleted_at IS NULL AND slug IS NOT NULL
+                     GROUP BY slug
+                 ) t WHERE cnt > 1
+             ) dup ON dup.slug = l.slug
              ${where}
              ORDER BY l.created_at DESC
              LIMIT $${idx} OFFSET $${idx + 1}`,
@@ -425,7 +433,16 @@ router.get('/listings', verifyAdminRole, async (req, res) => {
         );
 
         const { rows: countRows } = await pool.query(
-            `SELECT COUNT(*)::int AS count FROM properties l ${where}`,
+            `SELECT COUNT(*)::int AS count 
+             FROM properties l 
+             LEFT JOIN (
+                 SELECT slug FROM (
+                     SELECT slug, COUNT(*) as cnt FROM properties
+                     WHERE deleted_at IS NULL AND slug IS NOT NULL
+                     GROUP BY slug
+                 ) t WHERE cnt > 1
+             ) dup ON dup.slug = l.slug
+             ${where}`,
             params,
         );
 
