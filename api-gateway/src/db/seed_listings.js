@@ -1,5 +1,34 @@
 const { pool } = require('../config/database');
 
+const getCanonicalPropertyType = (category) => {
+    const cat = String(category || '').toLowerCase().trim();
+    if (['apartment', 'flat', 'flats, detached duplexes'].includes(cat)) {
+        return 'apartment';
+    }
+    if (['house', 'detached', 'semi_detached', 'semi-detached', 'terrace', 'terraced duplex', 'townhouse', 'residential', 'terrace house', 'detached house', 'semi-detached duplex', 'detached duplex'].some(x => cat.includes(x))) {
+        return 'house';
+    }
+    if (cat.includes('duplex')) {
+        return 'duplex';
+    }
+    if (cat.includes('bungalow')) {
+        return 'bungalow';
+    }
+    if (cat.includes('land')) {
+        return 'land';
+    }
+    if (['shop', 'commercial', 'mixed-use', 'office', 'retail', 'warehouse'].some(x => cat.includes(x))) {
+        return 'commercial';
+    }
+    if (cat.includes('villa')) {
+        return 'villa';
+    }
+    if (cat.includes('penthouse')) {
+        return 'penthouse';
+    }
+    return 'house';
+};
+
 // Extract properties exactly as defined in the CMS specification
 const listingsData = [
     {
@@ -403,6 +432,16 @@ const seedDatabase = async () => {
             }
         } catch (e) { } // Ignore if users table doesn't exist yet in mock
 
+        // Check if properties has images column
+        let hasImagesColumn = false;
+        try {
+            const checkColResult = await client.query(`
+                SELECT 1 FROM information_schema.columns 
+                WHERE table_schema = 'public' AND table_name = 'properties' AND column_name = 'images'
+            `);
+            hasImagesColumn = checkColResult && checkColResult.rows && checkColResult.rows.length > 0;
+        } catch (e) { }
+
         console.log(`Using owner_id: ${userId}`);
         const seededIds = listingsData.map((d) => d.property_id);
         await client.query('DELETE FROM properties WHERE property_id = ANY($1::text[])', [seededIds]);
@@ -410,31 +449,74 @@ const seedDatabase = async () => {
         for (const data of listingsData) {
             console.log(`Inserting listing: [${data.property_id}] ${data.title}`);
             const listingType = String(data.transaction_type || '').toLowerCase().includes('rent') ? 'rent' : 'sale';
-            const query = `
-                INSERT INTO properties (
-                    title, slug, property_id, listing_type, status, verification_status, price,
-                    location, neighbourhood, city, bedrooms, bathrooms, size_sqm, floors,
-                    finishing, property_type, overview, owner_id, images,
-                    verified, featured,
-                    created_at, updated_at
-                ) VALUES (
-                    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb, $20, $21,
-                    NOW(), NOW()
-                )
-            `;
             const verificationStatus = data.verified ? 'verified' : 'draft';
-            const params = [
-                data.title, data.slug, data.property_id, listingType,
-                'active', verificationStatus, data.price,
-                data.location, data.neighbourhood, data.city, data.bedrooms, data.bathrooms,
-                data.size_sqm || null, data.floors || null,
-                data.finishing || null,
-                (data.category || 'property').toLowerCase().replace(/\s+/g, '_'),
-                data.description, userId, JSON.stringify(data.images || []),
-                data.verified || false, data.featured || false,
-            ];
+            
+            let query;
+            let params;
+            if (hasImagesColumn) {
+                query = `
+                    INSERT INTO properties (
+                        title, slug, property_id, listing_type, status, verification_status, price,
+                        location, neighbourhood, city, bedrooms, bathrooms, size_sqm, floors,
+                        finishing, property_type, overview, owner_id, images,
+                        verified, featured,
+                        created_at, updated_at
+                    ) VALUES (
+                        $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb, $20, $21,
+                        NOW(), NOW()
+                    ) RETURNING id
+                `;
+                params = [
+                    data.title, data.slug, data.property_id, listingType,
+                    'active', verificationStatus, data.price,
+                    data.location, data.neighbourhood, data.city, data.bedrooms, data.bathrooms,
+                    data.size_sqm || null, data.floors || null,
+                    data.finishing || null,
+                    getCanonicalPropertyType(data.category),
+                    data.description, userId, JSON.stringify(data.images || []),
+                    data.verified || false, data.featured || false,
+                ];
+            } else {
+                query = `
+                    INSERT INTO properties (
+                        title, slug, property_id, listing_type, status, verification_status, price,
+                        location, neighbourhood, city, bedrooms, bathrooms, size_sqm, floors,
+                        finishing, property_type, overview, owner_id,
+                        verified, featured,
+                        created_at, updated_at
+                    ) VALUES (
+                        $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20,
+                        NOW(), NOW()
+                    ) RETURNING id
+                `;
+                params = [
+                    data.title, data.slug, data.property_id, listingType,
+                    'active', verificationStatus, data.price,
+                    data.location, data.neighbourhood, data.city, data.bedrooms, data.bathrooms,
+                    data.size_sqm || null, data.floors || null,
+                    data.finishing || null,
+                    getCanonicalPropertyType(data.category),
+                    data.description, userId,
+                    data.verified || false, data.featured || false,
+                ];
+            }
 
-            await client.query(query, params);
+            const insertResult = await client.query(query, params);
+            const dbId = insertResult.rows[0].id;
+
+            // Seed property_media table if images column does not exist
+            if (!hasImagesColumn && data.images && data.images.length > 0) {
+                for (let i = 0; i < data.images.length; i++) {
+                    try {
+                        await client.query(`
+                            INSERT INTO property_media (property_id, url, position)
+                            VALUES ($1, $2, $3)
+                        `, [dbId, data.images[i], i]);
+                    } catch (mediaErr) {
+                        // ignore/log
+                    }
+                }
+            }
         }
 
         if (typeof pool.connect === 'function') {
