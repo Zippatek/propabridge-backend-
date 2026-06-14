@@ -1039,9 +1039,20 @@ router.get('/admin/agencies', verifyAdminRole, async (req, res) => {
         const { rows } = await pool.query(
             `SELECT a.id, a.name, a.email, a.phone, a.address, a.status, a.commission_rate,
                     a.created_at,
-                    (SELECT COUNT(*) FROM properties WHERE agency_id = a.id) AS listings_count,
-                    (SELECT COUNT(*) FROM commissions WHERE agency_id = a.id AND status = 'paid') AS closings_count
+                    COALESCE(lc.listings_count, 0) AS listings_count,
+                    COALESCE(cc.closings_count, 0) AS closings_count
              FROM agencies a
+             LEFT JOIN (
+                 SELECT agency_id, COUNT(*) AS listings_count
+                 FROM properties
+                 GROUP BY agency_id
+             ) lc ON lc.agency_id = a.id
+             LEFT JOIN (
+                 SELECT agency_id, COUNT(*) AS closings_count
+                 FROM commissions
+                 WHERE status = 'paid'
+                 GROUP BY agency_id
+             ) cc ON cc.agency_id = a.id
              ORDER BY a.created_at DESC`
         );
         res.json({
