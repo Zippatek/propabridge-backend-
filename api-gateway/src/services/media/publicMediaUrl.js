@@ -26,7 +26,7 @@ const BLOCKED_MEDIA_HOSTS = new Set([
 ]);
 
 /** Prefixes used in the listings bucket (keep in sync with upload routes). */
-const OBJECT_PREFIXES = ['properties/', 'admin-listings/', 'normalized/', 'admin-plans/', 'agency-listings/'];
+const OBJECT_PREFIXES = ['properties/', 'admin-listings/', 'normalized/', 'admin-plans/', 'agency-listings/', 'blogs/'];
 
 function isBlockedMediaUrl(url) {
     if (!url || typeof url !== 'string') return false;
