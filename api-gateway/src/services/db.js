@@ -503,38 +503,38 @@ async function getProperties(filters = {}) {
 
     // Filter by verification status
     if (filters.verifiedOnly === true) {
-        conditions.push(`verification_status = 'verified'`);
+        conditions.push(`properties.verification_status = 'verified'`);
     }
 
     if (filters.transaction_type || filters.type) {
         const typeStr = (filters.transaction_type || filters.type).toLowerCase();
         if (typeStr !== 'all') {
             const dbType = typeStr.includes('rent') ? 'rent' : 'sale';
-            conditions.push(`listing_type = $${idx++}`);
+            conditions.push(`properties.listing_type = $${idx++}`);
             values.push(dbType);
         }
     }
     if (filters.status) {
         const statusStr = filters.status.toLowerCase();
         if (statusStr !== 'all') {
-            conditions.push(`LOWER(status) = $${idx++}`);
+            conditions.push(`LOWER(properties.status) = $${idx++}`);
             values.push(statusStr);
         }
     }
     if (filters.bedrooms) {
-        conditions.push(`bedrooms = $${idx++}`);
+        conditions.push(`properties.bedrooms = $${idx++}`);
         values.push(parseInt(filters.bedrooms));
     }
     if (filters.bathrooms) {
-        conditions.push(`bathrooms = $${idx++}`);
+        conditions.push(`properties.bathrooms = $${idx++}`);
         values.push(parseInt(filters.bathrooms));
     }
     if (filters.min_price) {
-        conditions.push(`price >= $${idx++}`);
+        conditions.push(`properties.price >= $${idx++}`);
         values.push(filters.min_price);
     }
     if (filters.max_price) {
-        conditions.push(`price <= $${idx++}`);
+        conditions.push(`properties.price <= $${idx++}`);
         values.push(filters.max_price);
     }
     if (filters.neighborhood_slug) {
@@ -553,7 +553,7 @@ async function getProperties(filters = {}) {
     if (filters.neighbourhood) {
         const term = `%${String(filters.neighbourhood).toLowerCase()}%`;
         conditions.push(
-            `(LOWER(COALESCE(neighborhood, '')) LIKE $${idx} OR LOWER(COALESCE(address, '')) LIKE $${idx} OR LOWER(COALESCE(area, '')) LIKE $${idx} OR LOWER(COALESCE(title, '')) LIKE $${idx})`,
+            `(LOWER(COALESCE(properties.neighborhood, '')) LIKE $${idx} OR LOWER(COALESCE(properties.address, '')) LIKE $${idx} OR LOWER(COALESCE(properties.area, '')) LIKE $${idx} OR LOWER(COALESCE(properties.title, '')) LIKE $${idx})`,
         );
         values.push(term);
         idx++;
@@ -564,34 +564,37 @@ async function getProperties(filters = {}) {
         
         if (cat && cat !== 'all') {
             // Note: Migration 026 guarantees lowercase slugs in the DB.
-            conditions.push(`property_type = $${idx++}`);
+            conditions.push(`properties.property_type = $${idx++}`);
             values.push(cat);
         }
     }
     if (filters.featured) {
-        conditions.push(`featured = true`);
+        conditions.push(`properties.featured = true`);
     }
     if (filters.property_id) {
-        conditions.push(`(property_id = $${idx++} OR details->>'external_property_id' = $${idx - 1} OR id::text = $${idx - 1})`);
+        conditions.push(`(properties.property_id = $${idx++} OR properties.details->>'external_property_id' = $${idx - 1} OR properties.id::text = $${idx - 1})`);
         values.push(filters.property_id);
     }
 
     // Hide soft-deleted rows from any caller. Wrapped in a try-tolerant check
     // via COALESCE so the query still works on environments that haven't run
     // migration 012 yet.
-    conditions.push(`(deleted_at IS NULL)`);
+    conditions.push(`(properties.deleted_at IS NULL)`);
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    const limit = filters.limit || 50;
+    const limitVal = parseInt(filters.limit) || 50;
+    values.push(limitVal);
+    const limitPlaceholder = `$${idx++}`;
 
     const query = `
-        SELECT *,
-            (SELECT lv.trust_score      FROM listing_verifications lv WHERE lv.listing_id = properties.id::text) AS trust_score,
-            (SELECT lv.trust_score_band FROM listing_verifications lv WHERE lv.listing_id = properties.id::text) AS trust_score_band
+        SELECT properties.*,
+            lv.trust_score AS trust_score,
+            lv.trust_score_band AS trust_score_band
         FROM properties
+        LEFT JOIN listing_verifications lv ON lv.listing_id = properties.id::text
         ${whereClause}
-        ORDER BY featured DESC, COALESCE(sort_order, 0) DESC, updated_at DESC
-        LIMIT ${limit}
+        ORDER BY properties.featured DESC, COALESCE(properties.sort_order, 0) DESC, properties.updated_at DESC
+        LIMIT ${limitPlaceholder}
     `;
 
     const result = await pool.query(query, values);
@@ -604,10 +607,11 @@ async function getProperty(propertyId) {
     const result = await pool.query(
         `SELECT p.*,
             d.name AS developer_name,
-            (SELECT lv.trust_score      FROM listing_verifications lv WHERE lv.listing_id = p.id::text) AS trust_score,
-            (SELECT lv.trust_score_band FROM listing_verifications lv WHERE lv.listing_id = p.id::text) AS trust_score_band
+            lv.trust_score AS trust_score,
+            lv.trust_score_band AS trust_score_band
         FROM properties p
         LEFT JOIN developers d ON d.id = p.developer_id
+        LEFT JOIN listing_verifications lv ON lv.listing_id = p.id::text
         WHERE p.details->>'external_property_id' = $1 OR p.id::text = $1 OR p.slug = $1`,
         [propertyId]
     );
