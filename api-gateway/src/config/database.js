@@ -61,7 +61,9 @@ class LazyPool extends EventEmitter {
                     user: process.env.DB_USER,
                     password: process.env.DB_PASS || process.env.DB_PASSWORD,
                     database: process.env.DB_NAME,
-                    connectionTimeoutMillis: 2000,
+                    // Unix sockets on Cloud Run cold-start need more time than TCP;
+                    // the Cloud SQL Auth Proxy may take a few seconds to initialize.
+                    connectionTimeoutMillis: 10000,
                 };
 
                 if (process.env.INSTANCE_CONNECTION_NAME) {
