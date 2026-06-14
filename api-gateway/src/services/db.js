@@ -85,13 +85,13 @@ async function resolvePropertyMedia(properties) {
     const list = isArray ? properties : [properties];
     if (list.length === 0) return properties;
 
-    const ids = list.map((p) => normalizePropertyId(p.id)).filter((id) => id != null);
+    const ids = list.map((p) => normalizePropertyId(p.id)).filter((id) => typeof id === 'number');
     if (ids.length === 0) return properties;
 
     // Fetch from property_media (source of truth)
     const { rows } = await pool.query(
         `SELECT property_id, url FROM property_media 
-         WHERE property_id = ANY($1::uuid[]) 
+         WHERE property_id = ANY($1::integer[]) 
          ORDER BY property_id, position ASC`,
         [ids]
     );
@@ -129,12 +129,14 @@ async function getPropertyMedia(propertyIds) {
     if (!propertyIds || propertyIds.length === 0) return {};
     
     // Support single ID or array
-    const ids = Array.isArray(propertyIds) ? propertyIds : [propertyIds];
+    const ids = (Array.isArray(propertyIds) ? propertyIds : [propertyIds])
+        .map((id) => normalizePropertyId(id))
+        .filter((id) => typeof id === 'number');
     
     try {
         const { rows } = await pool.query(
             `SELECT property_id, url FROM property_media 
-             WHERE property_id = ANY($1::uuid[]) 
+             WHERE property_id = ANY($1::integer[]) 
              ORDER BY property_id, position ASC`,
             [ids]
         );
