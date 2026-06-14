@@ -1373,10 +1373,9 @@ router.get('/results', verifyAdminRole, async (req, res) => {
                     'last_seen_at', pa.last_seen_at,
                     'created_at', pa.first_seen_at
                 )) AS issues,
-                -- Severity priority: high (3) > medium (2) > low (1)
-                CASE 
-                    WHEN 'high' = ANY(ARRAY_AGG(pa.severity)) THEN 'high'
-                    WHEN 'medium' = ANY(ARRAY_AGG(pa.severity)) THEN 'medium'
+                CASE MAX(CASE pa.severity WHEN 'high' THEN 3 WHEN 'medium' THEN 2 ELSE 1 END)
+                    WHEN 3 THEN 'high'
+                    WHEN 2 THEN 'medium'
                     ELSE 'low'
                 END as severity,
                 MAX(pa.last_seen_at) as created_at

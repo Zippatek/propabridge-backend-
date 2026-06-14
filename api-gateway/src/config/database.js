@@ -6,6 +6,12 @@ const { EventEmitter } = require('events');
 
 require('dotenv').config();
 
+console.log('Database Configuration Context:', {
+    DB_MEM: process.env.DB_MEM,
+    NODE_ENV: process.env.NODE_ENV,
+    DATABASE_URL: !!process.env.DATABASE_URL
+});
+
 const dbHost = (process.env.DB_HOST || '').trim();
 const hasCredentials =
     process.env.DB_USER &&
@@ -32,12 +38,18 @@ class LazyPool extends EventEmitter {
         if (this._initPromise) return this._initPromise;
         this._initPromise = (async () => {
             if (process.env.DB_MEM === 'true') {
+                if (process.env.NODE_ENV === 'production') {
+                    throw new Error("PostgreSQL connection required in production. pg-mem is disabled.");
+                }
                 console.log('ℹ️  DB_MEM=true set. Using in-memory pg-mem database.');
                 this._setupPgMem();
                 return;
             }
 
             if (!hasCredentials) {
+                if (process.env.NODE_ENV === 'production') {
+                    throw new Error("PostgreSQL credentials missing in production. pg-mem fallback is disabled.");
+                }
                 console.warn('⚠️  Database credentials missing. Using in-memory pg-mem database.');
                 this._setupPgMem();
                 return;
@@ -45,16 +57,28 @@ class LazyPool extends EventEmitter {
 
             // Attempt cloud DB connection with 2-second timeout
             try {
-                console.log(`Checking database connectivity to ${dbHost || 'localhost'}...`);
-                const tempPool = new Pool({
-                    host: dbHost || 'localhost',
-                    port: parseInt(process.env.DB_PORT) || 5432,
+                const connectionOptions = {
                     user: process.env.DB_USER,
                     password: process.env.DB_PASS || process.env.DB_PASSWORD,
                     database: process.env.DB_NAME,
-                    ssl: dbHost && !['localhost', '127.0.0.1', ''].includes(dbHost) ? { rejectUnauthorized: false } : false,
                     connectionTimeoutMillis: 2000,
-                });
+                };
+
+                if (process.env.INSTANCE_CONNECTION_NAME) {
+                    connectionOptions.host = `/cloudsql/${process.env.INSTANCE_CONNECTION_NAME}`;
+                    console.log(`Connecting via Cloud SQL socket: ${connectionOptions.host}`);
+                } else if (process.env.INSTANCE_UNIX_SOCKET) {
+                    connectionOptions.host = process.env.INSTANCE_UNIX_SOCKET;
+                    console.log(`Connecting via custom Unix socket: ${connectionOptions.host}`);
+                } else {
+                    connectionOptions.host = dbHost || 'localhost';
+                    connectionOptions.port = parseInt(process.env.DB_PORT) || 5432;
+                    connectionOptions.ssl = dbHost && !['localhost', '127.0.0.1', ''].includes(dbHost) ? { rejectUnauthorized: false } : false;
+                    console.log(`Connecting via TCP: ${connectionOptions.host}:${connectionOptions.port}`);
+                }
+
+                console.log(`Checking database connectivity to ${connectionOptions.host}...`);
+                const tempPool = new Pool(connectionOptions);
 
                 const client = await tempPool.connect();
                 await client.query('SELECT 1');
@@ -63,6 +87,10 @@ class LazyPool extends EventEmitter {
                 console.log('✅ Real database connection verified.');
                 this._realPool = tempPool;
             } catch (err) {
+                if (process.env.NODE_ENV === 'production') {
+                    console.error(`❌ CRITICAL: Real database connection failed in production: ${err.message}`);
+                    throw new Error(`PostgreSQL connection required in production. pg-mem fallback is disabled. Connection error: ${err.message}`);
+                }
                 console.warn(`⚠️  Real database connection failed (${err.message}). Falling back to in-memory pg-mem database!`);
                 this._setupPgMem();
             }
@@ -113,6 +141,173 @@ class LazyPool extends EventEmitter {
             returns: DataType.timestamp,
             implementation: () => new Date()
         });
+
+        // Register version()
+        memDb.public.registerFunction({
+            name: 'version',
+            returns: DataType.text,
+            implementation: () => 'pg-mem'
+        });
+
+        // Register trim(text)
+        memDb.public.registerFunction({
+            name: 'trim',
+            args: [DataType.text],
+            returns: DataType.text,
+            implementation: (x) => x == null ? null : x.trim()
+        });
+
+        // Register nullif(text, text)
+        memDb.public.registerFunction({
+            name: 'nullif',
+            args: [DataType.text, DataType.text],
+            returns: DataType.text,
+            implementation: (v1, v2) => v1 === v2 ? null : v1
+        });
+
+        // Register json_build_object (variadic text fallback)
+        memDb.public.registerFunction({
+            name: 'json_build_object',
+            argsVariadic: DataType.text,
+            returns: DataType.jsonb,
+            implementation: (...args) => {
+                const obj = {};
+                for (let i = 0; i < args.length; i += 2) {
+                    const key = args[i];
+                    const val = args[i + 1];
+                    if (key != null) {
+                        obj[key] = val;
+                    }
+                }
+                return obj;
+            }
+        });
+
+        // Register 20-arg json_build_object overload for property_audits (timestamptz)
+        memDb.public.registerFunction({
+            name: 'json_build_object',
+            args: [
+                DataType.text, DataType.text,
+                DataType.text, DataType.text,
+                DataType.text, DataType.text,
+                DataType.text, DataType.text,
+                DataType.text, DataType.text,
+                DataType.text, DataType.text,
+                DataType.text, DataType.text,
+                DataType.text, DataType.text,
+                DataType.text, DataType.timestamptz,
+                DataType.text, DataType.timestamptz
+            ],
+            returns: DataType.jsonb,
+            implementation: (...args) => {
+                const obj = {};
+                for (let i = 0; i < args.length; i += 2) {
+                    const key = args[i];
+                    const val = args[i + 1];
+                    if (key != null) {
+                        obj[key] = val;
+                    }
+                }
+                return obj;
+            }
+        });
+
+        // Register 20-arg json_build_object overload for property_audits (timestamp)
+        memDb.public.registerFunction({
+            name: 'json_build_object',
+            args: [
+                DataType.text, DataType.text,
+                DataType.text, DataType.text,
+                DataType.text, DataType.text,
+                DataType.text, DataType.text,
+                DataType.text, DataType.text,
+                DataType.text, DataType.text,
+                DataType.text, DataType.text,
+                DataType.text, DataType.text,
+                DataType.text, DataType.timestamp,
+                DataType.text, DataType.timestamp
+            ],
+            returns: DataType.jsonb,
+            implementation: (...args) => {
+                const obj = {};
+                for (let i = 0; i < args.length; i += 2) {
+                    const key = args[i];
+                    const val = args[i + 1];
+                    if (key != null) {
+                        obj[key] = val;
+                    }
+                }
+                return obj;
+            }
+        });
+
+        // Register regexp_replace (3 arguments)
+        memDb.public.registerFunction({
+            name: 'regexp_replace',
+            args: [DataType.text, DataType.text, DataType.text],
+            returns: DataType.text,
+            implementation: (source, pattern, replacement) => {
+                if (source == null || pattern == null || replacement == null) return null;
+                const regex = new RegExp(pattern);
+                return source.replace(regex, replacement);
+            }
+        });
+
+        // Register regexp_replace (4 arguments)
+        memDb.public.registerFunction({
+            name: 'regexp_replace',
+            args: [DataType.text, DataType.text, DataType.text, DataType.text],
+            returns: DataType.text,
+            implementation: (source, pattern, replacement, flags) => {
+                if (source == null || pattern == null || replacement == null) return null;
+                let regexFlags = '';
+                if (flags) {
+                    if (flags.includes('i')) regexFlags += 'i';
+                    if (flags.includes('g')) regexFlags += 'g';
+                }
+                const regex = new RegExp(pattern, regexFlags);
+                return source.replace(regex, replacement);
+            }
+        });
+
+        // Register to_timestamp
+        memDb.public.registerFunction({
+            name: 'to_timestamp',
+            args: [DataType.text, DataType.text],
+            returns: DataType.timestamptz,
+            implementation: (str, format) => {
+                if (!str) return null;
+                const cleaned = str.trim();
+                const d = new Date(cleaned);
+                if (Number.isNaN(d.getTime())) {
+                    const match = cleaned.match(/^(\d{4})-(\d{2})-(\d{2})\s+(\d{1,2}):(\d{2})/);
+                    if (match) {
+                        const [_, y, m, day, h, min] = match;
+                        return new Date(Date.UTC(parseInt(y), parseInt(m) - 1, parseInt(day), parseInt(h), parseInt(min)));
+                    }
+                    return null;
+                }
+                return d;
+            }
+        });
+
+        // Register ~ operator in pg_catalog
+        try {
+            const pgCatalog = memDb.schemas.get('pg_catalog');
+            pgCatalog.registerOperator({
+                operator: '~',
+                left: DataType.text,
+                right: DataType.text,
+                returns: DataType.bool,
+                implementation: (left, right) => {
+                    if (left == null || right == null) return null;
+                    const regex = new RegExp(right);
+                    return regex.test(left);
+                }
+            });
+        } catch (opErr) {
+            console.error('[pg-mem] Failed to register ~ operator:', opErr.message);
+        }
 
         // Run schema.sql and migrations to prepare in-memory DB
         try {

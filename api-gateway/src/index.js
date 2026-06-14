@@ -107,11 +107,22 @@ app.use('/call-recordings', require('./routes/call-recordings'));
 app.use(express.static(path.join(__dirname, '../public')));
 
 // API Status endpoint
-app.get('/api-status', (req, res) => {
+app.get('/api-status', async (req, res) => {
+  const dbConfig = require('./config/database');
+  let dbVersion = 'unknown';
+  try {
+    const { rows } = await dbConfig.pool.query('SELECT version()');
+    dbVersion = rows[0].version;
+  } catch (err) {
+    dbVersion = `error: ${err.message}`;
+  }
+
   res.json({
     name: '🏠 Propabridge AI Agent API',
     version: '2.0.0',
     status: 'running',
+    databaseMode: dbConfig.isMock ? 'pg-mem (mock)' : 'postgres (real)',
+    databaseVersion: dbVersion,
     ai: process.env.GEMINI_API_KEY ? 'Gemini connected' : 'Gemini key not set',
     whatsapp: process.env.TWILIO_ACCOUNT_SID ? 'Twilio connected' : 'Twilio not configured',
     endpoints: {
@@ -138,6 +149,9 @@ app.use(errorHandler);
 
 server.listen(PORT, async () => {
   logger.info(`API Gateway with WebSockets running on port ${PORT}`, { port: PORT });
+
+  const dbConfig = require('./config/database');
+  console.log(`[Startup] Database mode: ${dbConfig.isMock ? 'pg-mem (in-memory mock)' : 'postgres (real database)'}`);
 
   // Boot-time idempotent migrations (tracked in schema_migrations).
   try {
@@ -169,7 +183,6 @@ server.listen(PORT, async () => {
   }
 
   // Auto-seed in-memory database if running in local memory mode and empty
-  const dbConfig = require('./config/database');
   if (dbConfig.isMock) {
     console.log('ℹ️  In-memory DB fallback detected. Checking for properties to seed...');
     try {
