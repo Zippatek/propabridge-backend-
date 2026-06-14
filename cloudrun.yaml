@@ -42,6 +42,8 @@ spec:
           value: "34.172.235.60"
         - name: INSTANCE_UNIX_SOCKET
           value: /cloudsql/studio-6084005125-75144:us-central1:propabridge-database
+        - name: INSTANCE_CONNECTION_NAME
+          value: studio-6084005125-75144:us-central1:propabridge-database
         - name: GEMINI_API_KEY
           value: REPLACE_WITH_SECRET
         - name: TWILIO_ACCOUNT_SID
