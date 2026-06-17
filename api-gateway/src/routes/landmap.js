@@ -21,6 +21,20 @@ const { v4: uuidv4 } = require('uuid');
 const { pool } = require('../config/database');
 
 const router = express.Router();
+const { verifyTrustedProxy } = require('../middleware/auth');
+
+router.use((req, res, next) => {
+    const isPublicGet = (req.method === 'GET' || req.method === 'HEAD') && (
+        /^\/listings\/[^/]+\/plots\/?$/.test(req.path) ||
+        /^\/plots\/[^/]+\/?$/.test(req.path)
+    );
+    const isWebhook = req.method === 'POST' && req.path === '/webhooks/paystack';
+
+    if (isPublicGet || isWebhook) {
+        return next();
+    }
+    verifyTrustedProxy(req, res, next);
+});
 
 const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
 const PAYSTACK_SECRET = process.env.PAYSTACK_SECRET_KEY || '';
