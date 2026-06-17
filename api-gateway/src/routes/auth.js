@@ -131,10 +131,19 @@ router.post('/login', async (req, res) => {
     }
 });
 
-const { requireUser } = require('../middleware/auth');
+// Phase 1 — private routes require proxy proof-of-origin AND buyer role.
+// Public routes (login, register, google-sync) are intentionally left open;
+// they are called by NextAuth server-side before any session exists.
+const { verifyTrustedProxy, requireBuyer } = require('../middleware/auth');
+const PRIVATE = [verifyTrustedProxy, requireBuyer];
 
-// ─── POST /auth/google-sync ───────────────────────────────────────────────────
-router.post('/google-sync', async (req, res) => {
+// ─── POST /auth/google-sync ── PRIVATE (proxy-secret only, no buyer-role check) ──
+// Called server-side by the NextAuth JWT callback immediately after Google OAuth.
+// The user DB row may not exist yet, so requireBuyer cannot run here.
+// verifyTrustedProxy is sufficient to close the unauthenticated-create attack surface:
+// without the proxy secret, an external caller could provision arbitrary user rows
+// by submitting any email address.
+router.post('/google-sync', verifyTrustedProxy, async (req, res) => {
     try {
         const { email, name, googleId, imageUrl } = req.body;
 
@@ -204,7 +213,8 @@ router.post('/google-sync', async (req, res) => {
 });
 
 // ─── GET /auth/profile ────────────────────────────────────────────────────────
-router.get('/profile', requireUser, async (req, res) => {
+// ─── GET /auth/profile ── PRIVATE (proxy secret + buyer role) ───────────────
+router.get('/profile', ...PRIVATE, async (req, res) => {
     try {
         const userId = req.user.id;
         const result = await pool.query(
@@ -226,7 +236,8 @@ router.get('/profile', requireUser, async (req, res) => {
 });
 
 // ─── PUT /auth/profile ────────────────────────────────────────────────────────
-router.put('/profile', requireUser, async (req, res) => {
+// ─── PUT /auth/profile ── PRIVATE ───────────────────────────────────────────
+router.put('/profile', ...PRIVATE, async (req, res) => {
     try {
         const userId = req.user.id;
         const { firstName, lastName, phone, location, preferences, kycDocument } = req.body;
@@ -284,7 +295,8 @@ router.put('/profile', requireUser, async (req, res) => {
 });
 
 // ─── DELETE /auth/profile ─────────────────────────────────────────────────────
-router.delete('/profile', requireUser, async (req, res) => {
+// ─── DELETE /auth/profile ── PRIVATE ───────────────────────────────────────
+router.delete('/profile', ...PRIVATE, async (req, res) => {
     try {
         const userId = req.user.id;
         await pool.query('DELETE FROM users WHERE id = $1', [userId]);
@@ -296,7 +308,8 @@ router.delete('/profile', requireUser, async (req, res) => {
 });
 
 // ─── POST /auth/change-password ───────────────────────────────────────────────
-router.post('/change-password', requireUser, async (req, res) => {
+// ─── POST /auth/change-password ── PRIVATE ─────────────────────────────────
+router.post('/change-password', ...PRIVATE, async (req, res) => {
     try {
         const userId = req.user.id;
         const { currentPassword, newPassword } = req.body;
@@ -331,7 +344,8 @@ router.post('/change-password', requireUser, async (req, res) => {
 });
 
 // ─── POST /auth/avatar ───────────────────────────────────────────────────────
-router.post('/avatar', requireUser, avatarUpload.single('avatar'), async (req, res) => {
+// ─── POST /auth/avatar ── PRIVATE ───────────────────────────────────────────
+router.post('/avatar', ...PRIVATE, avatarUpload.single('avatar'), async (req, res) => {
     try {
         const userId = req.user.id;
 
