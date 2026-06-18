@@ -114,7 +114,7 @@ app.use('/agency', require('./routes/agency'));
 
 // —— PRIVATE routes —— (buyer dashboard proxy; require trusted Next.js origin)
 app.use('/api',           verifyTrustedProxy, require('./routes/api'));
-app.use('/leads',         verifyTrustedProxy, require('./routes/leads'));
+app.use('/leads',         require('./routes/leads'));
 app.use('/landmap',       require('./routes/landmap'));
 app.use('/payments',      require('./routes/payments'));
 app.use('/upload',        verifyTrustedProxy, require('./routes/upload'));
