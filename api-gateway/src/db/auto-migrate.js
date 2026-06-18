@@ -170,6 +170,40 @@ async function runStartupMigrations() {
             }
         }
 
+        // Ensure property_media is dropped if it has legacy UUID type
+        const { rows: mediaExistsRows } = await client.query(`
+            SELECT EXISTS (
+                SELECT FROM pg_tables 
+                WHERE schemaname = 'public' 
+                AND tablename = 'property_media'
+            )
+        `);
+        const mediaTableExists = mediaExistsRows[0] && mediaExistsRows[0].exists;
+
+        if (mediaTableExists) {
+            console.log('[Startup] Checking if property_media table is legacy UUID type...');
+            await client.query('BEGIN');
+            try {
+                await client.query(`
+                    DO $$
+                    BEGIN
+                        IF EXISTS (
+                            SELECT 1 FROM information_schema.columns 
+                            WHERE table_name = 'property_media' AND column_name = 'property_id' AND data_type = 'uuid'
+                        ) THEN
+                            DROP TABLE property_media CASCADE;
+                        END IF;
+                    END $$;
+                `);
+                await client.query('COMMIT');
+                console.log('[Startup] Checked property_media table.');
+            } catch (mediaErr) {
+                await client.query('ROLLBACK');
+                console.error('[Startup] Failed to check/drop legacy property_media table:', mediaErr.message);
+                throw mediaErr;
+            }
+        }
+
         await client.query(`
             CREATE TABLE IF NOT EXISTS schema_migrations (
                 filename   VARCHAR PRIMARY KEY,
