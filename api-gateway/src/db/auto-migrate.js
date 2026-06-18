@@ -23,6 +23,36 @@ async function runStartupMigrations() {
 
     const client = await pool.connect();
     try {
+        // Check if users table exists. If not, initialize schema.sql
+        const { rows: tableExistsRows } = await client.query(`
+            SELECT EXISTS (
+                SELECT FROM pg_tables 
+                WHERE schemaname = 'public' 
+                AND tablename = 'users'
+            )
+        `);
+        const usersTableExists = tableExistsRows[0] && tableExistsRows[0].exists;
+
+        if (!usersTableExists) {
+            console.log('[Startup] Fresh database detected. Initializing schema.sql...');
+            const schemaPath = path.join(__dirname, 'schema.sql');
+            if (fs.existsSync(schemaPath)) {
+                const schemaSQL = fs.readFileSync(schemaPath, 'utf8');
+                await client.query('BEGIN');
+                try {
+                    await client.query(schemaSQL);
+                    await client.query('COMMIT');
+                    console.log('[Startup] Database schema successfully initialized.');
+                } catch (schemaErr) {
+                    await client.query('ROLLBACK');
+                    console.error('[Startup] Failed to initialize database schema:', schemaErr.message);
+                    throw schemaErr;
+                }
+            } else {
+                console.warn('[Startup] Warning: schema.sql not found at', schemaPath);
+            }
+        }
+
         await client.query(`
             CREATE TABLE IF NOT EXISTS schema_migrations (
                 filename   VARCHAR PRIMARY KEY,
