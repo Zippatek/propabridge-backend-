@@ -79,12 +79,26 @@ class LazyPool extends EventEmitter {
                     console.log(`Connecting via TCP: ${connectionOptions.host}:${connectionOptions.port}`);
                 }
 
-                console.log(`Checking database connectivity to ${connectionOptions.host}...`);
+                 console.log(`Checking database connectivity to ${connectionOptions.host}...`);
                 const tempPool = new Pool(connectionOptions);
 
-                const client = await tempPool.connect();
-                await client.query('SELECT 1');
-                client.release();
+                let client;
+                let retries = 5;
+                while (retries > 0) {
+                    try {
+                        client = await tempPool.connect();
+                        await client.query('SELECT 1');
+                        client.release();
+                        break;
+                    } catch (connErr) {
+                        retries--;
+                        if (retries === 0) {
+                            throw connErr;
+                        }
+                        console.warn(`⚠️ Database connection attempt failed (${connErr.message}). Retrying in 2 seconds... (${retries} attempts left)`);
+                        await new Promise((resolve) => setTimeout(resolve, 2000));
+                    }
+                }
 
                 console.log('✅ Real database connection verified.');
                 this._realPool = tempPool;
