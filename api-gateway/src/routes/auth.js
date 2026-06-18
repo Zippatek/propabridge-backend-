@@ -206,7 +206,7 @@ router.post('/google-sync', proxyRoute(async (req, res) => {
         console.error('[Google Sync Error]', err.message);
         res.status(500).json({ error: 'Google sync failed' });
     }
-});
+}));
 
 // ─── GET /auth/profile ────────────────────────────────────────────────────────
 // ─── GET /auth/profile ── PRIVATE (proxy secret + buyer role) ───────────────
@@ -229,7 +229,7 @@ router.get('/profile', buyerRoute(async (req, res) => {
         console.error('[GET Profile]', err.message);
         res.status(500).json({ error: 'Failed to retrieve profile' });
     }
-});
+}));
 
 // ─── PUT /auth/profile ────────────────────────────────────────────────────────
 // ─── PUT /auth/profile ── PRIVATE ───────────────────────────────────────────
@@ -288,7 +288,7 @@ router.put('/profile', buyerRoute(async (req, res) => {
         console.error('[PUT Profile]', err.message);
         res.status(500).json({ error: 'Failed to update profile' });
     }
-});
+}));
 
 // ─── DELETE /auth/profile ─────────────────────────────────────────────────────
 // ─── DELETE /auth/profile ── PRIVATE ───────────────────────────────────────
@@ -301,7 +301,7 @@ router.delete('/profile', buyerRoute(async (req, res) => {
         console.error('[DELETE Profile]', err.message);
         res.status(500).json({ error: 'Failed to delete account' });
     }
-});
+}));
 
 // ─── POST /auth/change-password ───────────────────────────────────────────────
 // ─── POST /auth/change-password ── PRIVATE ─────────────────────────────────
@@ -337,7 +337,7 @@ router.post('/change-password', buyerRoute(async (req, res) => {
         console.error('[Change Password]', err.message);
         res.status(500).json({ error: 'Failed to update password' });
     }
-});
+}));
 
 // ─── POST /auth/avatar ───────────────────────────────────────────────────────
 // ─── POST /auth/avatar ── PRIVATE ───────────────────────────────────────────
@@ -374,6 +374,6 @@ router.post('/avatar', buyerRoute(avatarUpload.single('avatar'), async (req, res
         console.error('[POST Avatar]', err.message);
         res.status(500).json({ error: 'Failed to upload avatar' });
     }
-});
+}));
 
 module.exports = router;
