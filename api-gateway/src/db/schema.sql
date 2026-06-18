@@ -82,14 +82,51 @@ CREATE TABLE listings (
     updated_at TIMESTAMP
 );
 
--- Property Media Table
-CREATE TABLE IF NOT EXISTS property_media (
-    id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    property_id UUID NOT NULL REFERENCES listings(id) ON DELETE CASCADE,
-    url         TEXT NOT NULL,
-    type        VARCHAR(20) DEFAULT 'image',
-    position    INTEGER DEFAULT 0,
-    created_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+-- Properties Table
+DROP TABLE IF EXISTS properties CASCADE;
+CREATE TABLE properties (
+    id SERIAL PRIMARY KEY,
+    title VARCHAR,
+    slug VARCHAR,
+    property_id VARCHAR UNIQUE,
+    status VARCHAR,
+    price VARCHAR,
+    location VARCHAR,
+    neighbourhood VARCHAR,
+    city VARCHAR,
+    bedrooms VARCHAR,
+    bathrooms VARCHAR,
+    size_sqm VARCHAR,
+    plot_sqm VARCHAR,
+    parking VARCHAR,
+    floors VARCHAR,
+    year_built VARCHAR,
+    finishing VARCHAR,
+    transaction_type VARCHAR,
+    property_type VARCHAR,
+    listing_type VARCHAR,
+    description TEXT,
+    images JSONB,
+    amenities JSONB,
+    agency_id UUID,
+    owner_id UUID REFERENCES users(id) ON DELETE CASCADE,
+    verified BOOLEAN DEFAULT false,
+    featured BOOLEAN DEFAULT false,
+    cover_image_url VARCHAR,
+    previous_price NUMERIC,
+    verification_status VARCHAR DEFAULT 'draft',
+    address VARCHAR,
+    neighborhood VARCHAR,
+    intent VARCHAR,
+    currency VARCHAR DEFAULT 'NGN',
+    payment_plan VARCHAR,
+    sort_order INTEGER DEFAULT 0,
+    deleted_at TIMESTAMP,
+    views INTEGER DEFAULT 0,
+    favorites INTEGER DEFAULT 0,
+    details JSONB DEFAULT '{}'::jsonb,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP
 );
 
 -- Chat Sessions Table (AI agent conversation sessions)
@@ -209,7 +246,7 @@ CREATE TABLE IF NOT EXISTS neighborhoods (
 -- Admin Fraud Alerts Table
 CREATE TABLE IF NOT EXISTS admin_fraud_alerts (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    listing_id UUID REFERENCES listings(id) ON DELETE CASCADE,
+    listing_id INTEGER REFERENCES properties(id) ON DELETE CASCADE,
     listing_title VARCHAR,
     fraud_score NUMERIC,
     flags JSONB,

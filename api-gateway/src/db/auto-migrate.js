@@ -53,6 +53,123 @@ async function runStartupMigrations() {
             }
         }
 
+        // Check if properties table exists
+        const { rows: propExistsRows } = await client.query(`
+            SELECT EXISTS (
+                SELECT FROM pg_tables 
+                WHERE schemaname = 'public' 
+                AND tablename = 'properties'
+            )
+        `);
+        const propertiesTableExists = propExistsRows[0] && propExistsRows[0].exists;
+
+        if (!propertiesTableExists) {
+            console.log('[Startup] "properties" table not found. Creating canonical "properties" table...');
+            await client.query('BEGIN');
+            try {
+                await client.query(`
+                    CREATE TABLE IF NOT EXISTS properties (
+                        id SERIAL PRIMARY KEY,
+                        title VARCHAR,
+                        slug VARCHAR,
+                        property_id VARCHAR UNIQUE,
+                        status VARCHAR,
+                        price VARCHAR,
+                        location VARCHAR,
+                        neighbourhood VARCHAR,
+                        city VARCHAR,
+                        bedrooms VARCHAR,
+                        bathrooms VARCHAR,
+                        size_sqm VARCHAR,
+                        plot_sqm VARCHAR,
+                        parking VARCHAR,
+                        floors VARCHAR,
+                        year_built VARCHAR,
+                        finishing VARCHAR,
+                        transaction_type VARCHAR,
+                        property_type VARCHAR,
+                        listing_type VARCHAR,
+                        description TEXT,
+                        images JSONB,
+                        amenities JSONB,
+                        agency_id UUID,
+                        owner_id UUID REFERENCES users(id) ON DELETE CASCADE,
+                        verified BOOLEAN DEFAULT false,
+                        featured BOOLEAN DEFAULT false,
+                        cover_image_url VARCHAR,
+                        previous_price NUMERIC,
+                        verification_status VARCHAR DEFAULT 'draft',
+                        address VARCHAR,
+                        neighborhood VARCHAR,
+                        intent VARCHAR,
+                        currency VARCHAR DEFAULT 'NGN',
+                        payment_plan VARCHAR,
+                        sort_order INTEGER DEFAULT 0,
+                        deleted_at TIMESTAMP,
+                        views INTEGER DEFAULT 0,
+                        favorites INTEGER DEFAULT 0,
+                        details JSONB DEFAULT '{}'::jsonb,
+                        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP
+                    )
+                `);
+                await client.query('COMMIT');
+                console.log('[Startup] Canonical "properties" table created successfully.');
+            } catch (propErr) {
+                await client.query('ROLLBACK');
+                console.error('[Startup] Failed to create "properties" table:', propErr.message);
+                throw propErr;
+            }
+        }
+
+        // Ensure admin_fraud_alerts listing_id references properties(id) and is INTEGER
+        const { rows: alertsExistsRows } = await client.query(`
+            SELECT EXISTS (
+                SELECT FROM pg_tables 
+                WHERE schemaname = 'public' 
+                AND tablename = 'admin_fraud_alerts'
+            )
+        `);
+        const alertsTableExists = alertsExistsRows[0] && alertsExistsRows[0].exists;
+
+        if (alertsTableExists) {
+            console.log('[Startup] Ensuring admin_fraud_alerts.listing_id is correctly configured...');
+            await client.query('BEGIN');
+            try {
+                await client.query(`
+                    DO $$
+                    BEGIN
+                        IF EXISTS (
+                            SELECT 1 FROM information_schema.table_constraints 
+                            WHERE constraint_name = 'admin_fraud_alerts_listing_id_fkey'
+                        ) THEN
+                            ALTER TABLE admin_fraud_alerts DROP CONSTRAINT admin_fraud_alerts_listing_id_fkey;
+                        END IF;
+
+                        IF EXISTS (
+                            SELECT 1 FROM information_schema.columns 
+                            WHERE table_name = 'admin_fraud_alerts' AND column_name = 'listing_id' AND data_type = 'uuid'
+                        ) THEN
+                            ALTER TABLE admin_fraud_alerts ALTER COLUMN listing_id TYPE INTEGER USING NULL;
+                        END IF;
+
+                        IF NOT EXISTS (
+                            SELECT 1 FROM information_schema.table_constraints 
+                            WHERE constraint_name = 'admin_fraud_alerts_listing_id_properties_fkey'
+                        ) THEN
+                            ALTER TABLE admin_fraud_alerts ADD CONSTRAINT admin_fraud_alerts_listing_id_properties_fkey FOREIGN KEY (listing_id) REFERENCES properties(id) ON DELETE CASCADE;
+                        END IF;
+                    END $$;
+                `);
+                await client.query('COMMIT');
+                console.log('[Startup] admin_fraud_alerts table configuration successfully verified.');
+            } catch (alertErr) {
+                await client.query('ROLLBACK');
+                console.error('[Startup] Failed to configure admin_fraud_alerts table:', alertErr.message);
+                throw alertErr;
+            }
+        }
+
         await client.query(`
             CREATE TABLE IF NOT EXISTS schema_migrations (
                 filename   VARCHAR PRIMARY KEY,
