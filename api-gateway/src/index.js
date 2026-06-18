@@ -78,48 +78,29 @@ app.use((req, res, next) => {
   next();
 });
 
-// ──────────────────────────────────────────────────────────────────────────────
-const { verifyTrustedProxy } = require('./middleware/auth');
+// Routes
 
-// ──────────────────────────────────────────────────────────────────────────────
-// PHASE 1 — OBSERVER MODE
-// Routes below are split into PUBLIC and PRIVATE.
-//
-// PUBLIC  — no proxy secret required. Accessible to anonymous callers,
-//           the ADK (direct DB), Framer forms, and search crawlers.
-//
-// PRIVATE — verifyTrustedProxy is prepended. In OBSERVE mode it logs
-//           missing secrets but does not block. Set PROXY_ENFORCE=true
-//           in both environments after reviewing Cloud Logs to enable
-//           full 403 enforcement.
-// ──────────────────────────────────────────────────────────────────────────────
-
-// —— PUBLIC routes ——
-app.use('/auth', require('./routes/auth'));          // mixed: login/register public; profile private (handled inside)
-app.use('/ai', require('./routes/ai'));              // WhatsApp agent — public by design
-app.use('/scheduler', require('./routes/scheduler'));// public booking
-app.use('/listings', require('./routes/listings')); // public marketplace
-app.use('/properties', require('./routes/properties'));
-app.use('/neighborhoods', require('./routes/neighborhoods'));
-app.use('/blogs', require('./routes/blogs'));
-app.use('/newsletter', require('./routes/newsletter'));
-app.use('/contact-messages', require('./routes/contact-messages'));
-app.use('/events', require('./routes/events'));
-app.use('/pending-listings', require('./routes/pending-listings'));
-
-// —— ADMIN / AGENCY routes —— (own separate token schemes, unaffected by proxy secret)
+app.use('/auth', require('./routes/auth'));
+app.use('/ai', require('./routes/ai'));
+app.use('/leads', require('./routes/leads'));
+app.use('/api', require('./routes/api'));
+app.use('/scheduler', require('./routes/scheduler'));
+app.use('/notifications', require('./routes/notifications'));
 app.use('/admin', require('./routes/admin'));
 app.use('/admin/property-audit', require('./routes/property-audit'));
+app.use('/listings', require('./routes/listings'));
+app.use('/landmap', require('./routes/landmap'));
+app.use('/properties', require('./routes/properties'));
+app.use('/upload', require('./routes/upload'));
 app.use('/agency', require('./routes/agency'));
-
-// —— PRIVATE routes —— (buyer dashboard proxy; require trusted Next.js origin)
-app.use('/api',           verifyTrustedProxy, require('./routes/api'));
-app.use('/leads',         verifyTrustedProxy, require('./routes/leads'));
-app.use('/landmap',       require('./routes/landmap'));
-app.use('/payments',      require('./routes/payments'));
-app.use('/upload',        verifyTrustedProxy, require('./routes/upload'));
-app.use('/notifications', verifyTrustedProxy, require('./routes/notifications'));
-app.use('/call-recordings', verifyTrustedProxy, require('./routes/call-recordings'));
+app.use('/blogs', require('./routes/blogs'));
+app.use('/neighborhoods', require('./routes/neighborhoods'));
+app.use('/newsletter', require('./routes/newsletter'));
+app.use('/payments', require('./routes/payments'));
+app.use('/contact-messages', require('./routes/contact-messages'));
+app.use('/pending-listings', require('./routes/pending-listings'));
+app.use('/events', require('./routes/events'));
+app.use('/call-recordings', require('./routes/call-recordings'));
 
 
 // Serve static frontend for testing
