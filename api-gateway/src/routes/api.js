@@ -291,7 +291,7 @@ const { verifyJWT, requireUser } = require('../middleware/auth');
 const protectedRoute = [verifyJWT, requireUser];
 
 // ─── GET /api/dashboard/summary ──────────────────────────────────────────────
-router.get('/dashboard/summary', protectedRoute, async (req, res) => {
+router.get('/dashboard/summary', ...protectedRoute, async (req, res) => {
     try {
         const userId = req.user.id;
 
@@ -393,7 +393,7 @@ router.get('/dashboard/summary', protectedRoute, async (req, res) => {
 });
 
 // ─── GET /api/documents ──────────────────────────────────────────────────────
-router.get('/documents', protectedRoute, async (req, res) => {
+router.get('/documents', ...protectedRoute, async (req, res) => {
     try {
         const userId = req.user.id;
 
