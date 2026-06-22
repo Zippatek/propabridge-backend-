@@ -144,6 +144,29 @@ router.get('/slots', async (req, res) => {
     }
 });
 
+const { adminRoute } = require('../middleware/route-contracts');
+const { verifyTrustedProxy, verifyJWT } = require('../middleware/auth');
+
+const verifySchedulerAccess = (req, res, next) => {
+    // Allow admin token requests
+    const adminToken = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
+    if (req.headers['x-admin-token'] === adminToken) {
+        req.isAdmin = true;
+        return next();
+    }
+    // Otherwise require standard trusted proxy and JWT verification
+    verifyTrustedProxy(req, res, (err) => {
+        if (err) return next(err);
+        verifyJWT(req, res, (err2) => {
+            if (err2) return next(err2);
+            if (!req.user) {
+                return res.status(401).json({ error: 'Unauthorized: Valid token or admin credentials required.' });
+            }
+            next();
+        });
+    });
+};
+
 /**
  * @swagger
  * /scheduler/appointments:
@@ -151,11 +174,12 @@ router.get('/slots', async (req, res) => {
  *     tags: [Scheduler]
  *     summary: Get all scheduled appointments
  */
-const { attachUser } = require('../middleware/auth');
-
-router.get('/appointments', attachUser, async (req, res) => {
+router.get('/appointments', verifySchedulerAccess, async (req, res) => {
     try {
-        const leadId = req.user ? req.user.id : (req.query.lead_id || req.query.user_id);
+        const leadId = req.isAdmin 
+            ? (req.query.lead_id || req.query.user_id) 
+            : req.user.id;
+
         if (!leadId) {
             return res.status(400).json({ error: 'lead_id is required' });
         }
@@ -176,7 +200,7 @@ router.get('/appointments', attachUser, async (req, res) => {
  *     tags: [Scheduler]
  *     summary: Send viewing reminder (24h or 1h)
  */
-router.post('/remind/:appointment_id', async (req, res) => {
+router.post('/remind/:appointment_id', adminRoute(async (req, res) => {
     try {
         const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
         const rawType = body.type;
@@ -219,7 +243,7 @@ router.post('/remind/:appointment_id', async (req, res) => {
     } catch (err) {
         return res.status(500).json({ error: err.message || 'Unexpected error' });
     }
-});
+}));
 
 /**
  * @swagger
@@ -228,13 +252,13 @@ router.post('/remind/:appointment_id', async (req, res) => {
  *     tags: [Scheduler]
  *     summary: Update appointment status
  */
-router.patch('/appointments/:id', async (req, res) => {
+router.patch('/appointments/:id', adminRoute(async (req, res) => {
     try {
         await updateAppointment(req.params.id, req.body);
         res.json({ success: true, id: req.params.id });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
-});
+}));
 
 module.exports = router;

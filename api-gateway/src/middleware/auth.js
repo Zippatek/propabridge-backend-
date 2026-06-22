@@ -278,6 +278,15 @@ async function verifyFirebaseToken(req, res, next) {
   }
 }
 
+const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
+
+function requireAdmin(req, res, next) {
+  if (req.headers['x-admin-token'] !== ADMIN_TOKEN) {
+    return res.status(401).json({ error: 'Unauthorized — admin token required' });
+  }
+  next();
+}
+
 module.exports = {
   verifyTrustedProxy,
   verifyJWT,
@@ -285,4 +294,5 @@ module.exports = {
   requireUser,
   requireBuyer,
   verifyFirebaseToken,
+  requireAdmin,
 };

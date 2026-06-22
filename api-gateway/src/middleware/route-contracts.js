@@ -2,7 +2,8 @@ const {
   verifyTrustedProxy,
   verifyJWT,
   requireUser,
-  requireBuyer
+  requireBuyer,
+  requireAdmin
 } = require('./auth');
 
 /**
@@ -69,8 +70,25 @@ function buyerRoute(...handlers) {
   ];
 }
 
+/**
+ * Admin-only route:
+ * Enforces system trust (proxy secret) and valid admin token.
+ * Accepts optional intermediate middlewares before the main handler.
+ */
+function adminRoute(...handlers) {
+  if (handlers.length === 0) throw new Error('[RouteContract] Must provide at least a handler');
+  handlers.forEach(assertHandler);
+
+  return [
+    verifyTrustedProxy,
+    requireAdmin,
+    ...handlers
+  ];
+}
+
 module.exports = {
   proxyRoute,
   privateRoute,
-  buyerRoute
+  buyerRoute,
+  adminRoute
 };
