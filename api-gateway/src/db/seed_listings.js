@@ -400,6 +400,13 @@ const listingsData = [
 ];
 
 const seedDatabase = async () => {
+    // Safety check: Never run seed script against production database!
+    const nodeEnv = (process.env.NODE_ENV || '').trim();
+    if (nodeEnv === 'production') {
+        console.error('❌ FATAL: Cannot run seed script in PRODUCTION environment!');
+        process.exit(1);
+    }
+
     let client;
     try {
         console.log('Connecting to PostgreSQL database...');
@@ -458,7 +465,7 @@ const seedDatabase = async () => {
                     INSERT INTO properties (
                         title, slug, property_id, listing_type, status, verification_status, price,
                         location, neighbourhood, city, bedrooms, bathrooms, size_sqm, floors,
-                        finishing, property_type, overview, owner_id, images,
+                        finishing, property_type, description, owner_id, images,
                         verified, featured,
                         created_at, updated_at
                     ) VALUES (
@@ -481,7 +488,7 @@ const seedDatabase = async () => {
                     INSERT INTO properties (
                         title, slug, property_id, listing_type, status, verification_status, price,
                         location, neighbourhood, city, bedrooms, bathrooms, size_sqm, floors,
-                        finishing, property_type, overview, owner_id,
+                        finishing, property_type, description, owner_id,
                         verified, featured,
                         created_at, updated_at
                     ) VALUES (

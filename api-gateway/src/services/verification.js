@@ -506,13 +506,16 @@ async function ensureVerificationRow(client, listingId) {
     );
     if (existing.length > 0) return existing[0].id;
 
+    // Look up the property by integer id OR by PB-string property_id
     const { rows: props } = await client.query(
-        `SELECT * FROM properties WHERE id::text = $1`,
+        `SELECT * FROM properties WHERE id::text = $1 OR property_id = $1 LIMIT 1`,
         [lid]
     );
     if (props.length === 0) return null;
 
     const p = props[0];
+    // Always key the verification row on the canonical PB-string
+    const canonicalId = p.property_id || String(p.id);
     const body = bootstrapVerificationFieldsFromProperty(p);
     const fields = pickFields(body);
     fields.submitted_by_agency_id = p.agency_id || null;
@@ -520,13 +523,13 @@ async function ensureVerificationRow(client, listingId) {
     if (!fields.intent) fields.intent = 'for_sale';
 
     try {
-        const row = await insertVerification(client, lid, fields);
+        const row = await insertVerification(client, canonicalId, fields);
         return row.id;
     } catch (e) {
         if (e.code === '23505') {
             const { rows: again } = await client.query(
                 `SELECT id FROM listing_verifications WHERE listing_id::text = $1`,
-                [lid]
+                [canonicalId]
             );
             if (again.length > 0) return again[0].id;
         }
@@ -554,7 +557,7 @@ async function runOpenBuildingsCheck(client, verificationId) {
                 p.polygon_geojson AS raw_polygon_geojson,
                 p.latitude, p.longitude, p.property_type
          FROM listing_verifications lv
-         LEFT JOIN properties p ON p.id::text = lv.listing_id::text
+         LEFT JOIN properties p ON p.property_id = lv.listing_id OR p.id::text = lv.listing_id::text
          WHERE lv.id = $1`,
         [verificationId]
     );
@@ -740,7 +743,7 @@ async function runSatelliteVisionCheck(client, verificationId) {
                 p.polygon_geojson AS raw_polygon_geojson,
                 p.latitude, p.longitude, p.property_type
          FROM listing_verifications lv
-         LEFT JOIN properties p ON p.id::text = lv.listing_id::text
+         LEFT JOIN properties p ON p.property_id = lv.listing_id OR p.id::text = lv.listing_id::text
          WHERE lv.id = $1`,
         [verificationId]
     );

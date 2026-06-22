@@ -9,13 +9,14 @@ const verification = require('../services/verification');
 const { CDN_DOMAIN } = require('../services/media/uploadToCDN');
 const { toPublicMediaUrl } = require('../services/media/publicMediaUrl');
 const { fetchOsmBuildings, mergeFootprints } = require('../services/overpass');
+const { generatePropertyId, getCityCode } = require('../utils/propertyId');
 
 /** Accepts property id (including PB- prefixed) or listing_verifications.id UUID in the URL. */
 async function resolveListingIdForVerificationParam(db, rawParam) {
     const id = rawParam == null ? '' : String(rawParam).trim();
     if (!id) return null;
     const { rows: byProp } = await db.query(
-        `SELECT id::text AS id FROM properties WHERE id::text = $1`,
+        `SELECT id::text AS id FROM properties WHERE id::text = $1 OR property_id = $1`,
         [id]
     );
     if (byProp.length > 0) return byProp[0].id;
@@ -23,7 +24,14 @@ async function resolveListingIdForVerificationParam(db, rawParam) {
         `SELECT listing_id::text AS listing_id FROM listing_verifications WHERE id::text = $1`,
         [id]
     );
-    if (byVer.length > 0 && byVer[0].listing_id) return String(byVer[0].listing_id);
+    if (byVer.length > 0 && byVer[0].listing_id) {
+        // Resolve the raw ID in case the verification row is already keyed on a PB-string
+        const { rows: byVerProp } = await db.query(
+            `SELECT id::text AS id FROM properties WHERE property_id = $1 OR id::text = $1`,
+            [byVer[0].listing_id]
+        );
+        if (byVerProp.length > 0) return byVerProp[0].id;
+    }
     return null;
 }
 
@@ -747,6 +755,26 @@ router.post('/verifications/:listingId/decision', verifyAdminRole, async (req, r
                  WHERE id = $2`,
                 [reviewer_user_id || null, verificationId]
             );
+
+            // Promote to structured property_id PB-string on verification if not already present
+            const { rows: propData } = await client.query(
+                `SELECT property_id, city, location FROM properties WHERE id::text = $1`,
+                [listingId]
+            );
+            if (propData.length > 0 && !propData[0].property_id) {
+                const cityCode = getCityCode(propData[0].city || propData[0].location || '');
+                const generatedId = await generatePropertyId(cityCode || 'UNK');
+                
+                await client.query(
+                    `UPDATE properties SET property_id = $1, updated_at = NOW() WHERE id::text = $2`,
+                    [generatedId, listingId]
+                );
+                
+                await client.query(
+                    `UPDATE listing_verifications SET listing_id = $1, updated_at = NOW() WHERE listing_id::text = $2`,
+                    [generatedId, listingId]
+                );
+            }
         } else if (decision === 'rejected') {
             await client.query(
                 `UPDATE listing_verifications SET rejection_reason = $1, updated_at = NOW()
@@ -758,7 +786,7 @@ router.post('/verifications/:listingId/decision', verifyAdminRole, async (req, r
         const { rows: lrows } = await client.query(
             `UPDATE properties SET verification_status = $1, updated_at = NOW()
              WHERE id::text = $2
-             RETURNING id, title, verification_status`,
+             RETURNING id, title, verification_status, property_id`,
             [decision, listingId]
         );
 
