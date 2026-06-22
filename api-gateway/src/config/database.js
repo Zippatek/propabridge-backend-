@@ -487,7 +487,7 @@ class LazyPool extends EventEmitter {
                     // ignore
                 }
                 const verifColumns = [
-                    ['listing_id', 'UUID UNIQUE REFERENCES properties(id) ON DELETE CASCADE'],
+                    ['listing_id', 'VARCHAR UNIQUE'],
                     ['submitted_by_agency_id', 'UUID REFERENCES agencies(id) ON DELETE SET NULL'],
                     ['submitted_by_user_id', 'UUID'],
                     ['submission_channel', "VARCHAR NOT NULL DEFAULT 'portal'"],

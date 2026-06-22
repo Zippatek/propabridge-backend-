@@ -442,11 +442,8 @@ const seedDatabase = async () => {
         // Check if properties has images column
         let hasImagesColumn = false;
         try {
-            const checkColResult = await client.query(`
-                SELECT 1 FROM information_schema.columns 
-                WHERE table_schema = 'public' AND table_name = 'properties' AND column_name = 'images'
-            `);
-            hasImagesColumn = checkColResult && checkColResult.rows && checkColResult.rows.length > 0;
+            await client.query('SELECT images FROM properties LIMIT 0');
+            hasImagesColumn = true;
         } catch (e) { }
 
         console.log(`Using owner_id: ${userId}`);

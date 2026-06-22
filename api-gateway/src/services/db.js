@@ -614,7 +614,7 @@ async function getProperty(propertyId) {
         FROM properties p
         LEFT JOIN developers d ON d.id = p.developer_id
         LEFT JOIN listing_verifications lv ON lv.listing_id = p.property_id
-        WHERE p.details->>'external_property_id' = $1 OR p.id::text = $1 OR p.slug = $1`,
+        WHERE p.details->>'external_property_id' = $1 OR p.id::text = $1 OR p.slug = $1 OR p.property_id = $1`,
         [propertyId]
     );
     if (!result.rows[0]) return null;
