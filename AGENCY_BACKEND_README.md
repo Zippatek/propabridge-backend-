@@ -50,9 +50,10 @@ No new npm dependencies. Uses existing `bcryptjs` and Node `crypto`.
 ### Admin-only (`x-admin-token` header — same token as `/admin/*`)
 | Method | Path | Description |
 |---|---|---|
-| POST | `/agency/admin/agencies` | Onboard a new agency |
-| GET | `/agency/admin/agencies` | List all agencies (with listing + closing counts) |
-| PATCH | `/agency/admin/agencies/:id` | Pause/suspend, edit commission rate, etc. |
+| POST | `/agency/admin/agencies` | Onboard an agency. `name` only ⇒ **`unclaimed`** placeholder; `+email & password` ⇒ active; `+email & invite:true` ⇒ magic-link invite |
+| GET | `/agency/admin/agencies` | List all agencies (with `username`, `email`, status, listing + closing counts) |
+| PATCH | `/agency/admin/agencies/:id` | Pause/suspend, edit commission rate, **set email**, etc. |
+| POST | `/agency/admin/agencies/:id/invite` | Invite an `unclaimed` agency — captures email/details, mints a 7-day magic link (`invite_token`) |
 | POST | `/agency/admin/commissions` | Record a commission for a closed deal |
 | PATCH | `/agency/admin/commissions/:id` | Update status (pending → in_escrow → paid) |
 
@@ -70,6 +71,49 @@ appointments.agency_id  -- denormalized for fast scoped queries
 All `ADD COLUMN`s use `IF NOT EXISTS`. All `CREATE TABLE`s use `IF NOT EXISTS`.
 The migration is **safe to run multiple times** — but the runner records
 applied filenames in `schema_migrations` so it only runs once anyway.
+
+## Agency is the single source of truth for ownership (migration 042)
+
+There used to be a separate `developers` catalogue (`033_developers.sql`) plus
+`properties.developer_id`. That was redundant with agencies, so it was merged in
+and removed. **Agency is now the only owner concept for a property.**
+
+`042_merge_developers_into_agencies.sql` (mirrored by the every-boot safeguard
+`ensureDeveloperConsolidation()` in `auto-migrate.js`, so it self-heals on
+drift-affected environments where the migration loop aborted earlier):
+
+```sql
+-- 1. Relax agencies so a name-only "unclaimed" agency can exist until invited.
+ALTER TABLE agencies ALTER COLUMN email         DROP NOT NULL;
+ALTER TABLE agencies ALTER COLUMN password_hash DROP NOT NULL;
+-- 2. status now allows: active | paused | suspended | invited | unclaimed
+-- 3. Merge: every property with developer_id but no agency_id gets an agency
+--    created from the developer's name (status 'unclaimed'), then linked.
+--    Agency wins where both already existed.
+-- 4. DROP COLUMN properties.developer_id; DROP TABLE developers;
+```
+
+**Agency lifecycle / statuses**
+
+| Status | Meaning |
+|---|---|
+| `unclaimed` | Name-only placeholder. Created from a developer name, or inline from a listing, when no real agency exists yet. No email/password. |
+| `invited` | An admin has sent a magic-link invite (email captured, `invite_token` set). |
+| `active` | Agency has accepted the invite (or was created with a password) and can log in. |
+| `paused` / `suspended` | Admin-controlled access states. |
+
+**Auto-creating / linking an agency by name**
+
+`db.findOrCreateAgencyByName(name)` finds an agency case-insensitively or creates
+an `unclaimed` one. It runs on listing create/edit (admin **and** agency portal):
+if a listing names an owner but no `agency_id` is set, an agency is found/created
+and linked — so lead routing always resolves to a real agency row. The admin can
+later turn that `unclaimed` row into a real partner via the **Invite** button on
+Partner Agencies (→ `POST /agency/admin/agencies/:id/invite`).
+
+> Note: `selling_entity_type` (which still has a `developer` *category* value) and
+> the legacy `properties.owner_id` were intentionally left untouched — only the
+> `developers` entity/column was removed.
 
 ## Deploy steps (production)
 
