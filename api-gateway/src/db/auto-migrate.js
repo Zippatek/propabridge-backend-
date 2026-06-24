@@ -263,6 +263,33 @@ async function ensureAppointmentsUpdatedAtColumn() {
     }
 }
 
+/**
+ * Recover drift for agency identity + lead ownership (migration 041). If an
+ * earlier unapplied migration aborts runStartupMigrations, 041 is skipped and
+ * GET /agency/admin/agencies fails with "column a.username does not exist".
+ * These statements are additive and idempotent — safe on every boot.
+ */
+async function ensureAgencyIdentityColumns() {
+    const client = await pool.connect();
+    try {
+        await client.query(
+            `ALTER TABLE IF EXISTS agencies ADD COLUMN IF NOT EXISTS username VARCHAR;`
+        );
+        await client.query(
+            `CREATE UNIQUE INDEX IF NOT EXISTS idx_agencies_username_lower
+                 ON agencies (LOWER(username)) WHERE username IS NOT NULL;`
+        ).catch(() => {});
+        await client.query(
+            `ALTER TABLE IF EXISTS leads ADD COLUMN IF NOT EXISTS property_id VARCHAR;`
+        );
+        await client.query(
+            `CREATE INDEX IF NOT EXISTS idx_leads_property_id ON leads (property_id);`
+        ).catch(() => {});
+    } finally {
+        client.release();
+    }
+}
+
 /** Recover prod drift: scheduling columns required by /agency/inspections and /admin/appointments. */
 async function ensureAppointmentSchedulingColumns() {
     const client = await pool.connect();
@@ -507,6 +534,7 @@ async function ensurePaymentInfra() {
 
 module.exports = {
     runStartupMigrations,
+    ensureAgencyIdentityColumns,
     ensureAppointmentsUpdatedAtColumn,
     ensureAppointmentSchedulingColumns,
     ensurePropertyTextMetadataAndAuditTables,

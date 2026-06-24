@@ -174,7 +174,7 @@ server.listen(PORT, async () => {
 
   // Boot-time idempotent migrations (tracked in schema_migrations).
   try {
-    const { runStartupMigrations, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns, ensurePropertyTextMetadataAndAuditTables, ensureOpenBuildingsInfra, ensureLandMapInfra, ensurePaymentInfra } = require('./db/auto-migrate');
+    const { runStartupMigrations, ensureAgencyIdentityColumns, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns, ensurePropertyTextMetadataAndAuditTables, ensureOpenBuildingsInfra, ensureLandMapInfra, ensurePaymentInfra } = require('./db/auto-migrate');
     try {
       const r = await runStartupMigrations();
       if (r.applied > 0) {
@@ -185,6 +185,9 @@ server.listen(PORT, async () => {
     } catch (e) {
       console.error('[Startup] Migration failed (non-fatal, continuing):', e.message);
     }
+    await ensureAgencyIdentityColumns().catch(e =>
+      console.error('[Startup] Agency identity column safeguard failed (non-fatal):', e.message)
+    );
     await ensureAppointmentsUpdatedAtColumn();
     await ensureAppointmentSchedulingColumns();
     await ensurePropertyTextMetadataAndAuditTables();
