@@ -161,7 +161,7 @@ Thanks for your interest in *Propabridge*!
 
 I'm compiling *off-plan & new development opportunities*${location ? ` in *${location}*` : ''}${budget ? ` within *${budget}*` : ''} for you.
 
-✅ Developers verified. Milestone payment plans confirmed.
+✅ Agencies verified. Milestone payment plans confirmed.
 
 Your tailored list is coming. Explore now:
 🔗 propabridge.com/off-plan
@@ -232,7 +232,7 @@ Hi ${name} 🏗️
 *${property.title}*
 💰 From ${property.price}
 📍 ${property.neighbourhood || property.neighborhood}, ${property.city || 'Nigeria'}
-📅 ${property.construction_status || 'Under construction'} | ✅ Developer Verified
+📅 ${property.construction_status || 'Under construction'} | ✅ Agency Verified
 
 Flexible payment plans available.
 

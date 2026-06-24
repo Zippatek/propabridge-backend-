@@ -343,6 +343,52 @@ async function ensurePropertiesPropertyIdColumn() {
     }
 }
 
+/**
+ * Consolidate the legacy "developer" entity into agencies (migration 042) and
+ * drop it. agency is the single source of truth for property ownership. Runs
+ * every boot, idempotent + guarded, so it applies on drift-affected staging
+ * where runStartupMigrations may have aborted before reaching 042.
+ */
+async function ensureDeveloperConsolidation() {
+    const client = await pool.connect();
+    try {
+        // Relax agencies for name-only "unclaimed" rows.
+        await client.query(`ALTER TABLE IF EXISTS agencies ALTER COLUMN email DROP NOT NULL;`).catch(() => {});
+        await client.query(`ALTER TABLE IF EXISTS agencies ALTER COLUMN password_hash DROP NOT NULL;`).catch(() => {});
+        await client.query(`ALTER TABLE IF EXISTS agencies DROP CONSTRAINT IF EXISTS agencies_status_check;`).catch(() => {});
+        await client.query(
+            `ALTER TABLE IF EXISTS agencies ADD CONSTRAINT agencies_status_check
+                 CHECK (status IN ('active','paused','suspended','invited','unclaimed'));`
+        ).catch(() => {});
+
+        // Merge developer ownership into agencies, then drop the entity.
+        await client.query(`
+            DO $$
+            BEGIN
+                IF to_regclass('public.developers') IS NOT NULL THEN
+                    INSERT INTO agencies (name, status)
+                    SELECT DISTINCT d.name, 'unclaimed'
+                    FROM developers d
+                    JOIN properties p ON p.developer_id = d.id AND p.agency_id IS NULL
+                    WHERE COALESCE(TRIM(d.name), '') <> ''
+                      AND NOT EXISTS (SELECT 1 FROM agencies a WHERE LOWER(a.name) = LOWER(d.name));
+
+                    UPDATE properties p
+                    SET agency_id = a.id
+                    FROM developers d
+                    JOIN agencies a ON LOWER(a.name) = LOWER(d.name)
+                    WHERE p.developer_id = d.id AND p.agency_id IS NULL;
+                END IF;
+            END $$;
+        `).catch((e) => console.error('[Startup] developer merge step failed (non-fatal):', e.message));
+
+        await client.query(`ALTER TABLE IF EXISTS properties DROP COLUMN IF EXISTS developer_id;`).catch(() => {});
+        await client.query(`DROP TABLE IF EXISTS developers;`).catch(() => {});
+    } finally {
+        client.release();
+    }
+}
+
 /** Recover prod drift: scheduling columns required by /agency/inspections and /admin/appointments. */
 async function ensureAppointmentSchedulingColumns() {
     const client = await pool.connect();
@@ -589,6 +635,7 @@ module.exports = {
     runStartupMigrations,
     ensurePropertiesPropertyIdColumn,
     ensureAgencyIdentityColumns,
+    ensureDeveloperConsolidation,
     ensureAppointmentsUpdatedAtColumn,
     ensureAppointmentSchedulingColumns,
     ensurePropertyTextMetadataAndAuditTables,

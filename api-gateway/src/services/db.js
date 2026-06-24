@@ -402,6 +402,29 @@ async function resolveAgencyForProperty(propertyId) {
     }
 }
 
+/**
+ * Find an agency by name (case-insensitive) or create a name-only "unclaimed"
+ * one. Used when a listing names an owning agency that isn't onboarded yet — the
+ * admin can later invite it once email/details are provided.
+ * Returns { id, name, status, created } or null when name is blank.
+ */
+async function findOrCreateAgencyByName(name) {
+    const clean = String(name || '').trim();
+    if (!clean) return null;
+    const existing = await pool.query(
+        `SELECT id::text AS id, name, status FROM agencies WHERE LOWER(name) = LOWER($1) LIMIT 1`,
+        [clean]
+    );
+    if (existing.rows[0]) return { ...existing.rows[0], created: false };
+    const { rows } = await pool.query(
+        `INSERT INTO agencies (name, status, created_at)
+         VALUES ($1, 'unclaimed', CURRENT_TIMESTAMP)
+         RETURNING id::text AS id, name, status`,
+        [clean]
+    );
+    return { ...rows[0], created: true };
+}
+
 async function getLeads({ status, limit = 50 } = {}) {
     let query = `SELECT * FROM leads ORDER BY created_at DESC LIMIT $1`;
     let params = [limit];
@@ -638,11 +661,9 @@ async function getProperties(filters = {}) {
 async function getProperty(propertyId) {
     const result = await pool.query(
         `SELECT p.*,
-            d.name AS developer_name,
             lv.trust_score AS trust_score,
             lv.trust_score_band AS trust_score_band
         FROM properties p
-        LEFT JOIN developers d ON d.id = p.developer_id
         LEFT JOIN listing_verifications lv ON lv.listing_id = p.property_id
         WHERE p.details->>'external_property_id' = $1 OR p.id::text = $1 OR p.slug = $1 OR p.property_id = $1`,
         [propertyId]
@@ -1019,7 +1040,7 @@ module.exports = {
     createSession, getSession, updateSession, addMessageToSession, getSessions,
     updateSessionSummary, pruneExpiredSessions,
     // Leads
-    saveLead, getLeads, getLead, updateLead, resolveAgencyForProperty,
+    saveLead, getLeads, getLead, updateLead, resolveAgencyForProperty, findOrCreateAgencyByName,
     // Properties
     getProperties, getProperty, createProperty, updateProperty, deleteProperty, 
     getPropertyMedia, syncPropertyMedia, resolvePropertyMedia,

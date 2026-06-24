@@ -431,12 +431,6 @@ class LazyPool extends EventEmitter {
 
                 // Fallback compatibility layer for pg-mem unsupported migrations (e.g. ALTER TABLE IF EXISTS, PostGIS types)
                 // 1. Table-level fallbacks
-                try {
-                    memDb.public.none('CREATE TABLE IF NOT EXISTS developers (id UUID PRIMARY KEY, name VARCHAR(255), slug VARCHAR(255), created_at TIMESTAMPTZ, updated_at TIMESTAMPTZ);');
-                    console.log('[pg-mem] Fallback: Created developers table.');
-                } catch (e) {
-                    // ignore
-                }
 
                 try {
                     memDb.public.none(`
@@ -730,7 +724,6 @@ class LazyPool extends EventEmitter {
                     ['cover_image_url', 'VARCHAR'],
                     ['previous_price', 'NUMERIC'],
                     ['units_available', 'INTEGER'],
-                    ['developer_id', 'UUID'],
                     ['search_keywords', 'VARCHAR[]'],
                     ['summary', 'TEXT'],
                     ['plan_url', 'VARCHAR'],
@@ -756,7 +749,7 @@ class LazyPool extends EventEmitter {
                         'address', 'agency_id', 'amenities', 'attribution_window_months', 'bathrooms',
                         'bedrooms', 'built_up_area_sqm', 'cac_rc_number', 'cadastral_zone', 'categories',
                         'city', 'condition', 'construction_status', 'cover_image_url', 'created_at',
-                        'currency', 'declared_plot_size_sqm', 'deleted_at', 'description', 'developer_id',
+                        'currency', 'declared_plot_size_sqm', 'deleted_at', 'description',
                         'estate_name', 'favorites', 'featured', 'has_site_plan', 'id', 'intent',
                         'is_estate_unit', 'is_land', 'latitude', 'listing_type', 'longitude', 'neighborhood',
                         'payment_plan', 'plan_file_name', 'plan_url', 'plot_number', 'polygon_geojson',

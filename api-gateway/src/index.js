@@ -174,7 +174,7 @@ server.listen(PORT, async () => {
 
   // Boot-time idempotent migrations (tracked in schema_migrations).
   try {
-    const { runStartupMigrations, ensurePropertiesPropertyIdColumn, ensureAgencyIdentityColumns, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns, ensurePropertyTextMetadataAndAuditTables, ensureOpenBuildingsInfra, ensureLandMapInfra, ensurePaymentInfra } = require('./db/auto-migrate');
+    const { runStartupMigrations, ensurePropertiesPropertyIdColumn, ensureAgencyIdentityColumns, ensureDeveloperConsolidation, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns, ensurePropertyTextMetadataAndAuditTables, ensureOpenBuildingsInfra, ensureLandMapInfra, ensurePaymentInfra } = require('./db/auto-migrate');
     try {
       const r = await runStartupMigrations();
       if (r.applied > 0) {
@@ -190,6 +190,9 @@ server.listen(PORT, async () => {
     );
     await ensureAgencyIdentityColumns().catch(e =>
       console.error('[Startup] Agency identity column safeguard failed (non-fatal):', e.message)
+    );
+    await ensureDeveloperConsolidation().catch(e =>
+      console.error('[Startup] Developer→agency consolidation safeguard failed (non-fatal):', e.message)
     );
     await ensureAppointmentsUpdatedAtColumn();
     await ensureAppointmentSchedulingColumns();

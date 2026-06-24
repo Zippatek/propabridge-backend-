@@ -6,7 +6,7 @@ const { v4: uuidv4 } = require('uuid');
 const { Storage } = require('@google-cloud/storage');
 const { GoogleGenerativeAI } = require('@google/generative-ai');
 const { pool } = require('../config/database');
-const { getProperties, getProperty, syncPropertyMedia } = require('../services/db');
+const { getProperties, getProperty, syncPropertyMedia, findOrCreateAgencyByName } = require('../services/db');
 const { resolveCoverImageUrl, toPublicMediaUrl, gcsPublicUrl } = require('../services/media/publicMediaUrl');
 const { parseSearchQuery } = require('../services/gemini');
 const vertex = require('../services/vertex');
@@ -64,11 +64,8 @@ async function resolveAdminListingImages(rawImages, coverHint) {
 
 function formatListingInsertError(err) {
     if (!err) return 'Could not save listing';
-    if (err.code === '42703' && /developer_id/i.test(err.message)) {
-        return 'Database is missing the developer_id column. Run migration 033_developers.sql on Cloud SQL.';
-    }
     if (err.code === '22P02' && /uuid/i.test(err.message)) {
-        return 'Invalid developer — pick one from the list or leave it empty.';
+        return 'Invalid agency — pick one from the list or leave it empty.';
     }
     if (err.code === '23514' && /listing_type/i.test(err.message)) {
         return 'Invalid listing type for this database. Use sale or rent.';
@@ -426,14 +423,19 @@ router.post('/', async (req, res) => {
             );
 
             const amenities = Array.isArray(b.amenities) ? b.amenities : [];
-            const developerId = parseOptionalUuid(b.developer_id);
 
-            // Validate optional agency assignment so leads route to a real owner.
-            if (b.agency_id) {
-                const chk = await pool.query('SELECT 1 FROM agencies WHERE id = $1', [b.agency_id]).catch(() => null);
+            // Resolve property ownership (agency is the source of truth). Prefer an
+            // explicit agency_id; otherwise, if the listing names an agency, find or
+            // create an unclaimed agency so leads still route to a real owner.
+            let agencyId = b.agency_id || null;
+            if (agencyId) {
+                const chk = await pool.query('SELECT 1 FROM agencies WHERE id = $1', [agencyId]).catch(() => null);
                 if (!chk || chk.rowCount === 0) {
                     return res.status(400).json({ success: false, error: 'Unknown agency_id — must reference a registered agency' });
                 }
+            } else if (b.agency_name && String(b.agency_name).trim()) {
+                const agency = await findOrCreateAgencyByName(b.agency_name);
+                agencyId = agency ? agency.id : null;
             }
             const { rows } = await pool.query(
                 `INSERT INTO properties (
@@ -456,7 +458,6 @@ router.post('/', async (req, res) => {
                     year_built,
                     plan_url, plan_file_name,
                     video_url,
-                    developer_id,
                     created_at, updated_at
                  ) VALUES (
                     $1, $2, $3, $4,
@@ -474,7 +475,7 @@ router.post('/', async (req, res) => {
                     $39, $40,
                     $41, $42, $43,
                     $44, $45, $46, $47,
-                    $48, $49, $50, $51, $52, $53,
+                    $48, $49, $50, $51, $52,
                     NOW(), NOW()
                  ) RETURNING *`,
                 [
@@ -494,7 +495,7 @@ router.post('/', async (req, res) => {
                     b.address || b.address_line || null,
                     b.featured,
                     b.verification_status,
-                    b.agency_id || null,
+                    agencyId,
                     JSON.stringify(amenities),
                     cover_url,
                     b.currency,
@@ -530,7 +531,6 @@ router.post('/', async (req, res) => {
                     b.plan_url || null,
                     b.plan_file_name || null,
                     b.video_url || null,
-                    developerId,
                 ]
             );
             const created = rows[0];
@@ -699,7 +699,6 @@ const ADMIN_PATCH_FIELDS = [
     'plan_url', 'plan_file_name',
     'video_url',
     'virtual_tour_url',
-    'developer_id',
 ];
 // JSONB columns — must be JSON.stringify'd and cast with ::jsonb so node-postgres
 // doesn't serialise JS arrays as PostgreSQL array literals {…} which JSONB rejects.
@@ -724,6 +723,11 @@ router.patch('/:id', requireAdmin, async (req, res) => {
         if (!chk || chk.rowCount === 0) {
             return res.status(400).json({ success: false, error: 'Unknown agency_id — must reference a registered agency' });
         }
+    } else if (!b.agency_id && b.agency_name && String(b.agency_name).trim()) {
+        // Listing names an agency but none is assigned — find or create one so
+        // ownership (and lead routing) resolves to a real agency record.
+        const agency = await findOrCreateAgencyByName(b.agency_name);
+        if (agency) b.agency_id = agency.id;
     }
 
     const sets = [];
@@ -735,7 +739,7 @@ router.patch('/:id', requireAdmin, async (req, res) => {
             sets.push(`${k} = $${i++}`);
             let val = b[k];
             if (k === 'listing_type') val = normalizeListingType(b[k]);
-            else if (k === 'developer_id' || k === 'agency_id') val = parseOptionalUuid(b[k]);
+            else if (k === 'agency_id') val = parseOptionalUuid(b[k]);
             else if (k === 'year_built' || k === 'units_available') val = parseOptionalInt(b[k]);
             values.push(val);
         }
