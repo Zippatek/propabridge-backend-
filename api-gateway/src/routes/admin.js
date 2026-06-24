@@ -490,6 +490,29 @@ router.patch('/listings/:id', verifyAdminRole, async (req, res) => {
             values.push(k === 'listing_type' ? normalizeListingType(req.body[k]) : req.body[k]);
         }
     }
+
+    // Optional agency assignment — validated against agencies; null/'' unassigns.
+    // This is the field that restores agency lead visibility (leads inherit the
+    // property's agency_id at capture time).
+    if (req.body.agency_id !== undefined) {
+        const rawAgency = req.body.agency_id;
+        if (rawAgency === null || rawAgency === '') {
+            sets.push(`agency_id = $${i++}`);
+            values.push(null);
+        } else {
+            try {
+                const chk = await pool.query('SELECT 1 FROM agencies WHERE id = $1', [rawAgency]);
+                if (chk.rowCount === 0) {
+                    return res.status(400).json({ error: 'Unknown agency_id — must reference a registered agency' });
+                }
+            } catch (e) {
+                return res.status(400).json({ error: 'Invalid agency_id' });
+            }
+            sets.push(`agency_id = $${i++}`);
+            values.push(rawAgency);
+        }
+    }
+
     if (sets.length === 0) return res.status(400).json({ error: 'No fields to update' });
     sets.push('updated_at = NOW()');
     values.push(req.params.id);
@@ -499,7 +522,7 @@ router.patch('/listings/:id', verifyAdminRole, async (req, res) => {
             `UPDATE properties SET ${sets.join(', ')}
              WHERE id::text = $${i}
              RETURNING id::text AS id, title, price, listing_type, property_type,
-                       featured, verification_status, updated_at`,
+                       featured, verification_status, agency_id::text AS agency_id, updated_at`,
             values
         );
         if (rows.length === 0) return res.status(404).json({ error: 'Listing not found' });

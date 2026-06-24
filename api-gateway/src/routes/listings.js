@@ -427,6 +427,14 @@ router.post('/', async (req, res) => {
 
             const amenities = Array.isArray(b.amenities) ? b.amenities : [];
             const developerId = parseOptionalUuid(b.developer_id);
+
+            // Validate optional agency assignment so leads route to a real owner.
+            if (b.agency_id) {
+                const chk = await pool.query('SELECT 1 FROM agencies WHERE id = $1', [b.agency_id]).catch(() => null);
+                if (!chk || chk.rowCount === 0) {
+                    return res.status(400).json({ success: false, error: 'Unknown agency_id — must reference a registered agency' });
+                }
+            }
             const { rows } = await pool.query(
                 `INSERT INTO properties (
                     title, slug, overview, description,
@@ -709,6 +717,15 @@ router.patch('/:id', requireAdmin, async (req, res) => {
         return res.status(400).json({ success: false, error: 'Invalid virtual tour URL. Must start with http:// or https://' });
     }
 
+    // Validate agency assignment up front — reject unknown agencies so leads
+    // never get routed to a non-existent owner. Empty string / null unassigns.
+    if (b.agency_id !== undefined && b.agency_id !== null && b.agency_id !== '') {
+        const chk = await pool.query('SELECT 1 FROM agencies WHERE id = $1', [b.agency_id]).catch(() => null);
+        if (!chk || chk.rowCount === 0) {
+            return res.status(400).json({ success: false, error: 'Unknown agency_id — must reference a registered agency' });
+        }
+    }
+
     const sets = [];
     const values = [];
     let i = 1;
@@ -718,7 +735,7 @@ router.patch('/:id', requireAdmin, async (req, res) => {
             sets.push(`${k} = $${i++}`);
             let val = b[k];
             if (k === 'listing_type') val = normalizeListingType(b[k]);
-            else if (k === 'developer_id') val = parseOptionalUuid(b[k]);
+            else if (k === 'developer_id' || k === 'agency_id') val = parseOptionalUuid(b[k]);
             else if (k === 'year_built' || k === 'units_available') val = parseOptionalInt(b[k]);
             values.push(val);
         }

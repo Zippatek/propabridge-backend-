@@ -353,12 +353,15 @@ async function getSessions({ limit = 50 } = {}) {
 
 async function saveLead(lead) {
     const result = await pool.query(
-        `INSERT INTO leads (id, session_id, name, phone, email, budget, intent, location_preference, bedrooms, urgency, score, status, source, property_interest, whatsapp_sent, created_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, NOW())
+        `INSERT INTO leads (id, session_id, name, phone, email, budget, intent, location_preference, bedrooms, urgency, score, status, source, property_interest, whatsapp_sent, agency_id, property_id, created_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, NOW())
      ON CONFLICT (id) DO UPDATE SET
        name = EXCLUDED.name, phone = EXCLUDED.phone, email = EXCLUDED.email,
        budget = EXCLUDED.budget, intent = EXCLUDED.intent, score = EXCLUDED.score,
-       status = EXCLUDED.status, updated_at = NOW()
+       status = EXCLUDED.status,
+       agency_id = COALESCE(EXCLUDED.agency_id, leads.agency_id),
+       property_id = COALESCE(EXCLUDED.property_id, leads.property_id),
+       updated_at = NOW()
      RETURNING id`,
         [
             lead.id, lead.session_id, lead.name, lead.phone, lead.email,
@@ -367,9 +370,36 @@ async function saveLead(lead) {
             lead.status || 'new', lead.source || 'chat',
             JSON.stringify(lead.property_interest || []),
             lead.whatsapp_sent || false,
+            lead.agency_id || null,
+            lead.property_id || null,
         ]
     );
     return result.rows[0]?.id || lead.id;
+}
+
+/**
+ * Resolve the owning agency for a property by any of its identifiers
+ * (canonical property_id, internal UUID, slug, or legacy external id).
+ * Returns the agency UUID string, or null if the property is unknown or
+ * has no agency assigned. Never throws — callers treat a miss as "unowned".
+ */
+async function resolveAgencyForProperty(propertyId) {
+    if (!propertyId) return null;
+    try {
+        const { rows } = await pool.query(
+            `SELECT agency_id FROM properties
+             WHERE property_id = $1
+                OR id::text = $1
+                OR slug = $1
+                OR details->>'external_property_id' = $1
+             LIMIT 1`,
+            [String(propertyId)]
+        );
+        return rows[0]?.agency_id || null;
+    } catch (err) {
+        console.warn('[resolveAgencyForProperty] failed:', err.message);
+        return null;
+    }
 }
 
 async function getLeads({ status, limit = 50 } = {}) {
@@ -989,7 +1019,7 @@ module.exports = {
     createSession, getSession, updateSession, addMessageToSession, getSessions,
     updateSessionSummary, pruneExpiredSessions,
     // Leads
-    saveLead, getLeads, getLead, updateLead,
+    saveLead, getLeads, getLead, updateLead, resolveAgencyForProperty,
     // Properties
     getProperties, getProperty, createProperty, updateProperty, deleteProperty, 
     getPropertyMedia, syncPropertyMedia, resolvePropertyMedia,

@@ -4,7 +4,7 @@
  */
 
 const router = require('express').Router();
-const { saveLead, getLeads, getLead, updateLead } = require('../services/db');
+const { saveLead, getLeads, getLead, updateLead, resolveAgencyForProperty } = require('../services/db');
 const { sendWhatsApp } = require('../services/twilio');
 const logger = require('../utils/logger');
 const { proxyRoute } = require('../middleware/route-contracts');
@@ -98,11 +98,16 @@ router.post('/', proxyRoute(async (req, res) => {
         const { v4: uuidv4 } = require('uuid');
         const leadId = `lead_${uuidv4().slice(0, 8)}`;
 
+        // Fail-open ownership resolution: lead still saves if lookup misses.
+        const agencyId = property_id ? await resolveAgencyForProperty(property_id) : null;
+
         await saveLead({
             id: leadId, name, email: email || null, phone: phone || null,
             status: 'new', source: 'web_form',
             intent: intent || 'viewing',
             property_interest: property_id ? [property_id] : [],
+            property_id: property_id || null,
+            agency_id: agencyId,
         });
 
         res.status(201).json({ success: true, message: 'Thank you! We have received your inquiry.', id: leadId });
