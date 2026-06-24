@@ -177,10 +177,13 @@ const verifySchedulerAccess = (req, res, next) => {
 router.get('/appointments', verifySchedulerAccess, async (req, res) => {
     try {
         const leadId = req.isAdmin 
-            ? (req.query.lead_id || req.query.user_id) 
+            ? (req.query.lead_id || req.query.user_id || null) 
             : req.user.id;
 
-        if (!leadId) {
+        // Admins may list all appointments (optionally scoped by lead_id/user_id);
+        // a missing filter means "return everything". Non-admin callers are always
+        // scoped to their own lead id, which is present once verifyJWT passes.
+        if (!req.isAdmin && !leadId) {
             return res.status(400).json({ error: 'lead_id is required' });
         }
         const data = await getAppointments({
