@@ -10,6 +10,7 @@ const {
     SEARCH_PARSE_PROMPT,
     SUMMARY_PROMPT,
     FOLLOWUP_PROMPT,
+    PROPERTY_DESCRIPTION_PROMPT,
 } = require('../prompts/propabridge');
 
 const API_KEY = process.env.GEMINI_API_KEY;
