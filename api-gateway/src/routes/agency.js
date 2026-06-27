@@ -1349,8 +1349,18 @@ router.post('/ai/generate-listing', verifyAgencyToken, async (req, res) => {
         const description = await gemini.generateListingDescription({ propertyData, locationIntelligence });
         res.json({ description, locationIntelligence });
     } catch (err) {
-        console.error('[Agency Generate Listing Error]', err);
-        res.status(500).json({ error: err.message });
+        // Log the technical detail for the team; show the agency a plain message.
+        console.error(`[Agency Generate Listing Error] model=${gemini.ACTIVE_MODEL}`, err);
+        if (gemini.isModelUnavailableError(err)) {
+            return res.status(502).json({
+                error: "We couldn't write the description automatically right now. Please type a short description of the property yourself and continue — your listing will submit as normal.",
+                code: 'AI_MODEL_UNAVAILABLE',
+            });
+        }
+        res.status(500).json({
+            error: "We couldn't write the description automatically right now. Please type a short description yourself and continue — your listing will submit as normal.",
+            code: 'AI_DESCRIPTION_FAILED',
+        });
     }
 });
 

@@ -19,7 +19,9 @@ if (!API_KEY) {
 }
 
 const genAI = new GoogleGenerativeAI(API_KEY || 'MISSING_KEY');
-const MODEL = process.env.GEMINI_MODEL || 'gemini-1.5-flash';
+// gemini-1.5-flash was removed from the API; gemini-2.5-flash is the current
+// codebase-standard text model. Override with GEMINI_MODEL if needed.
+const MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
 
 function getModel(temp = 0.7) {
     return genAI.getGenerativeModel({
@@ -174,4 +176,19 @@ async function generateListingDescription({ propertyData, locationIntelligence }
     return result.response.text().trim();
 }
 
-module.exports = { chat, extractLeadData, parseSearchQuery, summarizeConversation, generateFollowUp, generateListingDescription };
+/**
+ * True when an error is a Gemini model-availability problem (model removed,
+ * renamed, or not enabled for generateContent) rather than a code/data bug.
+ */
+function isModelUnavailableError(err) {
+    const msg = String(err?.message || '');
+    return err?.status === 404 ||
+        /not found|not supported|is not found for API version|ListModels|unsupported|permission|API key/i.test(msg);
+}
+
+module.exports = {
+    chat, extractLeadData, parseSearchQuery, summarizeConversation,
+    generateFollowUp, generateListingDescription,
+    isModelUnavailableError,
+    ACTIVE_MODEL: MODEL,
+};
