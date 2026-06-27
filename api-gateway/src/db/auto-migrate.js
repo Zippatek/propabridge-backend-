@@ -631,6 +631,47 @@ async function ensurePaymentInfra() {
     }
 }
 
+/**
+ * Recover drift on property_media.url. Staging carries an out-of-band
+ * `cdn_url_only` CHECK that only permits https://cdn.propabridge.com/... URLs,
+ * but the app stores/serves https://storage.googleapis.com/... while the CDN
+ * DNS is not yet wired (see services/media/publicMediaUrl.js). That mismatch
+ * makes every agency listing submission fail with:
+ *   new row for relation "property_media" violates check constraint "cdn_url_only"
+ *
+ * Align the DB guardrail with the app contract in services/media/validateImages.js:
+ * allow the GCS bucket host, the canonical CDN host, and Unsplash. Additive +
+ * idempotent — safe on every boot. NOT VALID so legacy rows are never rejected.
+ */
+async function ensurePropertyMediaUrlConstraint() {
+    const client = await pool.connect();
+    try {
+        await client.query(
+            `ALTER TABLE IF EXISTS property_media DROP CONSTRAINT IF EXISTS cdn_url_only;`
+        ).catch(() => {});
+        await client.query(`
+            DO $$
+            BEGIN
+                IF to_regclass('public.property_media') IS NOT NULL
+                   AND NOT EXISTS (
+                       SELECT 1 FROM pg_constraint
+                       WHERE conname = 'property_media_public_url'
+                         AND conrelid = 'public.property_media'::regclass
+                   ) THEN
+                    ALTER TABLE property_media ADD CONSTRAINT property_media_public_url
+                        CHECK (
+                            url LIKE 'https://storage.googleapis.com/%'
+                            OR url LIKE 'https://cdn.propabridge.com/%'
+                            OR url LIKE 'https://images.unsplash.com/%'
+                        ) NOT VALID;
+                END IF;
+            END $$;
+        `).catch((e) => console.error('[Startup] property_media url constraint add skipped (non-fatal):', e.message));
+    } finally {
+        client.release();
+    }
+}
+
 module.exports = {
     runStartupMigrations,
     ensurePropertiesPropertyIdColumn,
@@ -642,4 +683,5 @@ module.exports = {
     ensureOpenBuildingsInfra,
     ensureLandMapInfra,
     ensurePaymentInfra,
+    ensurePropertyMediaUrlConstraint,
 };
