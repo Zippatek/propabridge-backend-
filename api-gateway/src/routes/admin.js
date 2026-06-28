@@ -726,11 +726,18 @@ router.post('/verifications/:listingId/decision', verifyAdminRole, async (req, r
             );
         }
 
+        // Verifying a listing also takes it live: flip status 'pending' → 'active'
+        // so it stops showing as pending in the agency view. Other decisions leave
+        // the lifecycle status untouched.
+        const nextStatus = decision === 'verified' ? 'active' : null;
         const { rows: lrows } = await client.query(
-            `UPDATE properties SET verification_status = $1, updated_at = NOW()
-             WHERE id::text = $2
-             RETURNING id, title, verification_status, property_id`,
-            [decision, listingId]
+            `UPDATE properties
+             SET verification_status = $1,
+                 status = COALESCE($2, status),
+                 updated_at = NOW()
+             WHERE id::text = $3
+             RETURNING id, title, status, verification_status, property_id`,
+            [decision, nextStatus, listingId]
         );
 
         const trust = await verification.computeTrustScore(client, verificationId);

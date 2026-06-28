@@ -344,6 +344,17 @@ async function ensurePropertiesPropertyIdColumn() {
         await client.query(
             `CREATE INDEX IF NOT EXISTS idx_properties_property_id ON properties (property_id);`
         ).catch(() => {});
+        // Self-heal listings verified before status flipped to 'active': a verified
+        // listing is live, so it must not linger as 'pending' in the agency view.
+        // Idempotent — only touches the stuck verified+pending rows.
+        await client.query(`
+            UPDATE properties
+            SET status = 'active', updated_at = NOW()
+            WHERE verification_status = 'verified'
+              AND status = 'pending';
+        `).catch((e) => {
+            console.error('[Startup] verified-listing status backfill skipped (non-fatal):', e.message);
+        });
     } finally {
         client.release();
     }
