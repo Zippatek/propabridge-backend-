@@ -5,6 +5,7 @@ const { Storage } = require('@google-cloud/storage');
 const { GoogleGenerativeAI } = require('@google/generative-ai');
 const { pool } = require('../config/database');
 const { normalizeListingType } = require('../utils/normalizeListingType');
+const { normalizePropertyType } = require('../utils/normalizePropertyType');
 const verification = require('../services/verification');
 const { CDN_DOMAIN } = require('../services/media/uploadToCDN');
 const { toPublicMediaUrl } = require('../services/media/publicMediaUrl');
@@ -407,7 +408,10 @@ router.patch('/listings/:id', verifyAdminRole, async (req, res) => {
     for (const k of allowed) {
         if (req.body[k] !== undefined) {
             sets.push(`${k} = $${i++}`);
-            values.push(k === 'listing_type' ? normalizeListingType(req.body[k]) : req.body[k]);
+            let value = req.body[k];
+            if (k === 'listing_type') value = normalizeListingType(value);
+            else if (k === 'property_type') value = normalizePropertyType(value);
+            values.push(value);
         }
     }
 

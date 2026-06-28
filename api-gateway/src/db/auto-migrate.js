@@ -689,8 +689,48 @@ async function ensurePropertyMediaUrlConstraint() {
     }
 }
 
+/**
+ * Reconcile the `properties.property_type` taxonomy on drift-affected staging.
+ *
+ * Long-lived staging databases carry constraint/data drift between the older
+ * `002_verification.sql` set (terrace, semi_detached, detached, flat, plot,
+ * mixed_use, commercial) and the canonical 8-slug taxonomy locked by
+ * migrations 025/026. If `runStartupMigrations` aborts before 025 lands, the
+ * stale CHECK (or stale data) survives and admin edits fail with:
+ *   new row for relation "properties" violates check constraint "property_type_check"
+ *
+ * This safeguard mirrors migration 025 STEP 9 + STEP 10 and is idempotent —
+ * safe on every boot. Guarded so it is non-fatal:
+ *   1. Collapse any NULL / non-canonical row to 'house' so the constraint can
+ *      be (re)applied without failing.
+ *   2. Drop any existing property_type_check.
+ *   3. Add the canonical CHECK over the 8 locked slugs.
+ */
+async function ensurePropertyTypeTaxonomy() {
+    const client = await pool.connect();
+    try {
+        await client.query(`
+            UPDATE properties
+            SET property_type = 'house'
+            WHERE property_type IS NULL
+               OR property_type NOT IN ('apartment','house','duplex','bungalow','land','commercial','villa','penthouse');
+        `).catch((e) => console.error('[Startup] property_type catch-all backfill skipped (non-fatal):', e.message));
+        await client.query(
+            `ALTER TABLE IF EXISTS properties DROP CONSTRAINT IF EXISTS property_type_check;`
+        ).catch(() => {});
+        await client.query(`
+            ALTER TABLE IF EXISTS properties
+                ADD CONSTRAINT property_type_check
+                CHECK (property_type IN ('apartment','house','duplex','bungalow','land','commercial','villa','penthouse'));
+        `).catch((e) => console.error('[Startup] property_type_check constraint add skipped (non-fatal):', e.message));
+    } finally {
+        client.release();
+    }
+}
+
 module.exports = {
     runStartupMigrations,
+    ensurePropertyTypeTaxonomy,
     ensurePropertiesPropertyIdColumn,
     ensureAgencyIdentityColumns,
     ensureDeveloperConsolidation,

@@ -174,7 +174,7 @@ server.listen(PORT, async () => {
 
   // Boot-time idempotent migrations (tracked in schema_migrations).
   try {
-    const { runStartupMigrations, ensurePropertiesPropertyIdColumn, ensureAgencyIdentityColumns, ensureDeveloperConsolidation, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns, ensurePropertyTextMetadataAndAuditTables, ensureOpenBuildingsInfra, ensureLandMapInfra, ensurePaymentInfra, ensurePropertyMediaUrlConstraint } = require('./db/auto-migrate');
+    const { runStartupMigrations, ensurePropertiesPropertyIdColumn, ensureAgencyIdentityColumns, ensureDeveloperConsolidation, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns, ensurePropertyTextMetadataAndAuditTables, ensureOpenBuildingsInfra, ensureLandMapInfra, ensurePaymentInfra, ensurePropertyMediaUrlConstraint, ensurePropertyTypeTaxonomy } = require('./db/auto-migrate');
     try {
       const r = await runStartupMigrations();
       if (r.applied > 0) {
@@ -208,6 +208,9 @@ server.listen(PORT, async () => {
     );
     await ensurePropertyMediaUrlConstraint().catch(e =>
       console.error('[Startup] property_media url constraint safeguard failed (non-fatal):', e.message)
+    );
+    await ensurePropertyTypeTaxonomy().catch(e =>
+      console.error('[Startup] property_type taxonomy safeguard failed (non-fatal):', e.message)
     );
   } catch (e) {
     console.error('[Startup] Database safeguard failed:', e.message);

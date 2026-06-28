@@ -7,6 +7,7 @@
  */
 
 const { pool } = require('../config/database');
+const { normalizePropertyType } = require('../utils/normalizePropertyType');
 const {
     toPublicMediaUrl,
     toPublicMediaUrls,
@@ -707,7 +708,7 @@ async function createProperty(payload) {
         const cleanImages = normalizeImageUrls(images);
         
         const result = await client.query(query, [
-            title, description, price, property_type, bedrooms, bathrooms,
+            title, description, price, normalizePropertyType(property_type), bedrooms, bathrooms,
             neighborhood, city, address, owner_id, agency_id, status || 'active',
             fraud_score || 0, JSON.stringify(fraud_flags || []),
             JSON.stringify(amenities || [])
@@ -758,7 +759,8 @@ async function updateProperty(propertyId, updates) {
             if (allowedFields.includes(key)) {
                 const dbKey = key === 'description' ? 'overview' : key;
                 setClauses.push(`${dbKey} = $${idx++}`);
-                values.push(Array.isArray(val) || typeof val === 'object' ? JSON.stringify(val) : val);
+                const normalized = key === 'property_type' ? normalizePropertyType(val) : val;
+                values.push(Array.isArray(normalized) || typeof normalized === 'object' ? JSON.stringify(normalized) : normalized);
             }
         }
 
