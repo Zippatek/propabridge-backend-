@@ -475,7 +475,7 @@ router.patch('/listings/:id', verifyAgencyToken, async (req, res) => {
             if (b[key] !== undefined) {
                 sets.push(`${key} = $${idx++}`);
                 values.push(
-                    key === 'amenities'
+                    key === 'amenities' || key === 'images'
                         ? JSON.stringify(b[key])
                         : b[key]
                 );
