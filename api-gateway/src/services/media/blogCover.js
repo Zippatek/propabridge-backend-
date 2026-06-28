@@ -1,7 +1,11 @@
 /**
- * Blog cover URLs — DB seeds reference GCS blogs/*.jpg files that may not exist.
- * Map to site static paths (consumer serves /images/blogs/*.png).
+ * Blog cover URLs — resolve legacy seed GCS paths and broken placeholders
+ * to static PNGs the consumer site serves under /images/blogs/.
  */
+
+const { toPublicMediaUrl } = require('./publicMediaUrl');
+
+const DEFAULT_COVER = '/images/blogs/property-documents.png';
 
 const BLOG_COVERS = {
     'living-in-gwarinpa': '/images/blogs/living-in-gwarinpa.png',
@@ -23,9 +27,14 @@ const SLUG_TO_COVER_KEY = {
 
 const GCS_BASENAME_TO_COVER_KEY = {
     'no-inspection-fees': 'inspection-fees',
+    'first-time-homebuyer': 'first-time-homebuyer',
+    'property-documents': 'property-documents',
+    'living-in-gwarinpa': 'living-in-gwarinpa',
+    'renting-abuja': 'renting-abuja',
 };
 
-function isMissingGcsBlogAsset(url) {
+/** Seed migration URLs pointed at GCS objects that were never uploaded. */
+function isLegacySeedGcsUrl(url) {
     if (!url || typeof url !== 'string') return false;
     const t = url.trim();
     return t.includes('storage.googleapis.com') && t.includes('/blogs/');
@@ -40,29 +49,39 @@ function basenameFromUrl(url) {
     }
 }
 
+function coverForSlug(slug) {
+    const id = (slug || '').trim();
+    const aliasKey = SLUG_TO_COVER_KEY[id] ?? id;
+    if (BLOG_COVERS[aliasKey]) return BLOG_COVERS[aliasKey];
+
+    for (const key of Object.keys(BLOG_COVERS)) {
+        if (id.startsWith(key)) return BLOG_COVERS[key];
+    }
+    return null;
+}
+
+function normalizeLocalCoverPath(path) {
+    if (!path || typeof path !== 'string') return path;
+    const trimmed = path.trim();
+    if (trimmed.includes('placeholder.jpg')) return DEFAULT_COVER;
+    if (trimmed.endsWith('.jpg') && trimmed.startsWith('/images/blogs/')) {
+        return trimmed.replace(/\.jpg$/i, '.png');
+    }
+    return trimmed;
+}
+
 /**
  * @param {string} slug
  * @param {string|null|undefined} coverImage
  * @returns {string}
  */
 function resolveBlogCoverUrl(slug, coverImage) {
-    const id = (slug || '').trim();
     const cover = typeof coverImage === 'string' ? coverImage.trim() : '';
 
-    if (cover.startsWith('/') && !cover.startsWith('//')) {
-        return cover;
-    }
+    if (cover && isLegacySeedGcsUrl(cover)) {
+        const fromSlug = coverForSlug(slug);
+        if (fromSlug) return fromSlug;
 
-    const aliasKey = SLUG_TO_COVER_KEY[id] ?? id;
-    if (BLOG_COVERS[aliasKey]) {
-        return BLOG_COVERS[aliasKey];
-    }
-
-    if (cover && !isMissingGcsBlogAsset(cover)) {
-        return cover;
-    }
-
-    if (cover && isMissingGcsBlogAsset(cover)) {
         const base = basenameFromUrl(cover);
         if (base) {
             const key = GCS_BASENAME_TO_COVER_KEY[base] ?? base;
@@ -70,14 +89,21 @@ function resolveBlogCoverUrl(slug, coverImage) {
         }
     }
 
-    for (const key of Object.keys(BLOG_COVERS)) {
-        if (id.startsWith(key)) return BLOG_COVERS[key];
+    const publicUrl = toPublicMediaUrl(cover);
+    if (publicUrl && cover.includes('://')) return publicUrl;
+
+    if (cover.startsWith('/') && !cover.startsWith('//')) {
+        return normalizeLocalCoverPath(cover);
     }
 
-    return '/images/blogs/placeholder.jpg';
+    const fromSlug = coverForSlug(slug);
+    if (fromSlug) return fromSlug;
+
+    return DEFAULT_COVER;
 }
 
 module.exports = {
     resolveBlogCoverUrl,
     BLOG_COVERS,
+    DEFAULT_COVER,
 };

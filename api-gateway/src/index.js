@@ -172,7 +172,12 @@ server.listen(PORT, async () => {
   const dbConfig = require('./config/database');
   console.log(`[Startup] Database mode: ${dbConfig.isMock ? 'pg-mem (in-memory mock)' : 'postgres (real database)'}`);
 
-  // Boot-time idempotent migrations (tracked in schema_migrations).
+  try {
+    await dbConfig.pool.query('SELECT 1');
+    console.log('[Startup] Database connection ready.');
+  } catch (e) {
+    console.error('[Startup] Database connection failed:', e.message);
+  }
   try {
     const { runStartupMigrations, ensurePropertiesPropertyIdColumn, ensureAgencyIdentityColumns, ensureDeveloperConsolidation, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns, ensurePropertyTextMetadataAndAuditTables, ensureOpenBuildingsInfra, ensureLandMapInfra, ensurePaymentInfra, ensurePropertyMediaUrlConstraint, ensurePropertyTypeTaxonomy } = require('./db/auto-migrate');
     try {

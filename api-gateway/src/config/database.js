@@ -20,6 +20,97 @@ const hasCredentials =
 
 let isMock = false;
 
+function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function buildConnectionCandidates() {
+    const base = {
+        user: process.env.DB_USER,
+        password: process.env.DB_PASS || process.env.DB_PASSWORD,
+        database: process.env.DB_NAME,
+        connectionTimeoutMillis: parseInt(process.env.DB_CONNECT_TIMEOUT_MS || '15000', 10),
+        max: 10,
+        idleTimeoutMillis: 30000,
+    };
+
+    const candidates = [];
+    const seen = new Set();
+
+    const pushCandidate = (label, host, extra = {}) => {
+        const key = `${host}:${extra.port || ''}`;
+        if (seen.has(key)) return;
+        seen.add(key);
+        candidates.push({
+            label,
+            options: {
+                ...base,
+                host,
+                ...(extra.port ? { port: extra.port } : {}),
+                ...(Object.prototype.hasOwnProperty.call(extra, 'ssl') ? { ssl: extra.ssl } : {}),
+            },
+        });
+    };
+
+    const unixSocket = (process.env.INSTANCE_UNIX_SOCKET || '').trim();
+    if (unixSocket) {
+        pushCandidate('cloudsql-unix-socket', unixSocket);
+    }
+
+    const instanceName = (process.env.INSTANCE_CONNECTION_NAME || '').trim();
+    if (instanceName) {
+        pushCandidate('cloudsql-instance-name', `/cloudsql/${instanceName}`);
+    }
+
+    if (dbHost && !['localhost', '127.0.0.1', ''].includes(dbHost)) {
+        pushCandidate('tcp-public', dbHost, {
+            port: parseInt(process.env.DB_PORT) || 5432,
+            ssl: { rejectUnauthorized: false },
+        });
+    }
+
+    pushCandidate('tcp-local', dbHost || 'localhost', {
+        port: parseInt(process.env.DB_PORT) || 5432,
+        ssl: false,
+    });
+
+    return candidates;
+}
+
+async function createVerifiedPool() {
+    const candidates = buildConnectionCandidates();
+    const maxAttempts = parseInt(process.env.DB_CONNECT_RETRIES || '3', 10);
+    let lastError;
+
+    for (const { label, options } of candidates) {
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+            let tempPool;
+            try {
+                console.log(
+                    `[DB] Connecting via ${label} (attempt ${attempt}/${maxAttempts}) → ${options.host}${options.port ? `:${options.port}` : ''}`
+                );
+                tempPool = new Pool(options);
+                const client = await tempPool.connect();
+                await client.query('SELECT 1');
+                client.release();
+                console.log(`✅ Real database connection verified via ${label}.`);
+                return tempPool;
+            } catch (err) {
+                lastError = err;
+                console.warn(`[DB] ${label} attempt ${attempt} failed: ${err.message}`);
+                if (tempPool) {
+                    await tempPool.end().catch(() => {});
+                }
+                if (attempt < maxAttempts) {
+                    await sleep(1000 * attempt);
+                }
+            }
+        }
+    }
+
+    throw lastError || new Error('No database connection candidates configured');
+}
+
 class LazyPool extends EventEmitter {
     constructor() {
         super();
@@ -36,7 +127,14 @@ class LazyPool extends EventEmitter {
 
     async _ensureInit() {
         if (this._initPromise) return this._initPromise;
-        this._initPromise = (async () => {
+        this._initPromise = this._initializePool().catch((err) => {
+            this._initPromise = null;
+            throw err;
+        });
+        return this._initPromise;
+    }
+
+    async _initializePool() {
             if (process.env.DB_MEM === 'true') {
                 if (process.env.NODE_ENV === 'production') {
                     throw new Error("PostgreSQL connection required in production. pg-mem is disabled.");
@@ -55,53 +153,8 @@ class LazyPool extends EventEmitter {
                 return;
             }
 
-            // Attempt cloud DB connection with 2-second timeout
             try {
-                const connectionOptions = {
-                    user: process.env.DB_USER,
-                    password: process.env.DB_PASS || process.env.DB_PASSWORD,
-                    database: process.env.DB_NAME,
-                    // Unix sockets on Cloud Run cold-start need more time than TCP;
-                    // the Cloud SQL Auth Proxy may take a few seconds to initialize.
-                    connectionTimeoutMillis: 10000,
-                };
-
-                if (process.env.INSTANCE_CONNECTION_NAME) {
-                    connectionOptions.host = `/cloudsql/${process.env.INSTANCE_CONNECTION_NAME}`;
-                    console.log(`Connecting via Cloud SQL socket: ${connectionOptions.host}`);
-                } else if (process.env.INSTANCE_UNIX_SOCKET) {
-                    connectionOptions.host = process.env.INSTANCE_UNIX_SOCKET;
-                    console.log(`Connecting via custom Unix socket: ${connectionOptions.host}`);
-                } else {
-                    connectionOptions.host = dbHost || 'localhost';
-                    connectionOptions.port = parseInt(process.env.DB_PORT) || 5432;
-                    connectionOptions.ssl = dbHost && !['localhost', '127.0.0.1', ''].includes(dbHost) ? { rejectUnauthorized: false } : false;
-                    console.log(`Connecting via TCP: ${connectionOptions.host}:${connectionOptions.port}`);
-                }
-
-                 console.log(`Checking database connectivity to ${connectionOptions.host}...`);
-                const tempPool = new Pool(connectionOptions);
-
-                let client;
-                let retries = 5;
-                while (retries > 0) {
-                    try {
-                        client = await tempPool.connect();
-                        await client.query('SELECT 1');
-                        client.release();
-                        break;
-                    } catch (connErr) {
-                        retries--;
-                        if (retries === 0) {
-                            throw connErr;
-                        }
-                        console.warn(`⚠️ Database connection attempt failed (${connErr.message}). Retrying in 2 seconds... (${retries} attempts left)`);
-                        await new Promise((resolve) => setTimeout(resolve, 2000));
-                    }
-                }
-
-                console.log('✅ Real database connection verified.');
-                this._realPool = tempPool;
+                this._realPool = await createVerifiedPool();
             } catch (err) {
                 if (process.env.NODE_ENV === 'production') {
                     console.error(`❌ CRITICAL: Real database connection failed in production: ${err.message}`);
@@ -119,8 +172,6 @@ class LazyPool extends EventEmitter {
                     }
                 }
             }
-        })();
-        return this._initPromise;
     }
 
     _setupPgMem() {

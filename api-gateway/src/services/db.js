@@ -69,8 +69,22 @@ function normalizePropertyId(id) {
     return id;
 }
 
-function mediaUrlsFromMap(map, propertyId) {
+function propertyMediaIdKeys(ids) {
+    return [...new Set(
+        ids
+            .map((id) => normalizePropertyId(id))
+            .filter((id) => id != null)
+            .map((id) => String(id)),
+    )];
+}
+
+function mediaMapKey(propertyId) {
     const key = normalizePropertyId(propertyId);
+    return key == null ? null : String(key);
+}
+
+function mediaUrlsFromMap(map, propertyId) {
+    const key = mediaMapKey(propertyId);
     if (key == null) return [];
     return map[key] || map[propertyId] || [];
 }
@@ -86,23 +100,25 @@ async function resolvePropertyMedia(properties) {
     const list = isArray ? properties : [properties];
     if (list.length === 0) return properties;
 
-    const ids = list.map((p) => normalizePropertyId(p.id)).filter((id) => typeof id === 'number');
+    const ids = propertyMediaIdKeys(list.map((p) => p.id));
     if (ids.length === 0) return properties;
 
-    // Fetch from property_media (source of truth)
+    // property_id is INTEGER in production Cloud SQL; compare as text for UUID/INT compatibility.
     const { rows } = await pool.query(
         `SELECT property_id, url FROM property_media 
-         WHERE property_id = ANY($1::integer[]) 
+         WHERE property_id::text = ANY($1::text[]) 
          ORDER BY property_id, position ASC`,
         [ids]
     );
 
     const map = {};
     rows.forEach(r => {
-        if (!map[r.property_id]) map[r.property_id] = [];
+        const key = mediaMapKey(r.property_id);
+        if (!key) return;
+        if (!map[key]) map[key] = [];
         // Strict runtime filtering to guarantee the contract
         if (typeof r.url === 'string' && r.url.startsWith('https://')) {
-            map[r.property_id].push(r.url);
+            map[key].push(r.url);
         }
     });
 
@@ -129,23 +145,23 @@ async function resolvePropertyMedia(properties) {
 async function getPropertyMedia(propertyIds) {
     if (!propertyIds || propertyIds.length === 0) return {};
     
-    // Support single ID or array
-    const ids = (Array.isArray(propertyIds) ? propertyIds : [propertyIds])
-        .map((id) => normalizePropertyId(id))
-        .filter((id) => typeof id === 'number');
+    const ids = propertyMediaIdKeys(Array.isArray(propertyIds) ? propertyIds : [propertyIds]);
+    if (ids.length === 0) return {};
     
     try {
         const { rows } = await pool.query(
             `SELECT property_id, url FROM property_media 
-             WHERE property_id = ANY($1::integer[]) 
+             WHERE property_id::text = ANY($1::text[]) 
              ORDER BY property_id, position ASC`,
             [ids]
         );
         
         const map = {};
         rows.forEach(r => {
-            if (!map[r.property_id]) map[r.property_id] = [];
-            map[r.property_id].push(r.url);
+            const key = mediaMapKey(r.property_id);
+            if (!key) return;
+            if (!map[key]) map[key] = [];
+            map[key].push(r.url);
         });
         return map;
     } catch (err) {
@@ -161,10 +177,13 @@ async function getPropertyMedia(propertyIds) {
 async function syncPropertyMedia(client, propertyId, newUrls) {
     if (!propertyId) return;
     
+    const idKey = mediaMapKey(propertyId);
+    if (!idKey) return;
+    
     // 1. Get current URLs
     const { rows: currentRows } = await client.query(
-        'SELECT url FROM property_media WHERE property_id = $1',
-        [propertyId]
+        'SELECT url FROM property_media WHERE property_id::text = $1',
+        [idKey]
     );
     const currentUrls = currentRows.map(r => r.url);
     
@@ -184,8 +203,8 @@ async function syncPropertyMedia(client, propertyId, newUrls) {
     // 3. Delete removed
     if (urlsToDelete.length > 0) {
         await client.query(
-            'DELETE FROM property_media WHERE property_id = $1 AND url = ANY($2::text[])',
-            [propertyId, urlsToDelete]
+            'DELETE FROM property_media WHERE property_id::text = $1 AND url = ANY($2::text[])',
+            [idKey, urlsToDelete]
         );
     }
     
@@ -205,8 +224,8 @@ async function syncPropertyMedia(client, propertyId, newUrls) {
     for (const url of urlsToKeep) {
         const position = normalizedUrls.indexOf(url);
         await client.query(
-            'UPDATE property_media SET position = $1 WHERE property_id = $2 AND url = $3',
-            [position, propertyId, url]
+            'UPDATE property_media SET position = $1 WHERE property_id::text = $2 AND url = $3',
+            [position, idKey, url]
         );
     }
 }
