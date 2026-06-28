@@ -317,6 +317,12 @@ async function ensurePropertiesPropertyIdColumn() {
         await client.query(
             `ALTER TABLE IF EXISTS properties ADD COLUMN IF NOT EXISTS property_id VARCHAR;`
         );
+        // Legacy staging tables lack `location` (canonical schema has it). The
+        // admin verify path, agency listing edit, and public submit all read or
+        // write it, so a missing column 500s those flows. Additive + idempotent.
+        await client.query(
+            `ALTER TABLE IF EXISTS properties ADD COLUMN IF NOT EXISTS location VARCHAR;`
+        ).catch((e) => console.error('[Startup] properties.location column add skipped (non-fatal):', e.message));
         // Backfill only rows missing both property_id and an external id, using
         // the same city-code mapping as mapPropertyRow() so the canonical
         // identifier matches what the read path already renders.
