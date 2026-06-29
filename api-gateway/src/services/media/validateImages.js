@@ -29,6 +29,7 @@ function validateImages(input) {
             const allowed =
                 img.startsWith(`${GCS_PUBLIC_BASE}/`) ||
                 img.startsWith('https://storage.googleapis.com/') ||
+                img.startsWith('https://images.unsplash.com/') ||
                 img.startsWith(`https://${CDN_DOMAIN}/`);
             if (!allowed) {
                 throw new Error(`Non-public media URL for property ${p.id || p.property_id}: ${img}`);
@@ -48,6 +49,7 @@ function assertCDN(url) {
     const allowed =
         url.startsWith(`${GCS_PUBLIC_BASE}/`) ||
         url.startsWith('https://storage.googleapis.com/') ||
+        url.startsWith('https://images.unsplash.com/') ||
         url.startsWith(`https://${CDN_DOMAIN}/`);
     if (!allowed) {
         throw new Error(`Non-public media URL: ${url}`);

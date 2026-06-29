@@ -17,6 +17,7 @@ const {
     saveAppointment,
     updateSession,
     checkAppointmentConflict,
+    resolveAgencyForProperty,
 } = require('../db');
 const { sendWhatsApp, templates } = require('../twilio');
 const { createViewingEvent, getAvailableSlots } = require('../calendar');
@@ -119,6 +120,13 @@ async function dispatchActions({ actions, dataExtracted, session, sessionId, pro
                     if (!dataExtracted.phone && !dataExtracted.email) break;
 
                     const existingLead = session.lead;
+                    const propertiesShown = session.properties_shown || [];
+                    // The most recently shown property is the strongest ownership signal.
+                    const primaryPropertyId = propertiesShown[propertiesShown.length - 1] || null;
+                    // Fail-open: keep any agency already on the lead, else resolve from property.
+                    const agencyId = existingLead?.agency_id
+                        || (primaryPropertyId ? await resolveAgencyForProperty(primaryPropertyId) : null);
+
                     const leadData = {
                         id: existingLead?.id || `lead_${uuidv4().slice(0, 8)}`,
                         session_id: sessionId,
@@ -132,7 +140,9 @@ async function dispatchActions({ actions, dataExtracted, session, sessionId, pro
                         urgency: dataExtracted.urgency || 'warm',
                         status: existingLead?.status || 'new',
                         score: calculateLeadScore(dataExtracted),
-                        property_interest: session.properties_shown || [],
+                        property_interest: propertiesShown,
+                        property_id: existingLead?.property_id || primaryPropertyId,
+                        agency_id: agencyId,
                         whatsapp_sent: false,
                         source: 'chat',
                     };

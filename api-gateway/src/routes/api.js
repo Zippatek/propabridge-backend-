@@ -87,6 +87,8 @@ router.post('/subscribe', async (req, res) => {
 });
 
 
+const { privateRoute } = require('../middleware/route-contracts');
+
 /**
  * @swagger
  * /api/property-submit:
@@ -94,7 +96,7 @@ router.post('/subscribe', async (req, res) => {
  *     tags: [Framer Integration]
  *     summary: Public property submission form
  */
-router.post('/property-submit', async (req, res) => {
+router.post('/property-submit', privateRoute(async (req, res) => {
     try {
         const data = req.body;
         
@@ -113,7 +115,7 @@ router.post('/property-submit', async (req, res) => {
         }
         const leadId = `lead_${uuidv4().slice(0, 8)}`;
 
-        const userId = req.headers['x-user-id'] || null;
+        const userId = req.user.id;
 
         // 1. Capture as a lead first
         await saveLead({
@@ -158,7 +160,7 @@ router.post('/property-submit', async (req, res) => {
         console.error('[API Property-Submit Error]', err);
         res.status(500).json({ error: 'Failed to submit property' });
     }
-});
+}));
 
 /**
  * @swagger
@@ -287,10 +289,11 @@ router.post('/tour', async (req, res) => {
     }
 });
 
-const { requireUser } = require('../middleware/auth');
+const { verifyJWT, requireUser } = require('../middleware/auth');
+const protectedRoute = [verifyJWT, requireUser];
 
 // ─── GET /api/dashboard/summary ──────────────────────────────────────────────
-router.get('/dashboard/summary', requireUser, async (req, res) => {
+router.get('/dashboard/summary', ...protectedRoute, async (req, res) => {
     try {
         const userId = req.user.id;
 
@@ -392,7 +395,7 @@ router.get('/dashboard/summary', requireUser, async (req, res) => {
 });
 
 // ─── GET /api/documents ──────────────────────────────────────────────────────
-router.get('/documents', requireUser, async (req, res) => {
+router.get('/documents', ...protectedRoute, async (req, res) => {
     try {
         const userId = req.user.id;
 

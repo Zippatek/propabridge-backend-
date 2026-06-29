@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const PaymentService = require('../services/payment.service');
 const { pool } = require('../config/database');
+const { proxyRoute } = require('../middleware/route-contracts');
 
 const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
 
@@ -16,13 +17,13 @@ const requireAdmin = (req, res, next) => {
  * 1. Initialize Checkout (Card Payment) - Generic alternative to landmap
  * POST /payments/checkout
  */
-router.post('/checkout', requireAdmin, async (req, res) => {
+router.post('/checkout', proxyRoute(requireAdmin, async (req, res) => {
   try {
     const { amount, reservation_id, type, user_id, user_email } = req.body;
     if (!user_id || !user_email) return res.status(400).json({ success: false, message: 'User ID and email required' });
     
     // Generate a unique reference
-    const reference = `PB-\${Date.now()}-\${Math.floor(Math.random() * 1000)}`;
+    const reference = `PB-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
 
     // Initialize Paystack checkout
     const paymentData = await PaymentService.initializePayment({
@@ -49,13 +50,13 @@ router.post('/checkout', requireAdmin, async (req, res) => {
     console.error('Checkout error:', error);
     res.status(500).json({ success: false, message: error.message });
   }
-});
+}));
 
 /**
  * 2. Get or Generate Virtual Account (Bank Transfer)
  * POST /payments/virtual-account
  */
-router.post('/virtual-account', requireAdmin, async (req, res) => {
+router.post('/virtual-account', proxyRoute(requireAdmin, async (req, res) => {
   try {
     const { user_id, user_email, user_name } = req.body;
     if (!user_id || !user_email) return res.status(400).json({ success: false, message: 'User ID and email required' });
@@ -81,7 +82,7 @@ router.post('/virtual-account', requireAdmin, async (req, res) => {
     console.error('Virtual account error:', error);
     res.status(500).json({ success: false, message: error.message });
   }
-});
+}));
 
 /**
  * 3. Paystack Webhook endpoint (Listens to assign.success, etc)
@@ -89,7 +90,7 @@ router.post('/virtual-account', requireAdmin, async (req, res) => {
  */
 router.post('/webhook', express.raw({ type: 'application/json' }), async (req, res) => {
   const signature = req.headers['x-paystack-signature'];
-  const rawBody = req.rawBody || Buffer.from(JSON.stringify(req.body));
+  const rawBody = req.rawBody || Buffer.from(JSON.stringify(req.body || {}));
 
   if (!PaymentService.verifyWebhookSignature(signature, rawBody)) {
     return res.status(401).send('Invalid signature');

@@ -3,7 +3,7 @@
  */
 const { toPublicMediaUrl, CDN_DOMAIN, gcsPublicUrl } = require('./publicMediaUrl');
 
-const EXACT_HOSTS = new Set(['storage.googleapis.com', 'cdn.propabridge.com']);
+const EXACT_HOSTS = new Set(['storage.googleapis.com', 'cdn.propabridge.com', 'images.unsplash.com']);
 
 const HOST_SUFFIXES = [
     '.googleapis.com',

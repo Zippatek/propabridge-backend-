@@ -400,6 +400,13 @@ const listingsData = [
 ];
 
 const seedDatabase = async () => {
+    // Safety check: Never run seed script against production database!
+    const nodeEnv = (process.env.NODE_ENV || '').trim();
+    if (nodeEnv === 'production') {
+        console.error('❌ FATAL: Cannot run seed script in PRODUCTION environment!');
+        process.exit(1);
+    }
+
     let client;
     try {
         console.log('Connecting to PostgreSQL database...');
@@ -435,11 +442,8 @@ const seedDatabase = async () => {
         // Check if properties has images column
         let hasImagesColumn = false;
         try {
-            const checkColResult = await client.query(`
-                SELECT 1 FROM information_schema.columns 
-                WHERE table_schema = 'public' AND table_name = 'properties' AND column_name = 'images'
-            `);
-            hasImagesColumn = checkColResult && checkColResult.rows && checkColResult.rows.length > 0;
+            await client.query('SELECT images FROM properties LIMIT 0');
+            hasImagesColumn = true;
         } catch (e) { }
 
         console.log(`Using owner_id: ${userId}`);
@@ -458,7 +462,7 @@ const seedDatabase = async () => {
                     INSERT INTO properties (
                         title, slug, property_id, listing_type, status, verification_status, price,
                         location, neighbourhood, city, bedrooms, bathrooms, size_sqm, floors,
-                        finishing, property_type, overview, owner_id, images,
+                        finishing, property_type, description, owner_id, images,
                         verified, featured,
                         created_at, updated_at
                     ) VALUES (
@@ -481,7 +485,7 @@ const seedDatabase = async () => {
                     INSERT INTO properties (
                         title, slug, property_id, listing_type, status, verification_status, price,
                         location, neighbourhood, city, bedrooms, bathrooms, size_sqm, floors,
-                        finishing, property_type, overview, owner_id,
+                        finishing, property_type, description, owner_id,
                         verified, featured,
                         created_at, updated_at
                     ) VALUES (

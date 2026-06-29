@@ -21,6 +21,20 @@ const { v4: uuidv4 } = require('uuid');
 const { pool } = require('../config/database');
 
 const router = express.Router();
+const { verifyTrustedProxy } = require('../middleware/auth');
+
+router.use((req, res, next) => {
+    const isPublicGet = (req.method === 'GET' || req.method === 'HEAD') && (
+        /^\/listings\/[^/]+\/plots\/?$/.test(req.path) ||
+        /^\/plots\/[^/]+\/?$/.test(req.path)
+    );
+    const isWebhook = req.method === 'POST' && req.path === '/webhooks/paystack';
+
+    if (isPublicGet || isWebhook) {
+        return next();
+    }
+    verifyTrustedProxy(req, res, next);
+});
 
 const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
 const PAYSTACK_SECRET = process.env.PAYSTACK_SECRET_KEY || '';
@@ -31,6 +45,36 @@ const requireAdmin = (req, res, next) => {
         return res.status(401).json({ error: 'Unauthorized — admin token required' });
     }
     next();
+};
+
+const { verifyJWT } = require('../middleware/auth');
+
+const checkReservationOwnership = async (req, res, next) => {
+    const reservationId = req.params.id || req.body.reservation_id;
+    if (!reservationId) return res.status(400).json({ error: 'Reservation ID required' });
+    
+    try {
+        const result = await pool.query('SELECT user_id FROM plot_reservations WHERE id = $1', [reservationId]);
+        if (result.rows.length === 0) return res.status(404).json({ error: 'Reservation not found' });
+        
+        if (!req.user || result.rows[0].user_id !== req.user.id) {
+            return res.status(403).json({ error: 'Forbidden: You do not own this reservation' });
+        }
+        next();
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+};
+
+const verifyReservationAccess = (req, res, next) => {
+    if (req.headers.authorization) {
+        verifyJWT(req, res, (err) => {
+            if (err) return next(err);
+            checkReservationOwnership(req, res, next);
+        });
+    } else {
+        requireAdmin(req, res, next);
+    }
 };
 
 // ── helpers ───────────────────────────────────────────────────────────────────
@@ -414,7 +458,7 @@ router.post('/reservations', requireAdmin, async (req, res) => {
 
 // POST /landmap/payments/installment  body: { reservation_id, amount }
 // Initializes a Paystack transaction for an installment / balance payment.
-router.post('/payments/installment', requireAdmin, async (req, res) => {
+router.post('/payments/installment', verifyReservationAccess, async (req, res) => {
     const b = req.body || {};
     if (!b.reservation_id || !b.amount) return res.status(400).json({ error: 'reservation_id and amount required' });
     try {
@@ -572,7 +616,7 @@ router.get('/reservations', requireAdmin, async (req, res) => {
 });
 
 // GET /landmap/reservations/:id/schedule
-router.get('/reservations/:id/schedule', requireAdmin, async (req, res) => {
+router.get('/reservations/:id/schedule', verifyReservationAccess, async (req, res) => {
     try {
         const { rows } = await pool.query(
             `SELECT * FROM payment_schedule WHERE reservation_id = $1 ORDER BY seq ASC`,

@@ -5,17 +5,19 @@ const { Storage } = require('@google-cloud/storage');
 const { GoogleGenerativeAI } = require('@google/generative-ai');
 const { pool } = require('../config/database');
 const { normalizeListingType } = require('../utils/normalizeListingType');
+const { normalizePropertyType } = require('../utils/normalizePropertyType');
 const verification = require('../services/verification');
 const { CDN_DOMAIN } = require('../services/media/uploadToCDN');
 const { toPublicMediaUrl } = require('../services/media/publicMediaUrl');
 const { fetchOsmBuildings, mergeFootprints } = require('../services/overpass');
+const { generatePropertyId, getCityCode } = require('../utils/propertyId');
 
 /** Accepts property id (including PB- prefixed) or listing_verifications.id UUID in the URL. */
 async function resolveListingIdForVerificationParam(db, rawParam) {
     const id = rawParam == null ? '' : String(rawParam).trim();
     if (!id) return null;
     const { rows: byProp } = await db.query(
-        `SELECT id::text AS id FROM properties WHERE id::text = $1`,
+        `SELECT id::text AS id FROM properties WHERE id::text = $1 OR property_id = $1`,
         [id]
     );
     if (byProp.length > 0) return byProp[0].id;
@@ -23,7 +25,14 @@ async function resolveListingIdForVerificationParam(db, rawParam) {
         `SELECT listing_id::text AS listing_id FROM listing_verifications WHERE id::text = $1`,
         [id]
     );
-    if (byVer.length > 0 && byVer[0].listing_id) return String(byVer[0].listing_id);
+    if (byVer.length > 0 && byVer[0].listing_id) {
+        // Resolve the raw ID in case the verification row is already keyed on a PB-string
+        const { rows: byVerProp } = await db.query(
+            `SELECT id::text AS id FROM properties WHERE property_id = $1 OR id::text = $1`,
+            [byVer[0].listing_id]
+        );
+        if (byVerProp.length > 0) return byVerProp[0].id;
+    }
     return null;
 }
 
@@ -38,15 +47,6 @@ const verifyAdminRole = (req, res, next) => {
     }
     next();
 };
-
-function slugifyDeveloperName(name) {
-    return String(name || '')
-        .trim()
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, '-')
-        .replace(/^-+|-+$/g, '')
-        .slice(0, 120) || 'developer';
-}
 
 /** Upcoming / all appointments (agency + consumer scheduler rows), soonest first. */
 router.get('/appointments', verifyAdminRole, async (req, res) => {
@@ -213,73 +213,6 @@ router.patch('/fraud-alerts/:alertId', verifyAdminRole, async (req, res) => {
 // Listings management (canonical: `properties`)
 // ─────────────────────────────────────────────────────────────────────────────
 
-// GET /admin/developers — catalog for listing assignment
-router.get('/developers', verifyAdminRole, async (req, res) => {
-    try {
-        const q = req.query.q ? `%${String(req.query.q).trim()}%` : null;
-        const limit = Math.min(parseInt(req.query.limit, 10) || 200, 500);
-        const params = [];
-        let where = '';
-        if (q) {
-            where = 'WHERE d.name ILIKE $1';
-            params.push(q);
-        }
-        params.push(limit);
-        const { rows } = await pool.query(
-            `SELECT d.id::text AS id, d.name, d.slug, d.created_at, d.updated_at
-             FROM developers d
-             ${where}
-             ORDER BY d.name ASC
-             LIMIT $${params.length}`,
-            params
-        );
-        res.json({ items: rows });
-    } catch (err) {
-        res.status(500).json({ error: err.message });
-    }
-});
-
-router.post('/developers', verifyAdminRole, async (req, res) => {
-    const name = req.body && req.body.name ? String(req.body.name).trim() : '';
-    if (!name) return res.status(400).json({ error: 'name is required' });
-    const slug = slugifyDeveloperName(name);
-    try {
-        const existing = await pool.query(
-            `SELECT id::text AS id, name, slug, created_at, updated_at
-             FROM developers WHERE LOWER(name) = LOWER($1) LIMIT 1`,
-            [name]
-        );
-        if (existing.rows[0]) return res.status(200).json(existing.rows[0]);
-
-        const { rows } = await pool.query(
-            `INSERT INTO developers (name, slug, created_at, updated_at)
-             VALUES ($1, $2, NOW(), NOW())
-             RETURNING id::text AS id, name, slug, created_at, updated_at`,
-            [name, slug]
-        );
-        res.status(201).json(rows[0]);
-    } catch (err) {
-        res.status(500).json({ error: err.message });
-    }
-});
-
-router.patch('/developers/:id', verifyAdminRole, async (req, res) => {
-    const name = req.body && req.body.name ? String(req.body.name).trim() : '';
-    if (!name) return res.status(400).json({ error: 'name is required' });
-    try {
-        const { rows } = await pool.query(
-            `UPDATE developers SET name = $1, slug = $2, updated_at = NOW()
-             WHERE id::text = $3
-             RETURNING id::text AS id, name, slug, created_at, updated_at`,
-            [name, slugifyDeveloperName(name), req.params.id]
-        );
-        if (rows.length === 0) return res.status(404).json({ error: 'Developer not found' });
-        res.json(rows[0]);
-    } catch (err) {
-        res.status(500).json({ error: err.message });
-    }
-});
-
 const { syncListingsToSheet } = require('../services/googleSheets');
 
 /** Active listings only; optional search/status filters. */
@@ -323,8 +256,6 @@ const ADMIN_LISTING_SELECT = `
     l.verification_status,
     l.year_built,
     l.units_available,
-    l.developer_id::text AS developer_id,
-    d.name AS developer_name,
     l.created_at,
     l.updated_at,
     a.name AS agency_name,
@@ -336,7 +267,6 @@ async function fetchAllAdminListingsForExport() {
         `SELECT ${ADMIN_LISTING_SELECT}
          FROM properties l
          LEFT JOIN agencies a ON a.id = l.agency_id
-         LEFT JOIN developers d ON d.id = l.developer_id
          LEFT JOIN (
              SELECT slug FROM (
                  SELECT slug, COUNT(*) as cnt FROM properties
@@ -345,7 +275,7 @@ async function fetchAllAdminListingsForExport() {
              ) t WHERE cnt > 1
          ) dup ON dup.slug = l.slug
          WHERE l.deleted_at IS NULL
-         ORDER BY COALESCE(d.name, ''), l.title ASC NULLS LAST`,
+         ORDER BY COALESCE(a.name, ''), l.title ASC NULLS LAST`,
     );
     return rows;
 }
@@ -418,7 +348,6 @@ router.get('/listings', verifyAdminRole, async (req, res) => {
             `SELECT ${ADMIN_LISTING_SELECT}
              FROM properties l
              LEFT JOIN agencies a ON a.id = l.agency_id
-             LEFT JOIN developers d ON d.id = l.developer_id
              LEFT JOIN (
                  SELECT slug FROM (
                      SELECT slug, COUNT(*) as cnt FROM properties
@@ -479,9 +408,35 @@ router.patch('/listings/:id', verifyAdminRole, async (req, res) => {
     for (const k of allowed) {
         if (req.body[k] !== undefined) {
             sets.push(`${k} = $${i++}`);
-            values.push(k === 'listing_type' ? normalizeListingType(req.body[k]) : req.body[k]);
+            let value = req.body[k];
+            if (k === 'listing_type') value = normalizeListingType(value);
+            else if (k === 'property_type') value = normalizePropertyType(value);
+            values.push(value);
         }
     }
+
+    // Optional agency assignment — validated against agencies; null/'' unassigns.
+    // This is the field that restores agency lead visibility (leads inherit the
+    // property's agency_id at capture time).
+    if (req.body.agency_id !== undefined) {
+        const rawAgency = req.body.agency_id;
+        if (rawAgency === null || rawAgency === '') {
+            sets.push(`agency_id = $${i++}`);
+            values.push(null);
+        } else {
+            try {
+                const chk = await pool.query('SELECT 1 FROM agencies WHERE id = $1', [rawAgency]);
+                if (chk.rowCount === 0) {
+                    return res.status(400).json({ error: 'Unknown agency_id — must reference a registered agency' });
+                }
+            } catch (e) {
+                return res.status(400).json({ error: 'Invalid agency_id' });
+            }
+            sets.push(`agency_id = $${i++}`);
+            values.push(rawAgency);
+        }
+    }
+
     if (sets.length === 0) return res.status(400).json({ error: 'No fields to update' });
     sets.push('updated_at = NOW()');
     values.push(req.params.id);
@@ -491,7 +446,7 @@ router.patch('/listings/:id', verifyAdminRole, async (req, res) => {
             `UPDATE properties SET ${sets.join(', ')}
              WHERE id::text = $${i}
              RETURNING id::text AS id, title, price, listing_type, property_type,
-                       featured, verification_status, updated_at`,
+                       featured, verification_status, agency_id::text AS agency_id, updated_at`,
             values
         );
         if (rows.length === 0) return res.status(404).json({ error: 'Listing not found' });
@@ -747,6 +702,26 @@ router.post('/verifications/:listingId/decision', verifyAdminRole, async (req, r
                  WHERE id = $2`,
                 [reviewer_user_id || null, verificationId]
             );
+
+            // Promote to structured property_id PB-string on verification if not already present
+            const { rows: propData } = await client.query(
+                `SELECT property_id, city, location FROM properties WHERE id::text = $1`,
+                [listingId]
+            );
+            if (propData.length > 0 && !propData[0].property_id) {
+                const cityCode = getCityCode(propData[0].city || propData[0].location || '');
+                const generatedId = await generatePropertyId(cityCode || 'UNK');
+                
+                await client.query(
+                    `UPDATE properties SET property_id = $1, updated_at = NOW() WHERE id::text = $2`,
+                    [generatedId, listingId]
+                );
+                
+                await client.query(
+                    `UPDATE listing_verifications SET listing_id = $1, updated_at = NOW() WHERE listing_id::text = $2`,
+                    [generatedId, listingId]
+                );
+            }
         } else if (decision === 'rejected') {
             await client.query(
                 `UPDATE listing_verifications SET rejection_reason = $1, updated_at = NOW()
@@ -755,11 +730,18 @@ router.post('/verifications/:listingId/decision', verifyAdminRole, async (req, r
             );
         }
 
+        // Verifying a listing also takes it live: flip status 'pending' → 'active'
+        // so it stops showing as pending in the agency view. Other decisions leave
+        // the lifecycle status untouched.
+        const nextStatus = decision === 'verified' ? 'active' : null;
         const { rows: lrows } = await client.query(
-            `UPDATE properties SET verification_status = $1, updated_at = NOW()
-             WHERE id::text = $2
-             RETURNING id, title, verification_status`,
-            [decision, listingId]
+            `UPDATE properties
+             SET verification_status = $1,
+                 status = COALESCE($2, status),
+                 updated_at = NOW()
+             WHERE id::text = $3
+             RETURNING id, title, status, verification_status, property_id`,
+            [decision, nextStatus, listingId]
         );
 
         const trust = await verification.computeTrustScore(client, verificationId);

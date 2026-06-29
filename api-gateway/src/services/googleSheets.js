@@ -52,7 +52,6 @@ function getSheetsClient() {
 const EXPORT_HEADERS = [
     'Property ID',
     'Title',
-    'Developer',
     'City',
     'Neighborhood',
     'Status',
@@ -98,7 +97,6 @@ async function syncListingsToSheet(rows) {
         ...rows.map((r) => [
             String(r.id ?? ''),
             String(r.title ?? ''),
-            String(r.developer_name ?? ''),
             String(r.city ?? ''),
             String(r.neighborhood ?? ''),
             String(r.verification_status ?? ''),

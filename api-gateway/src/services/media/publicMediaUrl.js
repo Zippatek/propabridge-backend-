@@ -112,7 +112,8 @@ function toPublicMediaUrl(url) {
             host === GCS_HOST ||
             host.endsWith('.storage.googleapis.com') ||
             host === CDN_DOMAIN ||
-            host.endsWith('.googleusercontent.com')
+            host.endsWith('.googleusercontent.com') ||
+            host === 'images.unsplash.com'
         ) {
             return trimmed;
         }

@@ -44,6 +44,41 @@ const verifyAdminRole = (req, res, next) => {
     next();
 };
 
+// Agency username: the human-facing identity that follows an agency's
+// properties (lead routing key remains agencies.id). Lowercase, 3–30 chars,
+// starts alphanumeric, then alphanumerics / hyphen / underscore.
+const USERNAME_RE = /^[a-z0-9][a-z0-9-_]{2,29}$/;
+
+/**
+ * Normalize + validate a username. Returns { value } on success (lowercased,
+ * trimmed) or { error } with a user-facing message.
+ */
+function validateUsername(raw) {
+    if (raw === undefined || raw === null || String(raw).trim() === '') {
+        return { error: 'Username is required' };
+    }
+    const value = String(raw).trim().toLowerCase();
+    if (!USERNAME_RE.test(value)) {
+        return { error: 'Username must be 3–30 characters: lowercase letters, numbers, hyphen or underscore, starting with a letter or number' };
+    }
+    return { value };
+}
+
+/**
+ * True if the username is already taken by a different agency.
+ * Case-insensitive; optionally excludes a given agency id (for self-updates).
+ */
+async function usernameTaken(username, excludeAgencyId = null) {
+    const { rows } = await pool.query(
+        `SELECT 1 FROM agencies
+         WHERE LOWER(username) = LOWER($1)
+           AND ($2::uuid IS NULL OR id <> $2::uuid)
+         LIMIT 1`,
+        [username, excludeAgencyId]
+    );
+    return rows.length > 0;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Auth
 // ─────────────────────────────────────────────────────────────────────────────
@@ -68,7 +103,7 @@ router.post('/auth/login', loginLimiter, async (req, res) => {
         }
 
         const result = await pool.query(
-            `SELECT id, name, email, password_hash, status, commission_rate
+            `SELECT id, name, username, email, password_hash, status, commission_rate
              FROM agencies WHERE LOWER(email) = LOWER($1) LIMIT 1`,
             [email]
         );
@@ -92,6 +127,7 @@ router.post('/auth/login', loginLimiter, async (req, res) => {
             agency: {
                 id: agency.id,
                 name: agency.name,
+                username: agency.username || null,
                 email: agency.email,
                 commission_rate: Number(agency.commission_rate),
             },
@@ -120,7 +156,7 @@ router.post('/auth/logout', verifyAgencyToken, async (req, res) => {
 router.get('/profile', verifyAgencyToken, async (req, res) => {
     try {
         const { rows } = await pool.query(
-            `SELECT id, name, email, phone, address, logo_url,
+            `SELECT id, name, username, email, phone, address, logo_url,
                     commission_rate, payout_account_name, payout_account_number,
                     payout_bank, status, created_at
              FROM agencies WHERE id = $1`,
@@ -156,6 +192,23 @@ router.patch('/profile', verifyAgencyToken, async (req, res) => {
             values.push(req.body[key]);
         }
     }
+
+    // Username is validated + uniqueness-checked separately from the generic
+    // allow-list. Omit to leave unchanged.
+    if (req.body.username !== undefined) {
+        const v = validateUsername(req.body.username);
+        if (v.error) return res.status(400).json({ error: v.error });
+        try {
+            if (await usernameTaken(v.value, req.agency.agency_id)) {
+                return res.status(409).json({ error: 'That username is already taken' });
+            }
+        } catch (err) {
+            return res.status(500).json({ error: err.message });
+        }
+        sets.push(`username = $${idx++}`);
+        values.push(v.value);
+    }
+
     if (sets.length === 0) {
         return res.status(400).json({ error: 'No fields to update' });
     }
@@ -170,6 +223,10 @@ router.patch('/profile', verifyAgencyToken, async (req, res) => {
         const a = rows[0];
         res.json({ ...a, commission_rate: Number(a.commission_rate) });
     } catch (err) {
+        // Unique index on LOWER(username) — surface a clean 409 on race.
+        if (err.code === '23505') {
+            return res.status(409).json({ error: 'That username is already taken' });
+        }
         res.status(500).json({ error: err.message });
     }
 });
@@ -318,9 +375,8 @@ router.post('/listings', verifyAgencyToken, async (req, res) => {
             `INSERT INTO properties (
                 agency_id, title, listing_type, price, address, neighborhood, city,
                 bedrooms, bathrooms, overview, amenities,
-                developer_id,
                 status, verification_status, created_at, updated_at
-             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'pending','submitted',NOW(),NOW())
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'pending','submitted',NOW(),NOW())
              RETURNING *`,
             [
                 req.agency.agency_id,
@@ -334,7 +390,6 @@ router.post('/listings', verifyAgencyToken, async (req, res) => {
                 b.bathrooms != null ? String(b.bathrooms) : null,
                 b.description || null,
                 JSON.stringify(b.amenities || []),
-                b.developer_id || null,
             ]
         );
         const listing = listingRows[0];
@@ -380,7 +435,7 @@ router.post('/listings', verifyAgencyToken, async (req, res) => {
 const COSMETIC_FIELDS = new Set(['description', 'images', 'amenities', 'status']);
 const LISTING_FIELDS = [
     'title', 'price', 'location', 'description', 'status',
-    'bedrooms', 'bathrooms', 'images', 'amenities', 'developer_id',
+    'bedrooms', 'bathrooms', 'images', 'amenities',
 ];
 const VERIFICATION_FIELDS = [
     'address_line', 'city', 'lga_or_area_council', 'cadastral_zone', 'plot_number',
@@ -420,7 +475,7 @@ router.patch('/listings/:id', verifyAgencyToken, async (req, res) => {
             if (b[key] !== undefined) {
                 sets.push(`${key} = $${idx++}`);
                 values.push(
-                    key === 'amenities'
+                    key === 'amenities' || key === 'images'
                         ? JSON.stringify(b[key])
                         : b[key]
                 );
@@ -933,13 +988,29 @@ router.get('/commissions', verifyAgencyToken, async (req, res) => {
 
 router.post('/admin/agencies', verifyAdminRole, async (req, res) => {
     try {
-        const { name, email, password, commission_rate, phone, address, invite } = req.body || {};
-        if (!name || !email) {
-            return res.status(400).json({ error: 'name and email are required' });
+        const { name, email, password, commission_rate, phone, address, invite, username } = req.body || {};
+        if (!name) {
+            return res.status(400).json({ error: 'name is required' });
         }
+        // Name-only agencies are allowed ("unclaimed") — the owner is named on a
+        // listing but not yet onboarded. Admin invites them later once an email is
+        // available. Email is only required when actually onboarding/inviting.
+        const hasEmail = email !== undefined && email !== null && String(email).trim() !== '';
         const rate = commission_rate != null ? Number(commission_rate) : 0.05;
         if (rate < 0 || rate > 1) {
             return res.status(400).json({ error: 'commission_rate must be between 0 and 1' });
+        }
+
+        // Username is optional at onboarding (agency typically sets it on
+        // invite acceptance) but admins may pre-assign one.
+        let usernameValue = null;
+        if (username !== undefined && username !== null && String(username).trim() !== '') {
+            const v = validateUsername(username);
+            if (v.error) return res.status(400).json({ error: v.error });
+            if (await usernameTaken(v.value)) {
+                return res.status(409).json({ error: 'That username is already taken' });
+            }
+            usernameValue = v.value;
         }
 
         let passwordHash = null;
@@ -947,7 +1018,10 @@ router.post('/admin/agencies', verifyAdminRole, async (req, res) => {
         let inviteToken = null;
         let inviteExpires = null;
 
-        if (invite) {
+        if (!hasEmail) {
+            // Name-only placeholder. Becomes invitable once an email is added.
+            status = 'unclaimed';
+        } else if (invite) {
             // Invite mode: generate a magic-link token, agency sets password later
             const crypto = require('crypto');
             inviteToken = crypto.randomBytes(24).toString('hex');
@@ -965,11 +1039,11 @@ router.post('/admin/agencies', verifyAdminRole, async (req, res) => {
         }
 
         const { rows } = await pool.query(
-            `INSERT INTO agencies (name, email, password_hash, commission_rate, phone, address, onboarded_by, status, invite_token, invite_expires_at)
-             VALUES ($1, LOWER($2), $3, $4, $5, $6, $7, $8, $9, $10)
-             RETURNING id, name, email, status, commission_rate, created_at`,
-            [name, email, passwordHash, rate, phone || null, address || null,
-             req.headers['x-onboarded-by'] || 'admin', status, inviteToken, inviteExpires]
+            `INSERT INTO agencies (name, email, password_hash, commission_rate, phone, address, onboarded_by, status, invite_token, invite_expires_at, username)
+             VALUES ($1, ${hasEmail ? 'LOWER($2)' : '$2'}, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+             RETURNING id, name, username, email, status, commission_rate, created_at`,
+            [name, hasEmail ? email : null, passwordHash, rate, phone || null, address || null,
+             req.headers['x-onboarded-by'] || 'admin', status, inviteToken, inviteExpires, usernameValue]
         );
         const a = rows[0];
         const resp = { ...a, commission_rate: Number(a.commission_rate) };
@@ -977,6 +1051,10 @@ router.post('/admin/agencies', verifyAdminRole, async (req, res) => {
         res.status(201).json(resp);
     } catch (err) {
         if (err.code === '23505') {
+            // Could be email or username collision; disambiguate on the constraint.
+            if (/username/i.test(err.detail || err.constraint || '')) {
+                return res.status(409).json({ error: 'That username is already taken' });
+            }
             return res.status(409).json({ error: 'Agency with this email already exists' });
         }
         res.status(500).json({ error: err.message });
@@ -985,14 +1063,24 @@ router.post('/admin/agencies', verifyAdminRole, async (req, res) => {
 
 // Agency accepts an invite: sets password and activates account
 router.post('/accept-invite', async (req, res) => {
-    const { token, password } = req.body || {};
+    const { token, password, username } = req.body || {};
     if (!token || !password) {
         return res.status(400).json({ error: 'token and password are required' });
     }
     if (password.length < 8) {
         return res.status(400).json({ error: 'Password must be ≥ 8 characters' });
     }
+
+    // Username is the agency's identity going forward — captured here at
+    // activation. Required so every active agency has one for routing/UI.
+    const v = validateUsername(username);
+    if (v.error) return res.status(400).json({ error: v.error });
+
     try {
+        if (await usernameTaken(v.value)) {
+            return res.status(409).json({ error: 'That username is already taken' });
+        }
+
         const { rows } = await pool.query(
             `SELECT id, name, email, status FROM agencies
              WHERE invite_token = $1 AND invite_expires_at > NOW()`,
@@ -1008,11 +1096,11 @@ router.post('/accept-invite', async (req, res) => {
 
         const passwordHash = await bcrypt.hash(password, 12);
         const { rows: updated } = await pool.query(
-            `UPDATE agencies SET password_hash = $1, status = 'active',
+            `UPDATE agencies SET password_hash = $1, username = $2, status = 'active',
                     invite_token = NULL, invite_expires_at = NULL, updated_at = NOW()
-             WHERE id = $2
-             RETURNING id, name, email, status, commission_rate`,
-            [passwordHash, agency.id]
+             WHERE id = $3
+             RETURNING id, name, username, email, status, commission_rate`,
+            [passwordHash, v.value, agency.id]
         );
         const a = updated[0];
 
@@ -1024,11 +1112,15 @@ router.post('/accept-invite', async (req, res) => {
             agency: {
                 id: a.id,
                 name: a.name,
+                username: a.username || null,
                 email: a.email,
                 commission_rate: Number(a.commission_rate),
             },
         });
     } catch (err) {
+        if (err.code === '23505') {
+            return res.status(409).json({ error: 'That username is already taken' });
+        }
         console.error('[AcceptInvite]', err.message);
         res.status(500).json({ error: err.message });
     }
@@ -1037,7 +1129,7 @@ router.post('/accept-invite', async (req, res) => {
 router.get('/admin/agencies', verifyAdminRole, async (req, res) => {
     try {
         const { rows } = await pool.query(
-            `SELECT a.id, a.name, a.email, a.phone, a.address, a.status, a.commission_rate,
+            `SELECT a.id, a.name, a.username, a.email, a.phone, a.address, a.status, a.commission_rate,
                     a.created_at,
                     COALESCE(lc.listings_count, 0) AS listings_count,
                     COALESCE(cc.closings_count, 0) AS closings_count
@@ -1069,13 +1161,13 @@ router.get('/admin/agencies', verifyAdminRole, async (req, res) => {
 });
 
 router.patch('/admin/agencies/:id', verifyAdminRole, async (req, res) => {
-    const allowed = ['name', 'status', 'commission_rate', 'notes', 'phone', 'address'];
+    const allowed = ['name', 'status', 'commission_rate', 'notes', 'phone', 'address', 'email'];
     const sets = [];
     const values = [];
     let idx = 1;
     for (const key of allowed) {
         if (req.body[key] !== undefined) {
-            if (key === 'status' && !['active', 'paused', 'suspended'].includes(req.body[key])) {
+            if (key === 'status' && !['active', 'paused', 'suspended', 'invited', 'unclaimed'].includes(req.body[key])) {
                 return res.status(400).json({ error: `Invalid status: ${req.body[key]}` });
             }
             if (key === 'commission_rate') {
@@ -1083,6 +1175,12 @@ router.patch('/admin/agencies/:id', verifyAdminRole, async (req, res) => {
                 if (Number.isNaN(rate) || rate < 0 || rate > 1) {
                     return res.status(400).json({ error: 'commission_rate must be between 0 and 1' });
                 }
+            }
+            if (key === 'email') {
+                const e = String(req.body[key] || '').trim();
+                sets.push(`email = ${e ? `LOWER($${idx++})` : `$${idx++}`}`);
+                values.push(e || null);
+                continue;
             }
             sets.push(`${key} = $${idx++}`);
             values.push(req.body[key]);
@@ -1102,6 +1200,59 @@ router.patch('/admin/agencies/:id', verifyAdminRole, async (req, res) => {
         delete a.password_hash;
         res.json({ ...a, commission_rate: Number(a.commission_rate) });
     } catch (err) {
+        if (err.code === '23505') {
+            return res.status(409).json({ error: 'Another agency already uses this email' });
+        }
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// POST /agency/admin/agencies/:id/invite — turn an unclaimed (name-only) agency
+// into an invited one: capture email + optional details and mint a magic link.
+router.post('/admin/agencies/:id/invite', verifyAdminRole, async (req, res) => {
+    const { email, phone, address, commission_rate } = req.body || {};
+    const cleanEmail = String(email || '').trim();
+    if (!cleanEmail) return res.status(400).json({ error: 'email is required to send an invite' });
+
+    try {
+        const { rows: existing } = await pool.query(
+            `SELECT id, status FROM agencies WHERE id::text = $1`,
+            [req.params.id]
+        );
+        if (existing.length === 0) return res.status(404).json({ error: 'Agency not found' });
+        if (existing[0].status === 'active') {
+            return res.status(400).json({ error: 'Agency is already active' });
+        }
+
+        const crypto = require('crypto');
+        const inviteToken = crypto.randomBytes(24).toString('hex');
+        const inviteExpires = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+
+        const sets = ['email = LOWER($1)', `status = 'invited'`, 'invite_token = $2', 'invite_expires_at = $3', 'updated_at = NOW()'];
+        const values = [cleanEmail, inviteToken, inviteExpires];
+        let idx = 4;
+        if (phone !== undefined) { sets.push(`phone = $${idx++}`); values.push(phone || null); }
+        if (address !== undefined) { sets.push(`address = $${idx++}`); values.push(address || null); }
+        if (commission_rate !== undefined) {
+            const rate = Number(commission_rate);
+            if (Number.isNaN(rate) || rate < 0 || rate > 1) {
+                return res.status(400).json({ error: 'commission_rate must be between 0 and 1' });
+            }
+            sets.push(`commission_rate = $${idx++}`); values.push(rate);
+        }
+        values.push(req.params.id);
+
+        const { rows } = await pool.query(
+            `UPDATE agencies SET ${sets.join(', ')} WHERE id::text = $${idx}
+             RETURNING id, name, username, email, status, commission_rate, created_at`,
+            values
+        );
+        const a = rows[0];
+        res.json({ ...a, commission_rate: Number(a.commission_rate), invite_token: inviteToken });
+    } catch (err) {
+        if (err.code === '23505') {
+            return res.status(409).json({ error: 'Another agency already uses this email' });
+        }
         res.status(500).json({ error: err.message });
     }
 });
@@ -1198,8 +1349,18 @@ router.post('/ai/generate-listing', verifyAgencyToken, async (req, res) => {
         const description = await gemini.generateListingDescription({ propertyData, locationIntelligence });
         res.json({ description, locationIntelligence });
     } catch (err) {
-        console.error('[Agency Generate Listing Error]', err);
-        res.status(500).json({ error: err.message });
+        // Log the technical detail for the team; show the agency a plain message.
+        console.error(`[Agency Generate Listing Error] model=${gemini.ACTIVE_MODEL}`, err);
+        if (gemini.isModelUnavailableError(err)) {
+            return res.status(502).json({
+                error: "We couldn't write the description automatically right now. Please type a short description of the property yourself and continue — your listing will submit as normal.",
+                code: 'AI_MODEL_UNAVAILABLE',
+            });
+        }
+        res.status(500).json({
+            error: "We couldn't write the description automatically right now. Please type a short description yourself and continue — your listing will submit as normal.",
+            code: 'AI_DESCRIPTION_FAILED',
+        });
     }
 });
 

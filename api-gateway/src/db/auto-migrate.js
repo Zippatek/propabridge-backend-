@@ -23,6 +23,187 @@ async function runStartupMigrations() {
 
     const client = await pool.connect();
     try {
+        // Check if users table exists. If not, initialize schema.sql
+        const { rows: tableExistsRows } = await client.query(`
+            SELECT EXISTS (
+                SELECT FROM pg_tables 
+                WHERE schemaname = 'public' 
+                AND tablename = 'users'
+            )
+        `);
+        const usersTableExists = tableExistsRows[0] && tableExistsRows[0].exists;
+
+        if (!usersTableExists) {
+            console.log('[Startup] Fresh database detected. Initializing schema.sql...');
+            const schemaPath = path.join(__dirname, 'schema.sql');
+            if (fs.existsSync(schemaPath)) {
+                const schemaSQL = fs.readFileSync(schemaPath, 'utf8');
+                await client.query('BEGIN');
+                try {
+                    await client.query(schemaSQL);
+                    await client.query('COMMIT');
+                    console.log('[Startup] Database schema successfully initialized.');
+                } catch (schemaErr) {
+                    await client.query('ROLLBACK');
+                    console.error('[Startup] Failed to initialize database schema:', schemaErr.message);
+                    throw schemaErr;
+                }
+            } else {
+                console.warn('[Startup] Warning: schema.sql not found at', schemaPath);
+            }
+        }
+
+        // Check if properties table exists
+        const { rows: propExistsRows } = await client.query(`
+            SELECT EXISTS (
+                SELECT FROM pg_tables 
+                WHERE schemaname = 'public' 
+                AND tablename = 'properties'
+            )
+        `);
+        const propertiesTableExists = propExistsRows[0] && propExistsRows[0].exists;
+
+        if (!propertiesTableExists) {
+            console.log('[Startup] "properties" table not found. Creating canonical "properties" table...');
+            await client.query('BEGIN');
+            try {
+                await client.query(`
+                    CREATE TABLE IF NOT EXISTS properties (
+                        id SERIAL PRIMARY KEY,
+                        title VARCHAR,
+                        slug VARCHAR,
+                        property_id VARCHAR UNIQUE,
+                        status VARCHAR,
+                        price VARCHAR,
+                        location VARCHAR,
+                        neighbourhood VARCHAR,
+                        city VARCHAR,
+                        bedrooms VARCHAR,
+                        bathrooms VARCHAR,
+                        size_sqm VARCHAR,
+                        plot_sqm VARCHAR,
+                        parking VARCHAR,
+                        floors VARCHAR,
+                        year_built VARCHAR,
+                        finishing VARCHAR,
+                        transaction_type VARCHAR,
+                        property_type VARCHAR,
+                        listing_type VARCHAR,
+                        description TEXT,
+                        images JSONB,
+                        amenities JSONB,
+                        agency_id UUID,
+                        owner_id UUID REFERENCES users(id) ON DELETE CASCADE,
+                        verified BOOLEAN DEFAULT false,
+                        featured BOOLEAN DEFAULT false,
+                        cover_image_url VARCHAR,
+                        previous_price NUMERIC,
+                        verification_status VARCHAR DEFAULT 'draft',
+                        address VARCHAR,
+                        neighborhood VARCHAR,
+                        intent VARCHAR,
+                        currency VARCHAR DEFAULT 'NGN',
+                        payment_plan VARCHAR,
+                        sort_order INTEGER DEFAULT 0,
+                        deleted_at TIMESTAMP,
+                        views INTEGER DEFAULT 0,
+                        favorites INTEGER DEFAULT 0,
+                        details JSONB DEFAULT '{}'::jsonb,
+                        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP
+                    )
+                `);
+                await client.query('COMMIT');
+                console.log('[Startup] Canonical "properties" table created successfully.');
+            } catch (propErr) {
+                await client.query('ROLLBACK');
+                console.error('[Startup] Failed to create "properties" table:', propErr.message);
+                throw propErr;
+            }
+        }
+
+        // Ensure admin_fraud_alerts listing_id references properties(id) and is INTEGER
+        const { rows: alertsExistsRows } = await client.query(`
+            SELECT EXISTS (
+                SELECT FROM pg_tables 
+                WHERE schemaname = 'public' 
+                AND tablename = 'admin_fraud_alerts'
+            )
+        `);
+        const alertsTableExists = alertsExistsRows[0] && alertsExistsRows[0].exists;
+
+        if (alertsTableExists) {
+            console.log('[Startup] Ensuring admin_fraud_alerts.listing_id is correctly configured...');
+            await client.query('BEGIN');
+            try {
+                await client.query(`
+                    DO $$
+                    BEGIN
+                        IF EXISTS (
+                            SELECT 1 FROM information_schema.table_constraints 
+                            WHERE constraint_name = 'admin_fraud_alerts_listing_id_fkey'
+                        ) THEN
+                            ALTER TABLE admin_fraud_alerts DROP CONSTRAINT admin_fraud_alerts_listing_id_fkey;
+                        END IF;
+
+                        IF EXISTS (
+                            SELECT 1 FROM information_schema.columns 
+                            WHERE table_name = 'admin_fraud_alerts' AND column_name = 'listing_id' AND data_type = 'uuid'
+                        ) THEN
+                            ALTER TABLE admin_fraud_alerts ALTER COLUMN listing_id TYPE INTEGER USING NULL;
+                        END IF;
+
+                        IF NOT EXISTS (
+                            SELECT 1 FROM information_schema.table_constraints 
+                            WHERE constraint_name = 'admin_fraud_alerts_listing_id_properties_fkey'
+                        ) THEN
+                            ALTER TABLE admin_fraud_alerts ADD CONSTRAINT admin_fraud_alerts_listing_id_properties_fkey FOREIGN KEY (listing_id) REFERENCES properties(id) ON DELETE CASCADE;
+                        END IF;
+                    END $$;
+                `);
+                await client.query('COMMIT');
+                console.log('[Startup] admin_fraud_alerts table configuration successfully verified.');
+            } catch (alertErr) {
+                await client.query('ROLLBACK');
+                console.error('[Startup] Failed to configure admin_fraud_alerts table:', alertErr.message);
+                throw alertErr;
+            }
+        }
+
+        // Ensure property_media is dropped if it has legacy UUID type
+        const { rows: mediaExistsRows } = await client.query(`
+            SELECT EXISTS (
+                SELECT FROM pg_tables 
+                WHERE schemaname = 'public' 
+                AND tablename = 'property_media'
+            )
+        `);
+        const mediaTableExists = mediaExistsRows[0] && mediaExistsRows[0].exists;
+
+        if (mediaTableExists) {
+            console.log('[Startup] Checking if property_media table is legacy UUID type...');
+            await client.query('BEGIN');
+            try {
+                await client.query(`
+                    DO $$
+                    BEGIN
+                        IF EXISTS (
+                            SELECT 1 FROM information_schema.columns 
+                            WHERE table_name = 'property_media' AND column_name = 'property_id' AND data_type = 'uuid'
+                        ) THEN
+                            DROP TABLE property_media CASCADE;
+                        END IF;
+                    END $$;
+                `);
+                await client.query('COMMIT');
+                console.log('[Startup] Checked property_media table.');
+            } catch (mediaErr) {
+                await client.query('ROLLBACK');
+                console.error('[Startup] Failed to check/drop legacy property_media table:', mediaErr.message);
+                throw mediaErr;
+            }
+        }
+
         await client.query(`
             CREATE TABLE IF NOT EXISTS schema_migrations (
                 filename   VARCHAR PRIMARY KEY,
@@ -77,6 +258,149 @@ async function ensureAppointmentsUpdatedAtColumn() {
             ALTER TABLE IF EXISTS appointments
             ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW()
         `);
+    } finally {
+        client.release();
+    }
+}
+
+/**
+ * Recover drift for agency identity + lead ownership (migration 041). If an
+ * earlier unapplied migration aborts runStartupMigrations, 041 is skipped and
+ * GET /agency/admin/agencies fails with "column a.username does not exist".
+ * These statements are additive and idempotent — safe on every boot.
+ */
+async function ensureAgencyIdentityColumns() {
+    const client = await pool.connect();
+    try {
+        await client.query(
+            `ALTER TABLE IF EXISTS agencies ADD COLUMN IF NOT EXISTS username VARCHAR;`
+        );
+        await client.query(
+            `CREATE UNIQUE INDEX IF NOT EXISTS idx_agencies_username_lower
+                 ON agencies (LOWER(username)) WHERE username IS NOT NULL;`
+        ).catch(() => {});
+        await client.query(
+            `ALTER TABLE IF EXISTS leads ADD COLUMN IF NOT EXISTS property_id VARCHAR;`
+        );
+        await client.query(
+            `CREATE INDEX IF NOT EXISTS idx_leads_property_id ON leads (property_id);`
+        ).catch(() => {});
+    } finally {
+        client.release();
+    }
+}
+
+/**
+ * Recover prod drift for the canonical `properties.property_id` column.
+ *
+ * The read path (`getProperty`/`getProperties` in services/db.js, the views
+ * counter in routes/listings.js, and the `listing_verifications` join) all
+ * reference `properties.property_id`. That column is only created by schema.sql
+ * (fresh DBs) or the canonical CREATE TABLE fallback — there is no tracked
+ * `ALTER TABLE properties ADD COLUMN property_id` migration. On legacy staging
+ * databases keyed by the integer SERIAL `id`, the column is absent, so every
+ * listing read fails with `column p.property_id does not exist` (Postgres
+ * 42703 → HTTP 500).
+ *
+ * This safeguard is additive + idempotent (safe on every boot):
+ *   1. Adds the column if missing.
+ *   2. Backfills a stable PB-prefixed value derived from `id` + `city`,
+ *      mirroring the fallback generated by `mapPropertyRow` so the value the
+ *      app has been displaying for these rows stays stable. Rows that already
+ *      carry a `property_id` or a `details->>'external_property_id'` are left
+ *      untouched.
+ *   3. Adds a lookup index used by the filter/join paths.
+ */
+async function ensurePropertiesPropertyIdColumn() {
+    const client = await pool.connect();
+    try {
+        await client.query(
+            `ALTER TABLE IF EXISTS properties ADD COLUMN IF NOT EXISTS property_id VARCHAR;`
+        );
+        // Legacy staging tables lack `location` (canonical schema has it). The
+        // admin verify path, agency listing edit, and public submit all read or
+        // write it, so a missing column 500s those flows. Additive + idempotent.
+        await client.query(
+            `ALTER TABLE IF EXISTS properties ADD COLUMN IF NOT EXISTS location VARCHAR;`
+        ).catch((e) => console.error('[Startup] properties.location column add skipped (non-fatal):', e.message));
+        // Backfill only rows missing both property_id and an external id, using
+        // the same city-code mapping as mapPropertyRow() so the canonical
+        // identifier matches what the read path already renders.
+        await client.query(`
+            UPDATE properties
+            SET property_id = 'PB-' ||
+                CASE
+                    WHEN LOWER(COALESCE(city, '')) LIKE '%kaduna%'        THEN 'KAD'
+                    WHEN LOWER(COALESCE(city, '')) LIKE '%lagos%'         THEN 'LOS'
+                    WHEN LOWER(COALESCE(city, '')) LIKE '%kano%'          THEN 'KAN'
+                    WHEN LOWER(COALESCE(city, '')) LIKE '%port harcourt%' THEN 'PHC'
+                    ELSE 'ABJ'
+                END || '-' || LPAD(id::text, 4, '0')
+            WHERE (property_id IS NULL OR property_id = '')
+              AND COALESCE(details->>'external_property_id', '') = '';
+        `).catch((e) => {
+            console.error('[Startup] property_id backfill skipped (non-fatal):', e.message);
+        });
+        await client.query(
+            `CREATE INDEX IF NOT EXISTS idx_properties_property_id ON properties (property_id);`
+        ).catch(() => {});
+        // Self-heal listings verified before status flipped to 'active': a verified
+        // listing is live, so it must not linger as 'pending' in the agency view.
+        // Idempotent — only touches the stuck verified+pending rows.
+        await client.query(`
+            UPDATE properties
+            SET status = 'active', updated_at = NOW()
+            WHERE verification_status = 'verified'
+              AND status = 'pending';
+        `).catch((e) => {
+            console.error('[Startup] verified-listing status backfill skipped (non-fatal):', e.message);
+        });
+    } finally {
+        client.release();
+    }
+}
+
+/**
+ * Consolidate the legacy "developer" entity into agencies (migration 042) and
+ * drop it. agency is the single source of truth for property ownership. Runs
+ * every boot, idempotent + guarded, so it applies on drift-affected staging
+ * where runStartupMigrations may have aborted before reaching 042.
+ */
+async function ensureDeveloperConsolidation() {
+    const client = await pool.connect();
+    try {
+        // Relax agencies for name-only "unclaimed" rows.
+        await client.query(`ALTER TABLE IF EXISTS agencies ALTER COLUMN email DROP NOT NULL;`).catch(() => {});
+        await client.query(`ALTER TABLE IF EXISTS agencies ALTER COLUMN password_hash DROP NOT NULL;`).catch(() => {});
+        await client.query(`ALTER TABLE IF EXISTS agencies DROP CONSTRAINT IF EXISTS agencies_status_check;`).catch(() => {});
+        await client.query(
+            `ALTER TABLE IF EXISTS agencies ADD CONSTRAINT agencies_status_check
+                 CHECK (status IN ('active','paused','suspended','invited','unclaimed'));`
+        ).catch(() => {});
+
+        // Merge developer ownership into agencies, then drop the entity.
+        await client.query(`
+            DO $$
+            BEGIN
+                IF to_regclass('public.developers') IS NOT NULL THEN
+                    INSERT INTO agencies (name, status)
+                    SELECT DISTINCT d.name, 'unclaimed'
+                    FROM developers d
+                    JOIN properties p ON p.developer_id = d.id AND p.agency_id IS NULL
+                    WHERE COALESCE(TRIM(d.name), '') <> ''
+                      AND NOT EXISTS (SELECT 1 FROM agencies a WHERE LOWER(a.name) = LOWER(d.name));
+
+                    UPDATE properties p
+                    SET agency_id = a.id
+                    FROM developers d
+                    JOIN agencies a ON LOWER(a.name) = LOWER(d.name)
+                    WHERE p.developer_id = d.id AND p.agency_id IS NULL;
+                END IF;
+            END $$;
+        `).catch((e) => console.error('[Startup] developer merge step failed (non-fatal):', e.message));
+
+        await client.query(`ALTER TABLE IF EXISTS properties DROP COLUMN IF EXISTS developer_id;`).catch(() => {});
+        await client.query(`DROP TABLE IF EXISTS developers;`).catch(() => {});
     } finally {
         client.release();
     }
@@ -324,12 +648,97 @@ async function ensurePaymentInfra() {
     }
 }
 
+/**
+ * Recover drift on property_media.url. Staging carries an out-of-band
+ * `cdn_url_only` CHECK that only permits https://cdn.propabridge.com/... URLs,
+ * but the app stores/serves https://storage.googleapis.com/... while the CDN
+ * DNS is not yet wired (see services/media/publicMediaUrl.js). That mismatch
+ * makes every agency listing submission fail with:
+ *   new row for relation "property_media" violates check constraint "cdn_url_only"
+ *
+ * Align the DB guardrail with the app contract in services/media/validateImages.js:
+ * allow the GCS bucket host, the canonical CDN host, and Unsplash. Additive +
+ * idempotent — safe on every boot. NOT VALID so legacy rows are never rejected.
+ */
+async function ensurePropertyMediaUrlConstraint() {
+    const client = await pool.connect();
+    try {
+        await client.query(
+            `ALTER TABLE IF EXISTS property_media DROP CONSTRAINT IF EXISTS cdn_url_only;`
+        ).catch(() => {});
+        await client.query(`
+            DO $$
+            BEGIN
+                IF to_regclass('public.property_media') IS NOT NULL
+                   AND NOT EXISTS (
+                       SELECT 1 FROM pg_constraint
+                       WHERE conname = 'property_media_public_url'
+                         AND conrelid = 'public.property_media'::regclass
+                   ) THEN
+                    ALTER TABLE property_media ADD CONSTRAINT property_media_public_url
+                        CHECK (
+                            url LIKE 'https://storage.googleapis.com/%'
+                            OR url LIKE 'https://cdn.propabridge.com/%'
+                            OR url LIKE 'https://images.unsplash.com/%'
+                        ) NOT VALID;
+                END IF;
+            END $$;
+        `).catch((e) => console.error('[Startup] property_media url constraint add skipped (non-fatal):', e.message));
+    } finally {
+        client.release();
+    }
+}
+
+/**
+ * Reconcile the `properties.property_type` taxonomy on drift-affected staging.
+ *
+ * Long-lived staging databases carry constraint/data drift between the older
+ * `002_verification.sql` set (terrace, semi_detached, detached, flat, plot,
+ * mixed_use, commercial) and the canonical 8-slug taxonomy locked by
+ * migrations 025/026. If `runStartupMigrations` aborts before 025 lands, the
+ * stale CHECK (or stale data) survives and admin edits fail with:
+ *   new row for relation "properties" violates check constraint "property_type_check"
+ *
+ * This safeguard mirrors migration 025 STEP 9 + STEP 10 and is idempotent —
+ * safe on every boot. Guarded so it is non-fatal:
+ *   1. Collapse any NULL / non-canonical row to 'house' so the constraint can
+ *      be (re)applied without failing.
+ *   2. Drop any existing property_type_check.
+ *   3. Add the canonical CHECK over the 8 locked slugs.
+ */
+async function ensurePropertyTypeTaxonomy() {
+    const client = await pool.connect();
+    try {
+        await client.query(`
+            UPDATE properties
+            SET property_type = 'house'
+            WHERE property_type IS NULL
+               OR property_type NOT IN ('apartment','house','duplex','bungalow','land','commercial','villa','penthouse');
+        `).catch((e) => console.error('[Startup] property_type catch-all backfill skipped (non-fatal):', e.message));
+        await client.query(
+            `ALTER TABLE IF EXISTS properties DROP CONSTRAINT IF EXISTS property_type_check;`
+        ).catch(() => {});
+        await client.query(`
+            ALTER TABLE IF EXISTS properties
+                ADD CONSTRAINT property_type_check
+                CHECK (property_type IN ('apartment','house','duplex','bungalow','land','commercial','villa','penthouse'));
+        `).catch((e) => console.error('[Startup] property_type_check constraint add skipped (non-fatal):', e.message));
+    } finally {
+        client.release();
+    }
+}
+
 module.exports = {
     runStartupMigrations,
+    ensurePropertyTypeTaxonomy,
+    ensurePropertiesPropertyIdColumn,
+    ensureAgencyIdentityColumns,
+    ensureDeveloperConsolidation,
     ensureAppointmentsUpdatedAtColumn,
     ensureAppointmentSchedulingColumns,
     ensurePropertyTextMetadataAndAuditTables,
     ensureOpenBuildingsInfra,
     ensureLandMapInfra,
     ensurePaymentInfra,
+    ensurePropertyMediaUrlConstraint,
 };

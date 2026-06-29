@@ -8,6 +8,7 @@
  */
 
 const router = require('express').Router();
+const crypto = require('crypto');
 const { pool } = require('../config/database');
 const { v4: uuidv4 } = require('uuid');
 const bcrypt = require('bcryptjs');
@@ -131,10 +132,15 @@ router.post('/login', async (req, res) => {
     }
 });
 
-const { requireUser } = require('../middleware/auth');
+const { proxyRoute, buyerRoute } = require('../middleware/route-contracts');
 
-// ─── POST /auth/google-sync ───────────────────────────────────────────────────
-router.post('/google-sync', async (req, res) => {
+// ─── POST /auth/google-sync ── PRIVATE (proxy-secret only, no buyer-role check) ──
+// Called server-side by the NextAuth JWT callback immediately after Google OAuth.
+// The user DB row may not exist yet, so requireBuyer cannot run here.
+// verifyTrustedProxy is sufficient to close the unauthenticated-create attack surface:
+// without the proxy secret, an external caller could provision arbitrary user rows
+// by submitting any email address.
+router.post('/google-sync', proxyRoute(async (req, res) => {
     try {
         const { email, name, googleId, imageUrl } = req.body;
 
@@ -201,14 +207,15 @@ router.post('/google-sync', async (req, res) => {
         console.error('[Google Sync Error]', err.message);
         res.status(500).json({ error: 'Google sync failed' });
     }
-});
+}));
 
 // ─── GET /auth/profile ────────────────────────────────────────────────────────
-router.get('/profile', requireUser, async (req, res) => {
+// ─── GET /auth/profile ── PRIVATE (proxy secret + buyer role) ───────────────
+router.get('/profile', buyerRoute(async (req, res) => {
     try {
         const userId = req.user.id;
         const result = await pool.query(
-            `SELECT id, first_name, last_name, email, phone, location, profile_picture, role, kyc_status, kyc_document, preferences, status, created_at, updated_at
+            `SELECT id, first_name, last_name, email, phone, location, profile_picture, role, kyc_status, kyc_document, preferences, status, oauth_provider, created_at, updated_at
              FROM users WHERE id = $1 LIMIT 1`,
             [userId]
         );
@@ -223,10 +230,11 @@ router.get('/profile', requireUser, async (req, res) => {
         console.error('[GET Profile]', err.message);
         res.status(500).json({ error: 'Failed to retrieve profile' });
     }
-});
+}));
 
 // ─── PUT /auth/profile ────────────────────────────────────────────────────────
-router.put('/profile', requireUser, async (req, res) => {
+// ─── PUT /auth/profile ── PRIVATE ───────────────────────────────────────────
+router.put('/profile', buyerRoute(async (req, res) => {
     try {
         const userId = req.user.id;
         const { firstName, lastName, phone, location, preferences, kycDocument } = req.body;
@@ -281,10 +289,11 @@ router.put('/profile', requireUser, async (req, res) => {
         console.error('[PUT Profile]', err.message);
         res.status(500).json({ error: 'Failed to update profile' });
     }
-});
+}));
 
 // ─── DELETE /auth/profile ─────────────────────────────────────────────────────
-router.delete('/profile', requireUser, async (req, res) => {
+// ─── DELETE /auth/profile ── PRIVATE ───────────────────────────────────────
+router.delete('/profile', buyerRoute(async (req, res) => {
     try {
         const userId = req.user.id;
         await pool.query('DELETE FROM users WHERE id = $1', [userId]);
@@ -293,10 +302,11 @@ router.delete('/profile', requireUser, async (req, res) => {
         console.error('[DELETE Profile]', err.message);
         res.status(500).json({ error: 'Failed to delete account' });
     }
-});
+}));
 
 // ─── POST /auth/change-password ───────────────────────────────────────────────
-router.post('/change-password', requireUser, async (req, res) => {
+// ─── POST /auth/change-password ── PRIVATE ─────────────────────────────────
+router.post('/change-password', buyerRoute(async (req, res) => {
     try {
         const userId = req.user.id;
         const { currentPassword, newPassword } = req.body;
@@ -328,10 +338,11 @@ router.post('/change-password', requireUser, async (req, res) => {
         console.error('[Change Password]', err.message);
         res.status(500).json({ error: 'Failed to update password' });
     }
-});
+}));
 
 // ─── POST /auth/avatar ───────────────────────────────────────────────────────
-router.post('/avatar', requireUser, avatarUpload.single('avatar'), async (req, res) => {
+// ─── POST /auth/avatar ── PRIVATE ───────────────────────────────────────────
+router.post('/avatar', buyerRoute(avatarUpload.single('avatar'), async (req, res) => {
     try {
         const userId = req.user.id;
 
@@ -364,6 +375,129 @@ router.post('/avatar', requireUser, avatarUpload.single('avatar'), async (req, r
         console.error('[POST Avatar]', err.message);
         res.status(500).json({ error: 'Failed to upload avatar' });
     }
-});
+}));
+
+// ─── POST /auth/forgot-password ── PRIVATE (proxy-secret only) ──────────────────
+router.post('/forgot-password', proxyRoute(async (req, res) => {
+    try {
+        const { email } = req.body;
+        if (!email) {
+            return res.status(400).json({ error: 'Email is required' });
+        }
+
+        const emailLower = email.toLowerCase().trim();
+        const userResult = await pool.query(
+            'SELECT id, email, first_name, last_name FROM users WHERE email = $1 LIMIT 1',
+            [emailLower]
+        );
+
+        if (userResult.rows.length === 0) {
+            // Return 200/success to prevent user enumeration
+            console.log(`[Forgot Password] Requested for non-existent email: ${emailLower}`);
+            return res.json({ success: true, message: 'If the email exists, a reset link has been sent.' });
+        }
+
+        const user = userResult.rows[0];
+        // Generate secure random token
+        const rawToken = crypto.randomBytes(32).toString('hex');
+        const hashedToken = crypto.createHash('sha256').update(rawToken).digest('hex');
+        
+        // Expiration: 1 hour from now
+        const expires = new Date();
+        expires.setHours(expires.getHours() + 1);
+
+        // Update database
+        await pool.query(
+            'UPDATE users SET reset_password_token = $1, reset_password_expires = $2, updated_at = NOW() WHERE id = $3',
+            [hashedToken, expires, user.id]
+        );
+
+        // Send mock email
+        const dashboardBase = (req.body.dashboardUrl || 'http://localhost:3000').trim().replace(/\/+$/, '');
+        const resetLink = `${dashboardBase}/reset-password?token=${rawToken}&email=${encodeURIComponent(user.email)}`;
+
+        console.log(`
+============================================================
+[MOCK EMAIL SERVICE] Password Reset Link
+To: ${user.email}
+Name: ${user.first_name || ''} ${user.last_name || ''}
+Link: ${resetLink}
+============================================================
+        `);
+
+        res.json({
+            success: true,
+            message: 'If the email exists, a reset link has been sent.'
+        });
+    } catch (err) {
+        console.error('[Forgot Password Error]', err.message);
+        res.status(500).json({ error: 'Failed to process forgot password request' });
+    }
+}));
+
+// ─── POST /auth/reset-password ── PRIVATE (proxy-secret only) ───────────────────
+router.post('/reset-password', proxyRoute(async (req, res) => {
+    try {
+        const { email, token, newPassword } = req.body;
+        if (!email || !token || !newPassword) {
+            return res.status(400).json({ error: 'Email, token, and new password are required' });
+        }
+
+        if (newPassword.length < 6) {
+            return res.status(400).json({ error: 'Password must be at least 6 characters' });
+        }
+
+        const emailLower = email.toLowerCase().trim();
+        const userResult = await pool.query(
+            'SELECT id, reset_password_token, reset_password_expires FROM users WHERE email = $1 LIMIT 1',
+            [emailLower]
+        );
+
+        if (userResult.rows.length === 0) {
+            return res.status(400).json({ error: 'Invalid email or expired/invalid token' });
+        }
+
+        const user = userResult.rows[0];
+
+        if (!user.reset_password_token || !user.reset_password_expires) {
+            return res.status(400).json({ error: 'No active password reset request found for this user' });
+        }
+
+        // Check expiration
+        const now = new Date();
+        const expiresAt = new Date(user.reset_password_expires);
+        if (now > expiresAt) {
+            return res.status(400).json({ error: 'Reset token has expired' });
+        }
+
+        // Compare hashed token
+        const hashedToken = crypto.createHash('sha256').update(token).digest('hex');
+        if (hashedToken !== user.reset_password_token) {
+            return res.status(400).json({ error: 'Invalid reset token' });
+        }
+
+        // Hash new password and update user
+        const passwordHash = await bcrypt.hash(newPassword, 10);
+        await pool.query(
+            `UPDATE users 
+             SET password_hash = $1, 
+                 reset_password_token = NULL, 
+                 reset_password_expires = NULL, 
+                 updated_at = NOW() 
+             WHERE id = $2`,
+            [passwordHash, user.id]
+        );
+
+        console.log(`[Reset Password] Password reset successfully for user: ${emailLower}`);
+
+        res.json({
+            success: true,
+            message: 'Password reset successfully.'
+        });
+    } catch (err) {
+        console.error('[Reset Password Error]', err.message);
+        res.status(500).json({ error: 'Failed to reset password' });
+    }
+}));
 
 module.exports = router;
