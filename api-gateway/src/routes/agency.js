@@ -338,7 +338,7 @@ router.get('/listings', verifyAgencyToken, async (req, res) => {
         const { rows } = await pool.query(
             `SELECT l.id, l.details->>'external_property_id' as property_id, l.title, l.status, l.listing_type AS type, l.price,
                     l.city, l.neighborhood AS neighborhood, l.bedrooms, l.bathrooms,
-                    l.verification_status, l.featured,
+                    l.verification_status, l.featured, l.cover_image_url, l.details->'images' as raw_images,
                     l.views, l.favorites AS leads, l.created_at,
                     (SELECT COUNT(*) FROM verification_findings vf
                        JOIN listing_verifications lv ON lv.id = vf.verification_id
@@ -354,7 +354,7 @@ router.get('/listings', verifyAgencyToken, async (req, res) => {
         // Use the Single Media Resolver (Phase 3)
         const finalRows = await resolvePropertyMedia(rows.map(r => ({
             ...r,
-            images: [] // Placeholder for resolver
+            images: r.raw_images || []
         })));
 
         res.json({ items: finalRows });
