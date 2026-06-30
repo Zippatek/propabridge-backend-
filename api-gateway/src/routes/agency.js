@@ -1251,6 +1251,24 @@ router.patch('/admin/agencies/:id', verifyAdminRole, async (req, res) => {
     }
 });
 
+router.delete('/admin/agencies/:id', verifyAdminRole, async (req, res) => {
+    try {
+        const { rowCount } = await pool.query(
+            `DELETE FROM agencies WHERE id::text = $1`,
+            [req.params.id]
+        );
+        if (rowCount === 0) return res.status(404).json({ error: 'Agency not found' });
+        res.json({ ok: true });
+    } catch (err) {
+        // Foreign key constraints might block deletion if they have active properties, leads, etc.
+        // PostgreSQL throws 23503 for foreign_key_violation
+        if (err.code === '23503') {
+            return res.status(409).json({ error: 'Cannot delete agency because they have associated properties or leads.' });
+        }
+        res.status(500).json({ error: err.message });
+    }
+});
+
 // POST /agency/admin/agencies/:id/invite — turn an unclaimed (name-only) agency
 // into an invited one: capture email + optional details and mint a magic link.
 router.post('/admin/agencies/:id/invite', verifyAdminRole, async (req, res) => {
