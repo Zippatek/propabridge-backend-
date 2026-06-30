@@ -1160,6 +1160,50 @@ router.get('/admin/agencies', verifyAdminRole, async (req, res) => {
     }
 });
 
+/**
+ * POST /admin/leads/:id/assign-agency
+ * Body: { agency_id: string }
+ * Stamps agency_id on the lead row. WhatsApp notification is sent by the ADK layer.
+ */
+router.post('/admin/leads/:id/assign-agency', verifyAdminRole, async (req, res) => {
+    const { agency_id } = req.body || {};
+    if (!agency_id) {
+        return res.status(400).json({ error: 'agency_id is required' });
+    }
+    try {
+        // Verify the agency exists
+        const { rows: agencyRows } = await pool.query(
+            `SELECT id, name, phone FROM agencies WHERE id::text = $1 LIMIT 1`,
+            [agency_id]
+        );
+        if (agencyRows.length === 0) {
+            return res.status(404).json({ error: 'Agency not found' });
+        }
+        // Verify the lead exists
+        const { rows: leadRows } = await pool.query(
+            `SELECT id FROM leads WHERE id::text = $1 LIMIT 1`,
+            [req.params.id]
+        );
+        if (leadRows.length === 0) {
+            return res.status(404).json({ error: 'Lead not found' });
+        }
+        // Assign
+        await pool.query(
+            `UPDATE leads SET agency_id = $1, updated_at = NOW() WHERE id::text = $2`,
+            [agency_id, req.params.id]
+        );
+        res.json({
+            success: true,
+            lead_id: req.params.id,
+            agency_id,
+            agency_name: agencyRows[0].name,
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+
 router.patch('/admin/agencies/:id', verifyAdminRole, async (req, res) => {
     const allowed = ['name', 'status', 'commission_rate', 'notes', 'phone', 'address', 'email'];
     const sets = [];
