@@ -1269,6 +1269,29 @@ router.delete('/admin/agencies/:id', verifyAdminRole, async (req, res) => {
     }
 });
 
+router.post('/admin/agencies/:id/reset-password', verifyAdminRole, async (req, res) => {
+    try {
+        const { password } = req.body || {};
+        if (!password || password.length < 8) {
+            return res.status(400).json({ error: 'Password must be at least 8 characters' });
+        }
+        
+        const bcrypt = require('bcryptjs');
+        const passwordHash = await bcrypt.hash(password, 12);
+        
+        const { rowCount } = await pool.query(
+            `UPDATE agencies SET password_hash = $1 WHERE id::text = $2`,
+            [passwordHash, req.params.id]
+        );
+        
+        if (rowCount === 0) return res.status(404).json({ error: 'Agency not found' });
+        
+        res.json({ ok: true });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
 // POST /agency/admin/agencies/:id/invite — turn an unclaimed (name-only) agency
 // into an invited one: capture email + optional details and mint a magic link.
 router.post('/admin/agencies/:id/invite', verifyAdminRole, async (req, res) => {
