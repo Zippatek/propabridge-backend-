@@ -500,22 +500,26 @@ function bootstrapVerificationFieldsFromProperty(p) {
  */
 async function ensureVerificationRow(client, listingId) {
     const lid = String(listingId).trim();
-    const { rows: existing } = await client.query(
-        `SELECT id FROM listing_verifications WHERE listing_id::text = $1`,
-        [lid]
-    );
-    if (existing.length > 0) return existing[0].id;
 
-    // Look up the property by integer id OR by PB-string property_id
+    // 1. Look up the property by integer id OR by PB-string property_id first
     const { rows: props } = await client.query(
-        `SELECT * FROM properties WHERE id::text = $1 OR property_id = $1 LIMIT 1`,
+        `SELECT id, property_id, agency_id FROM properties WHERE id::text = $1 OR property_id = $1 LIMIT 1`,
         [lid]
     );
     if (props.length === 0) return null;
 
     const p = props[0];
-    // Always key the verification row on the canonical PB-string
     const canonicalId = p.property_id || String(p.id);
+    const intId = String(p.id);
+
+    // 2. Query listing_verifications using both the canonical property_id and the integer id
+    const { rows: existing } = await client.query(
+        `SELECT id FROM listing_verifications WHERE listing_id::text = $1 OR listing_id::text = $2`,
+        [canonicalId, intId]
+    );
+    if (existing.length > 0) return existing[0].id;
+
+    // 3. Insert a new row if none exists
     const body = bootstrapVerificationFieldsFromProperty(p);
     const fields = pickFields(body);
     fields.submitted_by_agency_id = p.agency_id || null;
@@ -528,8 +532,8 @@ async function ensureVerificationRow(client, listingId) {
     } catch (e) {
         if (e.code === '23505') {
             const { rows: again } = await client.query(
-                `SELECT id FROM listing_verifications WHERE listing_id::text = $1`,
-                [canonicalId]
+                `SELECT id FROM listing_verifications WHERE listing_id::text = $1 OR listing_id::text = $2`,
+                [canonicalId, intId]
             );
             if (again.length > 0) return again[0].id;
         }
