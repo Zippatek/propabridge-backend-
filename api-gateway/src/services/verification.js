@@ -806,7 +806,10 @@ async function runSatelliteVisionCheck(client, verificationId) {
     const streetViewMetaUrl = `https://maps.googleapis.com/maps/api/streetview/metadata?location=${lat},${lng}&key=${googleKey}`;
 
     const getBuf = (url) => new Promise((resolve) => {
-        https.get(url, (r) => { const c = []; r.on('data', d => c.push(d)); r.on('end', () => resolve(Buffer.concat(c))); r.on('error', () => resolve(null)); }).on('error', () => resolve(null));
+        https.get(url, (r) => { 
+            if (r.statusCode !== 200) { r.resume(); return resolve(null); }
+            const c = []; r.on('data', d => c.push(d)); r.on('end', () => resolve(Buffer.concat(c))); r.on('error', () => resolve(null)); 
+        }).on('error', () => resolve(null));
     });
     const getJson = (url) => new Promise((resolve) => {
         https.get(url, (r) => { const c = []; r.on('data', d => c.push(d)); r.on('end', () => { try { resolve(JSON.parse(Buffer.concat(c).toString('utf8'))); } catch { resolve(null); } }); r.on('error', () => resolve(null)); }).on('error', () => resolve(null));
