@@ -19,9 +19,9 @@ if (!API_KEY) {
 }
 
 const genAI = new GoogleGenerativeAI(API_KEY || 'MISSING_KEY');
-// gemini-1.5-flash was removed from the API; gemini-2.5-flash is the current
+// gemini-1.5-flash was removed from the API; gemini-3.5-flash is the current
 // codebase-standard text model. Override with GEMINI_MODEL if needed.
-const MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+const MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash';
 
 function getModel(temp = 0.7) {
     return genAI.getGenerativeModel({

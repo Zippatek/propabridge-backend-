@@ -13,7 +13,7 @@
  *
  *   • Rule-based  — exact, cheap; field-level checks (missing required, absurd
  *                   values, slug duplicates, etc).
- *   • AI-based    — Gemini Flash (gemini-2.5-flash) called in batches of 5,
+ *   • AI-based    — Gemini Flash (gemini-3.5-flash) called in batches of 5,
  *                   strictly told to never fabricate facts.
 
  *
@@ -246,7 +246,7 @@ function getGeminiApiKey() {
 }
 
 function geminiPropertyAuditModel() {
-    return String(process.env.GEMINI_PROPERTY_AUDIT_MODEL || '').trim() || 'gemini-2.5-flash';
+    return String(process.env.GEMINI_PROPERTY_AUDIT_MODEL || '').trim() || 'gemini-3.5-flash';
 }
 
 function geminiPropertyAutofixModel() {
