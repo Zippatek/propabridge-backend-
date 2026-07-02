@@ -19,7 +19,7 @@ const {
     checkAppointmentConflict,
     resolveAgencyForProperty,
 } = require('../db');
-const { sendWhatsApp, templates } = require('../twilio');
+const { sendWhatsApp, sendSMS, templates } = require('../twilio');
 const { createViewingEvent, getAvailableSlots } = require('../calendar');
 const { calculateLeadScore } = require('./scoring');
 
@@ -177,7 +177,7 @@ async function dispatchActions({ actions, dataExtracted, session, sessionId, pro
                             results.whatsappSent = true;
 
                             if (leadData.score >= 70 && process.env.ADMIN_PHONE) {
-                                await sendWhatsApp(process.env.ADMIN_PHONE, templates.hotLeadAlert(leadData));
+                                await sendSMS(process.env.ADMIN_PHONE, templates.hotLeadAlert(leadData));
                             }
                         } catch (e) {
                             console.error('[Agent] WhatsApp send error (non-critical):', e.message);

@@ -37,8 +37,83 @@ function formatNigerianPhone(phone) {
     return '+234' + clean;
 }
 
+// ─── Phone Validation ────────────────────────────────────────────────────────
+function isSendablePhone(phone) {
+    if (!phone) return false;
+    let clean = String(phone).toLowerCase().trim();
+    if (!clean || ['none', 'null', '0', 'n/a'].includes(clean)) return false;
+    if (clean.startsWith('web:') || clean.startsWith('sess_') || clean.startsWith('wa_')) return false;
+    let digits = clean.replace(/\D/g, '');
+    if (digits.length < 10 || digits.length > 15) return false;
+    if (new Set(digits).size <= 1) return false; // all same digits
+    return true;
+}
+
+// ─── Auto-Chunking for Long Messages ─────────────────────────────────────────
+function chunkForWhatsApp(text, maxLen = 1500) {
+    if (!text) return [];
+    if (text.length <= maxLen) return [text];
+
+    function splitOn(separator, parts) {
+        let out = [];
+        let current = "";
+        for (let piece of parts) {
+            let candidate = current + (current ? separator : "") + piece;
+            if (candidate.length <= maxLen) {
+                current = candidate;
+            } else {
+                if (current) out.push(current);
+                if (piece.length > maxLen) {
+                    out.push(...chunkForWhatsApp(piece, maxLen));
+                    current = "";
+                } else {
+                    current = piece;
+                }
+            }
+        }
+        if (current) out.push(current);
+        return out;
+    }
+
+    if (text.includes('\n\n')) {
+        let chunks = splitOn('\n\n', text.split('\n\n'));
+        if (chunks.every(c => c.length <= maxLen)) return chunks;
+    }
+    if (text.includes('\n')) {
+        let chunks = splitOn('\n', text.split('\n'));
+        if (chunks.every(c => c.length <= maxLen)) return chunks;
+    }
+    let sentences = text.split(/(?<=[.!?])\s+/);
+    if (sentences.length > 1) {
+        let chunks = splitOn(' ', sentences);
+        if (chunks.every(c => c.length <= maxLen)) return chunks;
+    }
+    let words = text.split(' ');
+    if (words.length > 1) {
+        let chunks = splitOn(' ', words);
+        if (chunks.every(c => c.length <= maxLen)) return chunks;
+    }
+    let hardChunks = [];
+    for (let i = 0; i < text.length; i += maxLen) {
+        hardChunks.push(text.substring(i, i + maxLen));
+    }
+    return hardChunks;
+}
+
+// ─── Template Parameter Sanitization ─────────────────────────────────────────
+function sanitizeParam(param) {
+    if (!param) return '';
+    // Strip emojis and non-alphanumeric/spaces/basic punctuation to prevent template validation failure
+    return String(param).replace(/[\u1000-\uFFFF]/g, '').trim();
+}
+
 // ─── Send WhatsApp message ────────────────────────────────────────────────────
 async function sendWhatsApp(phone, message) {
+    if (!isSendablePhone(phone)) {
+        console.warn('⚠️ sendWhatsApp: rejecting non-phone target', phone);
+        return null;
+    }
+
     const to = formatNigerianPhone(phone);
     if (!to) throw new Error('Invalid phone number');
 
@@ -48,11 +123,35 @@ async function sendWhatsApp(phone, message) {
         return { sid: 'mock_' + Date.now(), status: 'mock_sent' };
     }
 
-    return await twilioClient.messages.create({
-        body: message,
-        from: process.env.TWILIO_WHATSAPP_FROM || 'whatsapp:+2348055551300',
-        to: `whatsapp:${to}`,
-    });
+    let chunks = chunkForWhatsApp(message);
+    let lastSid = null;
+
+    try {
+        for (let i = 0; i < chunks.length; i++) {
+            let msg = await twilioClient.messages.create({
+                body: chunks[i],
+                from: process.env.TWILIO_WHATSAPP_FROM || 'whatsapp:+2348055551300',
+                to: `whatsapp:${to}`,
+            });
+            lastSid = msg.sid;
+            if (i < chunks.length - 1) {
+                await new Promise(r => setTimeout(r, 400));
+            }
+        }
+        return lastSid;
+    } catch (err) {
+        if (err.code === 21656) {
+            console.error(`⚠️ Non-WhatsApp number detected (21656): ${to}. Updating database.`);
+            try {
+                const { getPool } = require('./db');
+                const pool = getPool();
+                await pool.query('UPDATE leads SET whatsapp_valid = false WHERE phone = $1 OR phone = $2', [phone, to]);
+            } catch (dbErr) {
+                console.error('Failed to update DB for non-WhatsApp number:', dbErr.message);
+            }
+        }
+        throw err;
+    }
 }
 
 // ─── Send SMS ─────────────────────────────────────────────────────────────────
@@ -91,7 +190,7 @@ function propertyTypeLabel(propertyType) {
 const templates = {
 
     leadWelcome: (name, location, budget) => `
-Hi ${name || 'there'} 👋
+Hi ${sanitizeParam(name) || 'there'} 👋
 
 Thanks for reaching out on *Propabridge*!
 
@@ -107,7 +206,7 @@ I'll send your shortlist shortly. Browse now:
 
     // ── leadWelcomeCommercial — used when intent is commercial/land/investment
     leadWelcomeCommercial: (name, location, budget) => `
-Hi ${name || 'there'} 👋
+Hi ${sanitizeParam(name) || 'there'} 👋
 
 Thanks for reaching out on *Propabridge*!
 
@@ -123,7 +222,7 @@ I'll send your options shortly. Explore now:
 
     // ── leadWelcomeLand — used when intent is land purchase
     leadWelcomeLand: (name, location, budget) => `
-Hi ${name || 'there'} 👋
+Hi ${sanitizeParam(name) || 'there'} 👋
 
 Thanks for contacting *Propabridge*!
 
@@ -139,7 +238,7 @@ Your shortlist is on its way. Explore now:
 
     // ── leadWelcomeRental — used when intent is short-let or rental
     leadWelcomeRental: (name, location, budget) => `
-Hi ${name || 'there'} 👋
+Hi ${sanitizeParam(name) || 'there'} 👋
 
 Thanks for reaching out on *Propabridge*!
 
@@ -155,7 +254,7 @@ I'll send your matches shortly.
 
     // ── leadWelcomeOffPlan — used when intent is off-plan / new development
     leadWelcomeOffPlan: (name, location, budget) => `
-Hi ${name || 'there'} 👋
+Hi ${sanitizeParam(name) || 'there'} 👋
 
 Thanks for your interest in *Propabridge*!
 
@@ -301,14 +400,13 @@ What did you think? Reply:
 `.trim(),
 
     hotLeadAlert: (lead) => `
-🔥 *HOT LEAD ALERT — Propabridge*
-
-Name: ${lead.name || 'Unknown'}
-Phone: ${lead.phone}
-Budget: ${lead.budget || 'Not specified'}
-Location: ${lead.location_preference || 'Not specified'}
-Intent: ${lead.intent || 'unknown'}
-Score: ${lead.score}/100
+🔥 *HOT LEAD ALERT*
+*Name:* ${sanitizeParam(lead.name) || 'Unknown'}
+*Phone:* ${lead.phone || 'Unknown'}
+*Budget:* ${lead.budget || 'Not specified'}
+*Location:* ${lead.location_preference || 'Not specified'}
+*Intent:* ${lead.intent || 'Unknown'}
+*Score:* ${lead.score}/100
 
 Session: ${lead.session_id}
 Time: ${new Date().toLocaleString('en-NG')}
