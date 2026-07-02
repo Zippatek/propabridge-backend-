@@ -231,6 +231,23 @@ router.patch('/profile', verifyAgencyToken, async (req, res) => {
     }
 });
 
+router.post('/profile/reset-password', verifyAgencyToken, async (req, res) => {
+    const { newPassword } = req.body || {};
+    if (!newPassword || newPassword.length < 8) {
+        return res.status(400).json({ error: 'Password must be at least 8 characters' });
+    }
+    try {
+        const passwordHash = await bcrypt.hash(newPassword, 12);
+        await pool.query(
+            `UPDATE agencies SET password_hash = $1, updated_at = NOW() WHERE id = $2`,
+            [passwordHash, req.agency.agency_id]
+        );
+        res.json({ success: true });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Overview KPIs
 // ─────────────────────────────────────────────────────────────────────────────
