@@ -19,6 +19,19 @@ function isAdminRequest(req) {
     return Boolean(t && t === ADMIN_TOKEN);
 }
 
+async function adminStatusCounts() {
+    const { rows } = await pool.query(
+        `SELECT status, COUNT(*)::int AS count FROM neighborhoods GROUP BY status`,
+    );
+    const counts = { verified: 0, pending: 0, rejected: 0 };
+    for (const row of rows) {
+        if (Object.prototype.hasOwnProperty.call(counts, row.status)) {
+            counts[row.status] = row.count;
+        }
+    }
+    return counts;
+}
+
 // GET /neighborhoods
 router.get('/', async (req, res) => {
     try {
@@ -48,7 +61,11 @@ router.get('/', async (req, res) => {
             vals
         );
         const neighborhoods = await Promise.all(rows.map(rowToNeighborhood));
-        res.json({ success: true, neighborhoods, total: neighborhoods.length });
+        const payload = { success: true, neighborhoods, total: neighborhoods.length };
+        if (isAdmin) {
+            payload.counts = await adminStatusCounts();
+        }
+        res.json(payload);
     } catch (err) {
         console.error('GET /neighborhoods error:', err.message);
         res.status(500).json({ success: false, error: err.message });
