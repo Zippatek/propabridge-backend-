@@ -376,6 +376,30 @@ router.get('/overview', verifyAgencyToken, async (req, res) => {
 // Listings (scoped to authed agency)
 // ─────────────────────────────────────────────────────────────────────────────
 
+const AGENCY_LISTING_SELECT = `
+    l.id, l.details->>'external_property_id' AS property_id, l.title, l.status,
+    l.listing_type AS type, l.price, l.city, l.neighborhood AS neighborhood,
+    l.bedrooms, l.bathrooms, l.verification_status, l.featured,
+    l.views, l.favorites AS leads, l.created_at, l.address, l.overview AS description,
+    (SELECT COUNT(*) FROM verification_findings vf
+       JOIN listing_verifications lv ON lv.id = vf.verification_id
+      WHERE lv.listing_id::text = l.id::text AND vf.state = 'open' AND vf.severity = 'block') AS open_blocks,
+    (SELECT COUNT(*) FROM property_audits pa
+      WHERE pa.property_id = l.id::text AND pa.status = 'OPEN') AS open_audits`;
+
+async function agencyListingRow(clientOrPool, id, agencyId) {
+    const { rows } = await clientOrPool.query(
+        `SELECT ${AGENCY_LISTING_SELECT}
+         FROM properties l
+         WHERE l.id::text = $1 AND l.agency_id = $2
+         LIMIT 1`,
+        [id, agencyId]
+    );
+    if (!rows.length) return null;
+    const [row] = await resolvePropertyMedia([{ ...rows[0], images: [] }]);
+    return row;
+}
+
 router.get('/listings', verifyAgencyToken, async (req, res) => {
     try {
         const { status } = req.query;
@@ -388,15 +412,7 @@ router.get('/listings', verifyAgencyToken, async (req, res) => {
         }
         const limitIdx = params.length;
         const { rows } = await pool.query(
-            `SELECT l.id, l.details->>'external_property_id' as property_id, l.title, l.status, l.listing_type AS type, l.price,
-                    l.city, l.neighborhood AS neighborhood, l.bedrooms, l.bathrooms,
-                    l.verification_status, l.featured,
-                    l.views, l.favorites AS leads, l.created_at,
-                    (SELECT COUNT(*) FROM verification_findings vf
-                       JOIN listing_verifications lv ON lv.id = vf.verification_id
-                      WHERE lv.listing_id::text = l.id::text AND vf.state = 'open' AND vf.severity = 'block') AS open_blocks,
-                    (SELECT COUNT(*) FROM property_audits pa
-                      WHERE pa.property_id = l.id::text AND pa.status = 'OPEN') AS open_audits
+            `SELECT ${AGENCY_LISTING_SELECT}
              FROM properties l ${where}
              ORDER BY l.created_at DESC
              LIMIT $${limitIdx}`,
@@ -410,6 +426,16 @@ router.get('/listings', verifyAgencyToken, async (req, res) => {
         })));
 
         res.json({ items: finalRows });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.get('/listings/:id', verifyAgencyToken, async (req, res) => {
+    try {
+        const row = await agencyListingRow(pool, req.params.id, req.agency.agency_id);
+        if (!row) return res.status(404).json({ error: 'Listing not found' });
+        res.json(row);
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -485,9 +511,9 @@ router.post('/listings', verifyAgencyToken, async (req, res) => {
 // material content invalidates it.
 
 const COSMETIC_FIELDS = new Set(['description', 'images', 'amenities', 'status']);
-const LISTING_FIELDS = [
-    'title', 'price', 'location', 'description', 'status',
-    'bedrooms', 'bathrooms', 'images', 'amenities',
+const MATERIAL_LISTING_KEYS = [
+    'title', 'price', 'location', 'address_line', 'bedrooms', 'bathrooms',
+    'neighborhood', 'neighbourhood', 'city', 'type', 'listing_type',
 ];
 const VERIFICATION_FIELDS = [
     'address_line', 'city', 'lga_or_area_council', 'cadastral_zone', 'plot_number',
@@ -519,26 +545,32 @@ router.patch('/listings/:id', verifyAgencyToken, async (req, res) => {
         }
         const wasVerified = ownerCheck.rows[0].verification_status === 'verified';
 
-        // 1. Update the properties row (cosmetic + listing-side fields).
+        // 1. Update the properties row (listing-side fields).
         const sets = [];
         const values = [];
         let idx = 1;
-        for (const key of LISTING_FIELDS) {
-            if (b[key] !== undefined) {
-                sets.push(`${key} = $${idx++}`);
-                values.push(
-                    key === 'amenities' || key === 'images'
-                        ? JSON.stringify(b[key])
-                        : b[key]
-                );
-            }
-        }
+        const push = (col, val) => {
+            sets.push(`${col} = $${idx++}`);
+            values.push(val);
+        };
 
-        // 2. Detect "material" changes — anything not in COSMETIC_FIELDS plus
-        //    any verification-spec field — and reset to 'submitted'.
-        const touchedListingMaterial = Object.keys(b).some(
-            (k) => LISTING_FIELDS.includes(k) && !COSMETIC_FIELDS.has(k)
-        );
+        if (b.title !== undefined) push('title', b.title);
+        if (b.price !== undefined) push('price', b.price);
+        const addressVal = b.location ?? b.address_line;
+        if (addressVal !== undefined) push('address', addressVal);
+        if (b.description !== undefined) push('overview', b.description);
+        if (b.status !== undefined) push('status', b.status);
+        if (b.bedrooms !== undefined) push('bedrooms', b.bedrooms);
+        if (b.bathrooms !== undefined) push('bathrooms', b.bathrooms);
+        if (b.neighborhood !== undefined) push('neighborhood', b.neighborhood);
+        if (b.neighbourhood !== undefined) push('neighborhood', b.neighbourhood);
+        if (b.city !== undefined) push('city', b.city);
+        if (b.type !== undefined) push('listing_type', normalizeListingType(b.type));
+        if (b.listing_type !== undefined) push('listing_type', normalizeListingType(b.listing_type));
+        if (b.amenities !== undefined) push('amenities', JSON.stringify(b.amenities));
+
+        // 2. Detect "material" changes — resets verification to submitted.
+        const touchedListingMaterial = MATERIAL_LISTING_KEYS.some((k) => b[k] !== undefined);
         const touchedVerificationFields = VERIFICATION_FIELDS.some(
             (k) => b[k] !== undefined
         );
