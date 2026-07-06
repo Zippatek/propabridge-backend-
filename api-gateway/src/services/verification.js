@@ -140,6 +140,41 @@ async function checkBuiltUpAreaSane(client, v) {
     return null;
 }
 
+async function checkNeighborhoodCatalog(client, v) {
+    const { rows } = await client.query(
+        `SELECT neighborhood, city, agency_id
+         FROM properties
+         WHERE id::text = $1
+         LIMIT 1`,
+        [v.listing_id]
+    );
+    const p = rows[0];
+    const name = (p?.neighborhood || '').trim();
+    if (!name) return null;
+
+    const neighborhoodCatalog = require('./neighborhoodCatalog');
+    const verified = await neighborhoodCatalog.findVerified(client, name, p.city);
+    if (verified) return null;
+
+    const pending = await neighborhoodCatalog.upsertPending(client, {
+        name,
+        city: p.city || 'Abuja',
+        agencyId: p.agency_id,
+    });
+
+    return {
+        code: 'neighborhood.pending_verification',
+        severity: 'flag',
+        section: 2,
+        message: `Neighborhood "${name}" in ${p.city || '—'} is not in the verified catalog. Propabridge will review this area name before publish.`,
+        payload: {
+            proposed_name: name,
+            proposed_city: p.city || null,
+            neighborhood_id: pending?.id || null,
+        },
+    };
+}
+
 async function checkPricePerSqmOutlier(client, v) {
     const price = Number(v.asking_price_ngn);
     const built = Number(v.built_up_area_sqm) || Number(v.declared_plot_size_sqm);
@@ -173,6 +208,7 @@ const ALL_CHECKS = [
     checkTitleEvidence,
     checkTitleHolderMatchesSeller,
     checkDuplicatePlot,
+    checkNeighborhoodCatalog,
     checkBuiltUpAreaSane,
     checkPricePerSqmOutlier,
 ];

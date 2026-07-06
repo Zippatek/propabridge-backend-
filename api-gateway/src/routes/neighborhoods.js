@@ -1,8 +1,8 @@
 const express = require('express');
 const router = express.Router();
 const { pool } = require('../config/database');
-const { resolveNeighborhoodCoverUrl } = require('../services/media/neighborhoodCover');
-const { listingCoverForNeighborhood } = require('../services/media/neighborhoodListingCover');
+const { rowToNeighborhood } = require('../services/neighborhoodDto');
+const { normalizeName, slugify, upsertPending } = require('../services/neighborhoodCatalog');
 
 const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
 
@@ -14,38 +14,32 @@ const verifyAdmin = (req, res, next) => {
     next();
 };
 
-async function rowToNeighborhood(r) {
-    const slug = r.slug || (r.name ? r.name.toLowerCase().replace(/[^a-z0-9]+/g, '-') : null);
-    let coverImage = resolveNeighborhoodCoverUrl(slug, r.name, r.city, r.cover_image);
-    const fromListing = await listingCoverForNeighborhood(r.name);
-    if (fromListing) coverImage = fromListing;
-
-    return {
-        id: r.id,
-        slug,
-        name: r.name,
-        city: r.city,
-        center: r.center,
-        safetyScore: r.safety_score != null ? Number(r.safety_score) : null,
-        amenities: r.amenities,
-        averagePrice: r.average_price != null ? Number(r.average_price) : null,
-        listingCount: r.listing_count,
-        population: r.population,
-        demographics: r.demographics,
-        reviews: r.reviews,
-        coverImage,
-        description: r.description,
-    };
+function isAdminRequest(req) {
+    const t = req.headers['x-admin-token'];
+    return Boolean(t && t === ADMIN_TOKEN);
 }
 
 // GET /neighborhoods
 router.get('/', async (req, res) => {
     try {
         const { city, minSafetyScore } = req.query;
-        const limit = Math.min(parseInt(req.query.limit) || 50, 200);
+        const limit = Math.min(parseInt(req.query.limit, 10) || 50, 200);
         const where = [];
         const vals = [];
         let i = 1;
+
+        const isAdmin = isAdminRequest(req);
+        const statusParam = req.query.status;
+        if (isAdmin && statusParam === 'all') {
+            // no status filter
+        } else if (isAdmin && statusParam && ['verified', 'pending', 'rejected'].includes(statusParam)) {
+            where.push(`status = $${i++}`);
+            vals.push(statusParam);
+        } else {
+            where.push(`status = $${i++}`);
+            vals.push('verified');
+        }
+
         if (city) { where.push(`city ILIKE $${i++}`); vals.push(`%${city}%`); }
         if (minSafetyScore) { where.push(`safety_score >= $${i++}`); vals.push(parseFloat(minSafetyScore)); }
         vals.push(limit);
@@ -99,13 +93,16 @@ router.get('/:id', async (req, res) => {
             [id]
         );
         if (!rows.length) return res.status(404).json({ success: false, error: 'Neighborhood not found' });
+        if (!isAdminRequest(req) && rows[0].status !== 'verified') {
+            return res.status(404).json({ success: false, error: 'Neighborhood not found' });
+        }
         res.json({ success: true, data: await rowToNeighborhood(rows[0]) });
     } catch (err) {
         res.status(500).json({ success: false, error: err.message });
     }
 });
 
-// POST /neighborhoods — admin
+// POST /neighborhoods — admin (instant verified)
 router.post('/', verifyAdmin, async (req, res) => {
     try {
         const {
@@ -114,10 +111,22 @@ router.post('/', verifyAdmin, async (req, res) => {
             cover_image, description,
         } = req.body || {};
         if (!name || !city) return res.status(400).json({ success: false, error: 'name and city required' });
+        const finalSlug = slug || slugify(name, city);
+        const norm = normalizeName(name);
         const { rows } = await pool.query(
-            `INSERT INTO neighborhoods (slug, name, city, center, safety_score, amenities, average_price, listing_count, population, demographics, reviews, cover_image, description)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,
-            [slug, name, city, center, safety_score, amenities, average_price, listing_count, population, demographics, reviews, cover_image, description]
+            `INSERT INTO neighborhoods (
+                slug, name, city, normalized_name, center, safety_score, amenities,
+                average_price, listing_count, population, demographics, reviews,
+                cover_image, description, status, source, verified_at, verified_by,
+                created_at, updated_at
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'verified','admin',NOW(),$15,NOW(),NOW())
+             RETURNING *`,
+            [
+                finalSlug, name, city, norm, center, safety_score, amenities,
+                average_price, listing_count, population, demographics, reviews,
+                cover_image, description,
+                req.headers['x-admin-user'] || 'admin',
+            ]
         );
         res.status(201).json({ success: true, data: await rowToNeighborhood(rows[0]) });
     } catch (err) {
@@ -126,18 +135,83 @@ router.post('/', verifyAdmin, async (req, res) => {
     }
 });
 
+// PATCH /neighborhoods/:id/verify — admin approve/reject pending proposals
+router.patch('/:id/verify', verifyAdmin, async (req, res) => {
+    const client = await pool.connect();
+    try {
+        const { id } = req.params;
+        const { decision, rejection_reason: rejectionReason } = req.body || {};
+        if (!['verified', 'rejected'].includes(decision)) {
+            return res.status(400).json({ success: false, error: 'decision must be verified or rejected' });
+        }
+
+        const { rows: existing } = await client.query(
+            `SELECT * FROM neighborhoods WHERE id::text = $1 OR slug = $1 LIMIT 1`,
+            [id]
+        );
+        if (!existing.length) return res.status(404).json({ success: false, error: 'Not found' });
+
+        const verifiedBy = req.headers['x-admin-user'] || 'admin';
+        let row;
+        if (decision === 'verified') {
+            const n = existing[0];
+            const norm = n.normalized_name || normalizeName(n.name);
+            const { rows } = await client.query(
+                `UPDATE neighborhoods
+                 SET status = 'verified',
+                     source = 'admin',
+                     normalized_name = $1,
+                     verified_at = NOW(),
+                     verified_by = $2,
+                     rejection_reason = NULL,
+                     updated_at = NOW()
+                 WHERE id = $3
+                 RETURNING *`,
+                [norm, verifiedBy, n.id]
+            );
+            row = rows[0];
+        } else {
+            const { rows } = await client.query(
+                `UPDATE neighborhoods
+                 SET status = 'rejected',
+                     rejection_reason = $1,
+                     updated_at = NOW()
+                 WHERE id = $2
+                 RETURNING *`,
+                [rejectionReason || 'Rejected by admin', existing[0].id]
+            );
+            row = rows[0];
+        }
+
+        res.json({ success: true, data: await rowToNeighborhood(row) });
+    } catch (err) {
+        res.status(500).json({ success: false, error: err.message });
+    } finally {
+        client.release();
+    }
+});
+
 // PATCH /neighborhoods/:id — admin
 router.patch('/:id', verifyAdmin, async (req, res) => {
     try {
         const { id } = req.params;
-        const fields = ['slug','name','city','center','safety_score','amenities','average_price','listing_count','population','demographics','reviews','cover_image','description'];
+        const fields = [
+            'slug', 'name', 'city', 'center', 'safety_score', 'amenities',
+            'average_price', 'listing_count', 'population', 'demographics',
+            'reviews', 'cover_image', 'description',
+        ];
         const sets = [];
         const vals = [];
         let i = 1;
         for (const f of fields) {
             if (f in req.body) { sets.push(`${f} = $${i++}`); vals.push(req.body[f]); }
         }
+        if (req.body.name) {
+            sets.push(`normalized_name = $${i++}`);
+            vals.push(normalizeName(req.body.name));
+        }
         if (!sets.length) return res.status(400).json({ success: false, error: 'No fields to update' });
+        sets.push('updated_at = NOW()');
         vals.push(id);
         const { rows } = await pool.query(
             `UPDATE neighborhoods SET ${sets.join(', ')} WHERE id::text = $${i} OR slug = $${i} RETURNING *`,

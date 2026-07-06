@@ -706,6 +706,49 @@ async function ensurePropertyMediaUrlConstraint() {
  *   2. Drop any existing property_type_check.
  *   3. Add the canonical CHECK over the 8 locked slugs.
  */
+/**
+ * Neighborhood verification columns — mirrors migration 043 when boot-time
+ * migration runner aborts early on drift-affected staging DBs.
+ */
+async function ensureNeighborhoodVerification() {
+    const client = await pool.connect();
+    try {
+        await client.query(`
+            ALTER TABLE IF EXISTS neighborhoods
+                ADD COLUMN IF NOT EXISTS status VARCHAR NOT NULL DEFAULT 'verified',
+                ADD COLUMN IF NOT EXISTS source VARCHAR NOT NULL DEFAULT 'admin',
+                ADD COLUMN IF NOT EXISTS submitted_by_agency_id UUID REFERENCES agencies(id) ON DELETE SET NULL,
+                ADD COLUMN IF NOT EXISTS submitted_at TIMESTAMP,
+                ADD COLUMN IF NOT EXISTS verified_at TIMESTAMP,
+                ADD COLUMN IF NOT EXISTS verified_by VARCHAR,
+                ADD COLUMN IF NOT EXISTS rejection_reason TEXT,
+                ADD COLUMN IF NOT EXISTS normalized_name VARCHAR;
+        `).catch((e) => console.error('[Startup] neighborhoods verification columns skipped (non-fatal):', e.message));
+
+        await client.query(`
+            UPDATE neighborhoods
+            SET status = 'verified',
+                source = COALESCE(NULLIF(source, ''), 'admin'),
+                verified_at = COALESCE(verified_at, created_at, NOW())
+            WHERE status IS NULL OR status = '' OR status NOT IN ('verified', 'pending', 'rejected');
+        `).catch(() => {});
+
+        await client.query(`
+            UPDATE neighborhoods
+            SET normalized_name = LOWER(TRIM(REGEXP_REPLACE(name, '\\s+', ' ', 'g')))
+            WHERE normalized_name IS NULL AND name IS NOT NULL;
+        `).catch(() => {});
+
+        await client.query(`CREATE INDEX IF NOT EXISTS idx_neighborhoods_status ON neighborhoods (status);`).catch(() => {});
+        await client.query(`
+            CREATE INDEX IF NOT EXISTS idx_neighborhoods_normalized_city
+                ON neighborhoods (normalized_name, LOWER(TRIM(city)));
+        `).catch(() => {});
+    } finally {
+        client.release();
+    }
+}
+
 async function ensurePropertyTypeTaxonomy() {
     const client = await pool.connect();
     try {
@@ -731,6 +774,7 @@ async function ensurePropertyTypeTaxonomy() {
 module.exports = {
     runStartupMigrations,
     ensurePropertyTypeTaxonomy,
+    ensureNeighborhoodVerification,
     ensurePropertiesPropertyIdColumn,
     ensureAgencyIdentityColumns,
     ensureDeveloperConsolidation,

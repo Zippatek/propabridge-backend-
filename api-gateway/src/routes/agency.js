@@ -27,6 +27,8 @@ const { v4: uuidv4 } = require('uuid');
 const { Storage } = require('@google-cloud/storage');
 const { pool } = require('../config/database');
 const { normalizeListingType } = require('../utils/normalizeListingType');
+const { rowToNeighborhood } = require('../services/neighborhoodDto');
+const neighborhoodCatalog = require('../services/neighborhoodCatalog');
 const {
     createSession,
     revokeSession,
@@ -228,6 +230,56 @@ router.patch('/profile', verifyAgencyToken, async (req, res) => {
             return res.status(409).json({ error: 'That username is already taken' });
         }
         res.status(500).json({ error: err.message });
+    }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Neighborhood catalog (verified + this agency's pending proposals)
+// ─────────────────────────────────────────────────────────────────────────────
+
+router.get('/neighborhoods', verifyAgencyToken, async (req, res) => {
+    try {
+        const limit = Math.min(parseInt(req.query.limit, 10) || 200, 200);
+        const { rows } = await pool.query(
+            `SELECT * FROM neighborhoods
+             WHERE status = 'verified'
+                OR (status = 'pending' AND submitted_by_agency_id = $1)
+             ORDER BY name ASC
+             LIMIT $2`,
+            [req.agency.agency_id, limit]
+        );
+        const neighborhoods = await Promise.all(rows.map(rowToNeighborhood));
+        res.json({ success: true, neighborhoods, total: neighborhoods.length });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.post('/neighborhoods', verifyAgencyToken, async (req, res) => {
+    const client = await pool.connect();
+    try {
+        const { name, city } = req.body || {};
+        if (!name || !city) {
+            return res.status(400).json({ error: 'name and city required' });
+        }
+        const row = await neighborhoodCatalog.upsertPending(client, {
+            name,
+            city,
+            agencyId: req.agency.agency_id,
+        });
+        if (!row) return res.status(400).json({ error: 'Could not create neighborhood proposal' });
+        res.status(201).json({
+            success: true,
+            data: await rowToNeighborhood(row),
+            pending: row.status === 'pending',
+        });
+    } catch (err) {
+        if (err.code === '23505') {
+            return res.status(409).json({ error: 'A neighborhood with this slug already exists' });
+        }
+        res.status(500).json({ error: err.message });
+    } finally {
+        client.release();
     }
 });
 
