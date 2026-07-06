@@ -145,13 +145,19 @@ router.patch('/:id/verify', verifyAdmin, async (req, res) => {
             return res.status(400).json({ success: false, error: 'decision must be verified or rejected' });
         }
 
+        await client.query('BEGIN');
+
         const { rows: existing } = await client.query(
             `SELECT * FROM neighborhoods WHERE id::text = $1 OR slug = $1 LIMIT 1`,
             [id]
         );
-        if (!existing.length) return res.status(404).json({ success: false, error: 'Not found' });
+        if (!existing.length) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ success: false, error: 'Not found' });
+        }
 
         const verifiedBy = req.headers['x-admin-user'] || 'admin';
+        const neighborhoodId = existing[0].id;
         let row;
         if (decision === 'verified') {
             const n = existing[0];
@@ -178,13 +184,30 @@ router.patch('/:id/verify', verifyAdmin, async (req, res) => {
                      updated_at = NOW()
                  WHERE id = $2
                  RETURNING *`,
-                [rejectionReason || 'Rejected by admin', existing[0].id]
+                [rejectionReason || 'Rejected by admin', neighborhoodId]
             );
             row = rows[0];
         }
 
+        const resolutionNote =
+            decision === 'verified'
+                ? 'Neighborhood approved in catalog'
+                : (rejectionReason || 'Neighborhood rejected');
+        await client.query(
+            `UPDATE verification_findings
+             SET state = 'resolved',
+                 resolution_note = $1,
+                 resolved_at = NOW()
+             WHERE state = 'open'
+               AND code = 'neighborhood.pending_verification'
+               AND payload->>'neighborhood_id' = $2`,
+            [resolutionNote, String(neighborhoodId)]
+        );
+
+        await client.query('COMMIT');
         res.json({ success: true, data: await rowToNeighborhood(row) });
     } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
         res.status(500).json({ success: false, error: err.message });
     } finally {
         client.release();

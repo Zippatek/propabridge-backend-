@@ -27,6 +27,7 @@ const { v4: uuidv4 } = require('uuid');
 const { Storage } = require('@google-cloud/storage');
 const { pool } = require('../config/database');
 const { normalizeListingType } = require('../utils/normalizeListingType');
+const { normalizePropertyType } = require('../utils/normalizePropertyType');
 const { rowToNeighborhood } = require('../services/neighborhoodDto');
 const neighborhoodCatalog = require('../services/neighborhoodCatalog');
 const {
@@ -451,15 +452,16 @@ router.post('/listings', verifyAgencyToken, async (req, res) => {
         //    They are invisible to the concierge until a reviewer signs them off.
         const { rows: listingRows } = await client.query(
             `INSERT INTO properties (
-                agency_id, title, listing_type, price, address, neighborhood, city,
+                agency_id, title, listing_type, property_type, price, address, neighborhood, city,
                 bedrooms, bathrooms, overview, amenities,
                 status, verification_status, created_at, updated_at
-             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'pending','submitted',NOW(),NOW())
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'pending','submitted',NOW(),NOW())
              RETURNING *`,
             [
                 req.agency.agency_id,
                 b.title || null,
                 normalizeListingType(b.type || b.transaction_type || null),
+                b.property_type ? normalizePropertyType(b.property_type) : null,
                 b.asking_price_ngn != null ? String(b.asking_price_ngn) : (b.price || null),
                 b.address_line || b.location || null,
                 b.neighborhood || b.neighbourhood || null,
@@ -513,7 +515,7 @@ router.post('/listings', verifyAgencyToken, async (req, res) => {
 const COSMETIC_FIELDS = new Set(['description', 'images', 'amenities', 'status']);
 const MATERIAL_LISTING_KEYS = [
     'title', 'price', 'location', 'address_line', 'bedrooms', 'bathrooms',
-    'neighborhood', 'neighbourhood', 'city', 'type', 'listing_type',
+    'neighborhood', 'neighbourhood', 'city', 'type', 'listing_type', 'property_type',
 ];
 const VERIFICATION_FIELDS = [
     'address_line', 'city', 'lga_or_area_council', 'cadastral_zone', 'plot_number',
@@ -567,6 +569,7 @@ router.patch('/listings/:id', verifyAgencyToken, async (req, res) => {
         if (b.city !== undefined) push('city', b.city);
         if (b.type !== undefined) push('listing_type', normalizeListingType(b.type));
         if (b.listing_type !== undefined) push('listing_type', normalizeListingType(b.listing_type));
+        if (b.property_type !== undefined) push('property_type', normalizePropertyType(b.property_type));
         if (b.amenities !== undefined) push('amenities', JSON.stringify(b.amenities));
 
         // 2. Detect "material" changes — resets verification to submitted.
