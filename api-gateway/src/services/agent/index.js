@@ -84,7 +84,10 @@ async function processChat(message, sessionId = null) {
         { role: 'model', text: agentResponse.reply },
     ];
     const dataExtracted = await gemini.extractLeadData(fullHistory).catch(
-        () => agentResponse.dataExtracted || {}
+        (err) => {
+            console.error('[Agent] extractLeadData failed:', err.message);
+            return agentResponse.dataExtracted || {};
+        }
     );
 
     // ── 6. Infer + dispatch actions ───────────────────────────────────────────
@@ -98,12 +101,16 @@ async function processChat(message, sessionId = null) {
     });
 
     // ── 7. Save assistant reply ───────────────────────────────────────────────
-    await addMessageToSession(sid, 'model', agentResponse.reply).catch(() => {});
+    await addMessageToSession(sid, 'model', agentResponse.reply).catch((err) => {
+        console.error(`[Agent] Failed to save assistant reply for session ${sid}:`, err.message);
+    });
 
     // ── 8. Update session stage ───────────────────────────────────────────────
     await updateSession(sid, {
         stage: agentResponse.sessionStage || session.stage,
-    }).catch(() => {});
+    }).catch((err) => {
+        console.error(`[Agent] Failed to update session stage for session ${sid}:`, err.message);
+    });
 
     // ── 9. Auto-summarize if the message count hits the interval ──────────────
     const updatedSession = await getSession(sid).catch(() => session);

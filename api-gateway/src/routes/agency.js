@@ -234,6 +234,23 @@ router.patch('/profile', verifyAgencyToken, async (req, res) => {
     }
 });
 
+router.post('/profile/reset-password', verifyAgencyToken, async (req, res) => {
+    const { newPassword } = req.body || {};
+    if (!newPassword || newPassword.length < 8) {
+        return res.status(400).json({ error: 'Password must be at least 8 characters' });
+    }
+    try {
+        const passwordHash = await bcrypt.hash(newPassword, 12);
+        await pool.query(
+            `UPDATE agencies SET password_hash = $1, updated_at = NOW() WHERE id = $2`,
+            [passwordHash, req.agency.agency_id]
+        );
+        res.json({ success: true });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Neighborhood catalog (verified + this agency's pending proposals)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -382,6 +399,7 @@ const AGENCY_LISTING_SELECT = `
     l.listing_type AS type, l.price, l.city, l.neighborhood AS neighborhood,
     l.bedrooms, l.bathrooms, l.verification_status, l.featured,
     l.views, l.favorites AS leads, l.created_at, l.address, l.overview AS description,
+    l.cover_image_url, l.details->'images' AS raw_images,
     (SELECT COUNT(*) FROM verification_findings vf
        JOIN listing_verifications lv ON lv.id = vf.verification_id
       WHERE lv.listing_id::text = l.id::text AND vf.state = 'open' AND vf.severity = 'block') AS open_blocks,
@@ -423,7 +441,7 @@ router.get('/listings', verifyAgencyToken, async (req, res) => {
         // Use the Single Media Resolver (Phase 3)
         const finalRows = await resolvePropertyMedia(rows.map(r => ({
             ...r,
-            images: [] // Placeholder for resolver
+            images: r.raw_images || []
         })));
 
         res.json({ items: finalRows });
@@ -1247,6 +1265,50 @@ router.get('/admin/agencies', verifyAdminRole, async (req, res) => {
     }
 });
 
+/**
+ * POST /admin/leads/:id/assign-agency
+ * Body: { agency_id: string }
+ * Stamps agency_id on the lead row. WhatsApp notification is sent by the ADK layer.
+ */
+router.post('/admin/leads/:id/assign-agency', verifyAdminRole, async (req, res) => {
+    const { agency_id } = req.body || {};
+    if (!agency_id) {
+        return res.status(400).json({ error: 'agency_id is required' });
+    }
+    try {
+        // Verify the agency exists
+        const { rows: agencyRows } = await pool.query(
+            `SELECT id, name, phone FROM agencies WHERE id::text = $1 LIMIT 1`,
+            [agency_id]
+        );
+        if (agencyRows.length === 0) {
+            return res.status(404).json({ error: 'Agency not found' });
+        }
+        // Verify the lead exists
+        const { rows: leadRows } = await pool.query(
+            `SELECT id FROM leads WHERE id::text = $1 LIMIT 1`,
+            [req.params.id]
+        );
+        if (leadRows.length === 0) {
+            return res.status(404).json({ error: 'Lead not found' });
+        }
+        // Assign
+        await pool.query(
+            `UPDATE leads SET agency_id = $1, updated_at = NOW() WHERE id::text = $2`,
+            [agency_id, req.params.id]
+        );
+        res.json({
+            success: true,
+            lead_id: req.params.id,
+            agency_id,
+            agency_name: agencyRows[0].name,
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+
 router.patch('/admin/agencies/:id', verifyAdminRole, async (req, res) => {
     const allowed = ['name', 'status', 'commission_rate', 'notes', 'phone', 'address', 'email'];
     const sets = [];
@@ -1290,6 +1352,47 @@ router.patch('/admin/agencies/:id', verifyAdminRole, async (req, res) => {
         if (err.code === '23505') {
             return res.status(409).json({ error: 'Another agency already uses this email' });
         }
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.delete('/admin/agencies/:id', verifyAdminRole, async (req, res) => {
+    try {
+        const { rowCount } = await pool.query(
+            `DELETE FROM agencies WHERE id::text = $1`,
+            [req.params.id]
+        );
+        if (rowCount === 0) return res.status(404).json({ error: 'Agency not found' });
+        res.json({ ok: true });
+    } catch (err) {
+        // Foreign key constraints might block deletion if they have active properties, leads, etc.
+        // PostgreSQL throws 23503 for foreign_key_violation
+        if (err.code === '23503') {
+            return res.status(409).json({ error: 'Cannot delete agency because they have associated properties or leads.' });
+        }
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.post('/admin/agencies/:id/reset-password', verifyAdminRole, async (req, res) => {
+    try {
+        const { password } = req.body || {};
+        if (!password || password.length < 8) {
+            return res.status(400).json({ error: 'Password must be at least 8 characters' });
+        }
+        
+        const bcrypt = require('bcryptjs');
+        const passwordHash = await bcrypt.hash(password, 12);
+        
+        const { rowCount } = await pool.query(
+            `UPDATE agencies SET password_hash = $1 WHERE id::text = $2`,
+            [passwordHash, req.params.id]
+        );
+        
+        if (rowCount === 0) return res.status(404).json({ error: 'Agency not found' });
+        
+        res.json({ ok: true });
+    } catch (err) {
         res.status(500).json({ error: err.message });
     }
 });

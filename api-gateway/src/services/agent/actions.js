@@ -19,7 +19,7 @@ const {
     checkAppointmentConflict,
     resolveAgencyForProperty,
 } = require('../db');
-const { sendWhatsApp, templates } = require('../twilio');
+const { sendWhatsApp, sendSMS, templates } = require('../twilio');
 const { createViewingEvent, getAvailableSlots } = require('../calendar');
 const { calculateLeadScore } = require('./scoring');
 
@@ -117,7 +117,10 @@ async function dispatchActions({ actions, dataExtracted, session, sessionId, pro
 
                 // ─── CAPTURE_LEAD ─────────────────────────────────────────────
                 case 'CAPTURE_LEAD': {
-                    if (!dataExtracted.phone && !dataExtracted.email) break;
+                    if (!dataExtracted.phone && !dataExtracted.email) {
+                        console.warn('[Agent] CAPTURE_LEAD skipped: missing phone and email', dataExtracted);
+                        break;
+                    }
 
                     const existingLead = session.lead;
                     const propertiesShown = session.properties_shown || [];
@@ -174,7 +177,7 @@ async function dispatchActions({ actions, dataExtracted, session, sessionId, pro
                             results.whatsappSent = true;
 
                             if (leadData.score >= 70 && process.env.ADMIN_PHONE) {
-                                await sendWhatsApp(process.env.ADMIN_PHONE, templates.hotLeadAlert(leadData));
+                                await sendSMS(process.env.ADMIN_PHONE, templates.hotLeadAlert(leadData));
                             }
                         } catch (e) {
                             console.error('[Agent] WhatsApp send error (non-critical):', e.message);
@@ -186,14 +189,26 @@ async function dispatchActions({ actions, dataExtracted, session, sessionId, pro
 
                 // ─── BOOK_VIEWING ─────────────────────────────────────────────
                 case 'BOOK_VIEWING': {
-                    if (!dataExtracted.phone) break;
+                    if (!dataExtracted.phone) {
+                        console.warn('[Agent] BOOK_VIEWING skipped: missing phone', dataExtracted);
+                        break;
+                    }
 
                     const lead = session.lead;
                     const propertyId = propertiesToShow?.[0] || session.properties_shown?.[0];
-                    if (!propertyId) break;
+                    if (!propertyId) {
+                        console.warn('[Agent] BOOK_VIEWING skipped: no propertyId available');
+                        break;
+                    }
 
-                    const property = await getProperty(propertyId).catch(() => null);
-                    if (!property) break;
+                    const property = await getProperty(propertyId).catch((err) => {
+                        console.error('[Agent] BOOK_VIEWING getProperty failed:', err.message);
+                        return null;
+                    });
+                    if (!property) {
+                        console.warn('[Agent] BOOK_VIEWING skipped: property not found for id', propertyId);
+                        break;
+                    }
 
                     const date = dataExtracted.viewing_date || getTomorrowDate();
                     const time = dataExtracted.viewing_time || '10:00 AM';

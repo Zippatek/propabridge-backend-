@@ -536,22 +536,26 @@ function bootstrapVerificationFieldsFromProperty(p) {
  */
 async function ensureVerificationRow(client, listingId) {
     const lid = String(listingId).trim();
-    const { rows: existing } = await client.query(
-        `SELECT id FROM listing_verifications WHERE listing_id::text = $1`,
-        [lid]
-    );
-    if (existing.length > 0) return existing[0].id;
 
-    // Look up the property by integer id OR by PB-string property_id
+    // 1. Look up the property by integer id OR by PB-string property_id first
     const { rows: props } = await client.query(
-        `SELECT * FROM properties WHERE id::text = $1 OR property_id = $1 LIMIT 1`,
+        `SELECT id, property_id, agency_id FROM properties WHERE id::text = $1 OR property_id = $1 LIMIT 1`,
         [lid]
     );
     if (props.length === 0) return null;
 
     const p = props[0];
-    // Always key the verification row on the canonical PB-string
     const canonicalId = p.property_id || String(p.id);
+    const intId = String(p.id);
+
+    // 2. Query listing_verifications using both the canonical property_id and the integer id
+    const { rows: existing } = await client.query(
+        `SELECT id FROM listing_verifications WHERE listing_id::text = $1 OR listing_id::text = $2`,
+        [canonicalId, intId]
+    );
+    if (existing.length > 0) return existing[0].id;
+
+    // 3. Insert a new row if none exists
     const body = bootstrapVerificationFieldsFromProperty(p);
     const fields = pickFields(body);
     fields.submitted_by_agency_id = p.agency_id || null;
@@ -564,8 +568,8 @@ async function ensureVerificationRow(client, listingId) {
     } catch (e) {
         if (e.code === '23505') {
             const { rows: again } = await client.query(
-                `SELECT id FROM listing_verifications WHERE listing_id::text = $1`,
-                [canonicalId]
+                `SELECT id FROM listing_verifications WHERE listing_id::text = $1 OR listing_id::text = $2`,
+                [canonicalId, intId]
             );
             if (again.length > 0) return again[0].id;
         }
@@ -838,7 +842,10 @@ async function runSatelliteVisionCheck(client, verificationId) {
     const streetViewMetaUrl = `https://maps.googleapis.com/maps/api/streetview/metadata?location=${lat},${lng}&key=${googleKey}`;
 
     const getBuf = (url) => new Promise((resolve) => {
-        https.get(url, (r) => { const c = []; r.on('data', d => c.push(d)); r.on('end', () => resolve(Buffer.concat(c))); r.on('error', () => resolve(null)); }).on('error', () => resolve(null));
+        https.get(url, (r) => { 
+            if (r.statusCode !== 200) { r.resume(); return resolve(null); }
+            const c = []; r.on('data', d => c.push(d)); r.on('end', () => resolve(Buffer.concat(c))); r.on('error', () => resolve(null)); 
+        }).on('error', () => resolve(null));
     });
     const getJson = (url) => new Promise((resolve) => {
         https.get(url, (r) => { const c = []; r.on('data', d => c.push(d)); r.on('end', () => { try { resolve(JSON.parse(Buffer.concat(c).toString('utf8'))); } catch { resolve(null); } }); r.on('error', () => resolve(null)); }).on('error', () => resolve(null));
@@ -855,7 +862,7 @@ async function runSatelliteVisionCheck(client, verificationId) {
     // 4. Gemini reconciliation.
     const { GoogleGenerativeAI } = require('@google/generative-ai');
     const genAI = new GoogleGenerativeAI(geminiKey);
-    const model = genAI.getGenerativeModel({ model: process.env.GEMINI_VISION_MODEL || 'gemini-2.5-flash' });
+    const model = genAI.getGenerativeModel({ model: process.env.GEMINI_VISION_MODEL || 'gemini-3.5-flash' });
 
     const scopeLine = declaredPolygon
         ? 'The BRIGHT BLUE OUTLINE is the DECLARED BOUNDARY for this listing. Analyse ONLY what is inside it.'

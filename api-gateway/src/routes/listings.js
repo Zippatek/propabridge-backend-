@@ -1178,7 +1178,7 @@ router.get('/:id/satellite-analysis', requireAdmin, async (req, res) => {
         if (!geminiKey) return res.status(503).json({ error: 'GEMINI_API_KEY not configured.' });
 
         const genAI = new GoogleGenerativeAI(geminiKey);
-        const model = genAI.getGenerativeModel({ model: process.env.GEMINI_VISION_MODEL || 'gemini-2.5-flash' });
+        const model = genAI.getGenerativeModel({ model: process.env.GEMINI_VISION_MODEL || 'gemini-3.5-flash' });
 
         const propertyType = l.property_type || 'property';
         const propertyTitle = l.title || '';
