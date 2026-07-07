@@ -25,6 +25,15 @@
 
 BEGIN;
 
+-- De-duplicate: delete integer-keyed verifications if a PB-keyed verification already exists for that property
+DELETE FROM listing_verifications lv
+WHERE lv.listing_id IN (
+    SELECT p.id::text
+    FROM properties p
+    JOIN listing_verifications lv2 ON lv2.listing_id = p.property_id
+    WHERE p.id::text = lv.listing_id::text
+);
+
 UPDATE listing_verifications lv
 SET    listing_id = p.property_id,
        updated_at = NOW()
@@ -33,6 +42,7 @@ WHERE  p.id::text = lv.listing_id::text        -- row stored the integer id
   AND  p.property_id IS NOT NULL               -- property has a PB-string
   AND  p.property_id <> ''
   AND  lv.listing_id <> p.property_id;        -- not already correct
+
 
 -- Verify: show remaining rows that still use an integer-string key (should be 0)
 DO $$
