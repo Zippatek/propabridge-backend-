@@ -21,7 +21,10 @@ function isAdminRequest(req) {
 
 async function adminStatusCounts() {
     const { rows } = await pool.query(
-        `SELECT status, COUNT(*)::int AS count FROM neighborhoods GROUP BY status`,
+        `SELECT COALESCE(NULLIF(TRIM(status), ''), 'verified') AS status,
+                COUNT(*)::int AS count
+         FROM neighborhoods
+         GROUP BY 1`,
     );
     const counts = { verified: 0, pending: 0, rejected: 0 };
     for (const row of rows) {
@@ -68,6 +71,17 @@ router.get('/', async (req, res) => {
         res.json(payload);
     } catch (err) {
         console.error('GET /neighborhoods error:', err.message);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+// GET /neighborhoods/status-counts — admin status totals (must be before /:id)
+router.get('/status-counts', verifyAdmin, async (req, res) => {
+    try {
+        const counts = await adminStatusCounts();
+        res.json({ success: true, counts });
+    } catch (err) {
+        console.error('GET /neighborhoods/status-counts error:', err.message);
         res.status(500).json({ success: false, error: err.message });
     }
 });
