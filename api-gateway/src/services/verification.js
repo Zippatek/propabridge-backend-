@@ -23,6 +23,9 @@
 
 'use strict';
 
+const { normalizePropertyType: canonicalPropertyType } = require('../utils/normalizePropertyType');
+const { normalizeListingType } = require('../utils/normalizeListingType');
+
 const FIELDS = [
     'submitted_by_agency_id', 'submitted_by_user_id', 'submission_channel', 'intent',
     'address_line', 'city', 'lga_or_area_council', 'cadastral_zone', 'plot_number',
@@ -250,11 +253,17 @@ async function runAnomalyChecks(client, verificationId) {
 }
 
 async function createSubmission(client, { listingId, agencyId, userId, body }) {
-    const fields = pickFields(body);
+    const fields = sanitizeSubmissionFields(body || {});
     fields.submitted_by_agency_id = agencyId;
     if (userId) fields.submitted_by_user_id = userId;
     if (!fields.submission_channel) fields.submission_channel = 'portal';
-    if (!fields.intent) fields.intent = 'for_sale';
+
+    if (!fields.address_line || !String(fields.address_line).trim()) {
+        throw new Error('address_line is required');
+    }
+    if (!fields.city || !String(fields.city).trim()) {
+        throw new Error('city is required');
+    }
 
     const verification = await insertVerification(client, listingId, fields);
     const findings = await runAnomalyChecks(client, verification.id);
@@ -411,23 +420,110 @@ function normalizeIntent(intent) {
     return allowed.has(k) ? k : 'for_sale';
 }
 
-const PROPERTY_TYPE_ALIASES = {
-    apartment: 'flat',
-    flat: 'flat',
-    'semi-detached': 'semi_detached',
-    semi_detached: 'semi_detached',
-    terrace: 'terrace',
-    detached: 'detached',
-    plot: 'plot',
-    commercial: 'commercial',
-    'mixed use': 'mixed_use',
-    mixed_use: 'mixed_use',
+const CONSTRUCTION_UI_MAP = {
+    finished: 'completed',
+    semi_finished: 'finishing',
+    under_construction: 'walling',
+    off_plan: 'bare_land',
+    plots: 'bare_land',
 };
 
+function verificationPropertyType(raw) {
+    if (raw === undefined || raw === null || raw === '') return undefined;
+    return canonicalPropertyType(raw);
+}
+
+function setNormalizedField(fields, key, value) {
+    if (value === undefined || value === null || value === '') {
+        delete fields[key];
+    } else {
+        fields[key] = value;
+    }
+}
+
+/**
+ * Normalize agency/admin submission bodies before INSERT into listing_verifications.
+ * Drops values that would violate CHECK constraints instead of failing the whole request.
+ */
+function sanitizeSubmissionFields(body) {
+    const fields = pickFields(body);
+
+    if (!fields.intent && (body.type || body.transaction_type || body.listing_type)) {
+        const lt = normalizeListingType(body.type || body.transaction_type || body.listing_type);
+        fields.intent = lt === 'rent' ? 'for_rent' : 'for_sale';
+    }
+    fields.intent = normalizeIntent(fields.intent);
+
+    if (!fields.address_line) {
+        fields.address_line = body.address_line || body.location || body.address || null;
+    }
+    if (!fields.city) {
+        fields.city = body.city || null;
+    }
+
+    if (fields.property_type !== undefined || body.property_type !== undefined) {
+        setNormalizedField(
+            fields,
+            'property_type',
+            verificationPropertyType(fields.property_type ?? body.property_type),
+        );
+    }
+
+    if (fields.construction_status !== undefined || body.construction_status !== undefined) {
+        setNormalizedField(
+            fields,
+            'construction_status',
+            normalizeConstructionStatus(fields.construction_status ?? body.construction_status),
+        );
+    }
+
+    if (fields.title_type !== undefined || body.title_type !== undefined) {
+        setNormalizedField(fields, 'title_type', normalizeTitleType(fields.title_type ?? body.title_type));
+    }
+
+    if (fields.condition !== undefined || body.condition !== undefined) {
+        setNormalizedField(fields, 'condition', normalizeCondition(fields.condition ?? body.condition));
+    }
+
+    if (fields.payment_plan !== undefined || body.payment_plan !== undefined) {
+        setNormalizedField(
+            fields,
+            'payment_plan',
+            normalizePaymentPlan(fields.payment_plan ?? body.payment_plan),
+        );
+    }
+
+    if (fields.selling_entity_type !== undefined || body.selling_entity_type !== undefined) {
+        setNormalizedField(
+            fields,
+            'selling_entity_type',
+            normalizeSellingEntityType(fields.selling_entity_type ?? body.selling_entity_type),
+        );
+    }
+
+    fields.currency = normalizeCurrency(fields.currency ?? body.currency);
+
+    for (const supplyKey of ['power_supply', 'water_supply', 'sewage', 'road_access']) {
+        if (fields[supplyKey] !== undefined || body[supplyKey] !== undefined) {
+            setNormalizedField(
+                fields,
+                supplyKey,
+                normalizeSupply(supplyKey, fields[supplyKey] ?? body[supplyKey]),
+            );
+        }
+    }
+
+    if (fields.bedrooms !== undefined) fields.bedrooms = parseIntMaybe(fields.bedrooms);
+    if (fields.bathrooms !== undefined) fields.bathrooms = parseIntMaybe(fields.bathrooms);
+    if (fields.toilets !== undefined) fields.toilets = parseIntMaybe(fields.toilets);
+    if (fields.floors !== undefined) fields.floors = parseIntMaybe(fields.floors);
+
+    return fields;
+}
+
 function normalizePropertyType(pt) {
-    if (!pt || typeof pt !== 'string') return undefined;
-    const k = pt.trim().toLowerCase().replace(/[\s-]+/g, '_');
-    return PROPERTY_TYPE_ALIASES[k] || PROPERTY_TYPE_ALIASES[pt.trim().toLowerCase()];
+    if (pt === undefined || pt === null || pt === '') return undefined;
+    return canonicalPropertyType(pt);
 }
 
 function normalizeTitleType(tt) {
@@ -439,8 +535,9 @@ function normalizeTitleType(tt) {
 
 function normalizeConstructionStatus(cs) {
     if (!cs || typeof cs !== 'string') return undefined;
-    const allowed = new Set(['bare_land', 'excavation', 'foundation', 'walling', 'roofing', 'finishing', 'completed']);
     const k = cs.trim().toLowerCase().replace(/\s+/g, '_');
+    if (CONSTRUCTION_UI_MAP[k]) return CONSTRUCTION_UI_MAP[k];
+    const allowed = new Set(['bare_land', 'excavation', 'foundation', 'walling', 'roofing', 'finishing', 'completed']);
     return allowed.has(k) ? k : undefined;
 }
 
