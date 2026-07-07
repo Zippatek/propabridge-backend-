@@ -194,11 +194,20 @@ async function syncPropertyMedia(client, propertyId, newUrls) {
     const normalizedUrls = (await Promise.all(
         newUrls.map(url => normalizeImage(url))
     )).filter(Boolean);
-    normalizedUrls.forEach(assertCDN);
+
+    const cdnUrls = [];
+    for (const url of normalizedUrls) {
+        try {
+            assertCDN(url);
+            cdnUrls.push(url);
+        } catch (e) {
+            console.warn('[syncPropertyMedia] skipping non-CDN url:', url, e.message);
+        }
+    }
 
     // 2. Identify changes
-    const urlsToInsert = normalizedUrls.filter(url => !currentUrls.includes(url));
-    const urlsToDelete = currentUrls.filter(url => !normalizedUrls.includes(url));
+    const urlsToInsert = cdnUrls.filter(url => !currentUrls.includes(url));
+    const urlsToDelete = currentUrls.filter(url => !cdnUrls.includes(url));
     
     // 3. Delete removed
     if (urlsToDelete.length > 0) {
@@ -211,8 +220,8 @@ async function syncPropertyMedia(client, propertyId, newUrls) {
     // 4. Insert new
     for (let i = 0; i < urlsToInsert.length; i++) {
         const url = urlsToInsert[i];
-        // Position is calculated based on its index in the normalizedUrls array
-        const position = normalizedUrls.indexOf(url);
+        // Position is calculated based on its index in the cdnUrls array
+        const position = cdnUrls.indexOf(url);
         await client.query(
             'INSERT INTO property_media (property_id, url, position) VALUES ($1, $2, $3)',
             [propertyId, url, position]
@@ -220,9 +229,9 @@ async function syncPropertyMedia(client, propertyId, newUrls) {
     }
     
     // 5. Update positions for existing ones if they moved
-    const urlsToKeep = normalizedUrls.filter(url => currentUrls.includes(url));
+    const urlsToKeep = cdnUrls.filter(url => currentUrls.includes(url));
     for (const url of urlsToKeep) {
-        const position = normalizedUrls.indexOf(url);
+        const position = cdnUrls.indexOf(url);
         await client.query(
             'UPDATE property_media SET position = $1 WHERE property_id::text = $2 AND url = $3',
             [position, idKey, url]

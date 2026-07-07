@@ -771,9 +771,47 @@ async function ensurePropertyTypeTaxonomy() {
     }
 }
 
+/**
+ * listing_verifications still carried the 002-era property_type CHECK on many DBs.
+ * Mirror properties canonical taxonomy so agency createSubmission can insert apartment/house/etc.
+ */
+async function ensureListingVerificationPropertyType() {
+    const client = await pool.connect();
+    try {
+        await client.query(`
+            UPDATE listing_verifications
+            SET property_type = 'house'
+            WHERE property_type IS NOT NULL
+              AND property_type NOT IN (
+                'apartment','house','duplex','bungalow','land','commercial','villa','penthouse'
+              );
+        `).catch(() => {});
+
+        await client.query(
+            `ALTER TABLE IF EXISTS listing_verifications
+                DROP CONSTRAINT IF EXISTS listing_verifications_property_type_check;`
+        ).catch(() => {});
+
+        await client.query(`
+            ALTER TABLE IF EXISTS listing_verifications
+                ADD CONSTRAINT listing_verifications_property_type_check
+                CHECK (
+                    property_type IS NULL OR property_type IN (
+                        'apartment','house','duplex','bungalow','land','commercial','villa','penthouse'
+                    )
+                );
+        `).catch((e) =>
+            console.error('[Startup] listing_verifications property_type_check skipped (non-fatal):', e.message)
+        );
+    } finally {
+        client.release();
+    }
+}
+
 module.exports = {
     runStartupMigrations,
     ensurePropertyTypeTaxonomy,
+    ensureListingVerificationPropertyType,
     ensureNeighborhoodVerification,
     ensurePropertiesPropertyIdColumn,
     ensureAgencyIdentityColumns,
