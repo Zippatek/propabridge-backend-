@@ -6,7 +6,9 @@ const { v4: uuidv4 } = require('uuid');
 const { Storage } = require('@google-cloud/storage');
 const { GoogleGenerativeAI } = require('@google/generative-ai');
 const { pool } = require('../config/database');
+const { getProductionPool, isPromotionEnabled } = require('../config/productionPool');
 const { getProperties, getProperty, syncPropertyMedia, findOrCreateAgencyByName } = require('../services/db');
+const { promoteListing, promoteListings } = require('../services/listingPromotion');
 const { resolveCoverImageUrl, toPublicMediaUrl, gcsPublicUrl } = require('../services/media/publicMediaUrl');
 const { parseSearchQuery } = require('../services/gemini');
 const vertex = require('../services/vertex');
@@ -645,6 +647,50 @@ const requireAdmin = (req, res, next) => {
     }
     next();
 };
+
+// POST /listings/publish-to-production — bulk promote staging rows to production (staging backend only)
+router.post('/publish-to-production', requireAdmin, async (req, res) => {
+    if (!isPromotionEnabled()) {
+        return res.status(403).json({
+            error: 'Listing promotion is disabled on this environment. Set ENABLE_LISTING_PROMOTION=true on staging backend.',
+        });
+    }
+    const ids = Array.isArray(req.body && req.body.ids) ? req.body.ids : [];
+    if (ids.length === 0) {
+        return res.status(400).json({ error: 'ids[] required' });
+    }
+    try {
+        const destPool = await getProductionPool();
+        const outcome = await promoteListings(pool, destPool, ids, {
+            publishedBy: req.headers['x-admin-user'] || 'admin',
+            syncVerification: req.body?.syncVerification !== false,
+        });
+        return res.json({ success: true, ...outcome });
+    } catch (err) {
+        console.error('POST /listings/publish-to-production error:', err.message);
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+// POST /listings/:id/publish-to-production — promote one listing to production
+router.post('/:id/publish-to-production', requireAdmin, async (req, res) => {
+    if (!isPromotionEnabled()) {
+        return res.status(403).json({
+            error: 'Listing promotion is disabled on this environment. Set ENABLE_LISTING_PROMOTION=true on staging backend.',
+        });
+    }
+    try {
+        const destPool = await getProductionPool();
+        const result = await promoteListing(pool, destPool, req.params.id, {
+            publishedBy: req.headers['x-admin-user'] || 'admin',
+            syncVerification: req.body?.syncVerification !== false,
+        });
+        return res.json({ success: true, data: result });
+    } catch (err) {
+        console.error(`POST /listings/${req.params.id}/publish-to-production error:`, err.message);
+        return res.status(500).json({ error: err.message });
+    }
+});
 
 // PATCH /listings/order — body: { ids: [uuid, ...] } (top-first ordering)
 router.patch('/order', requireAdmin, async (req, res) => {
