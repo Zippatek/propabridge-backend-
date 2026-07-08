@@ -179,7 +179,7 @@ server.listen(PORT, async () => {
     console.error('[Startup] Database connection failed:', e.message);
   }
   try {
-    const { runStartupMigrations, ensurePropertiesPropertyIdColumn, ensureAgencyIdentityColumns, ensureDeveloperConsolidation, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns, ensurePropertyTextMetadataAndAuditTables, ensureOpenBuildingsInfra, ensureLandMapInfra, ensurePaymentInfra, ensurePropertyMediaUrlConstraint, ensurePropertyTypeTaxonomy, ensureListingVerificationPropertyType, ensureNeighborhoodVerification } = require('./db/auto-migrate');
+    const { runStartupMigrations, ensurePropertiesPropertyIdColumn, ensureAgencyIdentityColumns, ensureDeveloperConsolidation, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns, ensurePropertyTextMetadataAndAuditTables, ensureOpenBuildingsInfra, ensureLandMapInfra, ensurePaymentInfra, ensurePropertyMediaUrlConstraint, ensurePropertyTypeTaxonomy, ensureListingVerificationPropertyType, ensureNeighborhoodVerification, ensureListingPublishLog } = require('./db/auto-migrate');
     try {
       const r = await runStartupMigrations();
       if (r.applied > 0) {
@@ -222,6 +222,9 @@ server.listen(PORT, async () => {
     );
     await ensureNeighborhoodVerification().catch(e =>
       console.error('[Startup] neighborhood verification safeguard failed (non-fatal):', e.message)
+    );
+    await ensureListingPublishLog().catch(e =>
+      console.error('[Startup] listing_publish_log safeguard failed (non-fatal):', e.message)
     );
   } catch (e) {
     console.error('[Startup] Database safeguard failed:', e.message);
