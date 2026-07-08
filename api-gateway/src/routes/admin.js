@@ -1483,7 +1483,12 @@ router.post('/manual-satellite-analysis', verifyAdminRole, async (req, res) => {
                 const request = https.get(staticUrl, (imgRes) => {
                     const chunks = [];
                     imgRes.on('data', c => chunks.push(c));
-                    imgRes.on('end', () => resolve(Buffer.concat(chunks)));
+                    imgRes.on('end', () => {
+                        if (imgRes.statusCode !== 200) {
+                            return reject(new Error(`Google Maps Static API returned status ${imgRes.statusCode}: ${Buffer.concat(chunks).toString('utf8')}`));
+                        }
+                        resolve(Buffer.concat(chunks));
+                    });
                     imgRes.on('error', reject);
                 });
                 request.on('error', reject);
@@ -1493,7 +1498,10 @@ router.post('/manual-satellite-analysis', verifyAdminRole, async (req, res) => {
                 const request = https.get(streetViewUrl, (r) => {
                     const chunks = [];
                     r.on('data', c => chunks.push(c));
-                    r.on('end', () => resolve(Buffer.concat(chunks)));
+                    r.on('end', () => {
+                        if (r.statusCode !== 200) return resolve(null);
+                        resolve(Buffer.concat(chunks));
+                    });
                     r.on('error', () => resolve(null));
                 });
                 request.on('error', () => resolve(null));
