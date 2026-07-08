@@ -1561,7 +1561,7 @@ router.post('/manual-satellite-analysis', verifyAdminRole, async (req, res) => {
 
         // 4. Gemini Vision — live ground truth prompt
         const genAI = new GoogleGenerativeAI(geminiKey);
-        const model = genAI.getGenerativeModel({ model: process.env.GEMINI_VISION_MODEL || 'gemini-3.5-flash' });
+        const model = genAI.getGenerativeModel({ model: process.env.GEMINI_VISION_MODEL || 'gemini-3.1-pro-preview' });
 
         const totalOverlays = overlayPaths.length;
         const hasDeclared = !!declaredPolygon;
