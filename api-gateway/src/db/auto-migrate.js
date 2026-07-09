@@ -335,7 +335,7 @@ async function ensurePropertiesPropertyIdColumn() {
                     WHEN LOWER(COALESCE(city, '')) LIKE '%kano%'          THEN 'KAN'
                     WHEN LOWER(COALESCE(city, '')) LIKE '%port harcourt%' THEN 'PHC'
                     ELSE 'ABJ'
-                END || '-' || LPAD(id::text, 4, '0')
+                END || '-' || LPAD(id::text, GREATEST(4, LENGTH(id::text)), '0')
             WHERE (property_id IS NULL OR property_id = '')
               AND COALESCE(details->>'external_property_id', '') = '';
         `).catch((e) => {
