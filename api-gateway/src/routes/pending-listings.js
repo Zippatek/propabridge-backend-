@@ -91,6 +91,41 @@ router.get('/', requireAdmin, async (req, res) => {
     }
 });
 
+// ── FETCH TWILIO MEDIA (Base64) ────────────────────────────────────────────────
+router.get('/media/twilio', requireAdmin, async (req, res) => {
+    const mediaUrl = req.query.url;
+    if (!mediaUrl || !mediaUrl.startsWith('https://api.twilio.com/')) {
+        return res.status(400).json({ error: 'Valid Twilio Media URL required' });
+    }
+    try {
+        const sid = process.env.TWILIO_ACCOUNT_SID;
+        const token = process.env.TWILIO_AUTH_TOKEN;
+        if (!sid || !token) throw new Error('Twilio credentials not configured');
+        
+        const auth = Buffer.from(`${sid}:${token}`).toString('base64');
+        const response = await fetch(mediaUrl, {
+            headers: { 'Authorization': `Basic ${auth}` }
+        });
+        
+        if (!response.ok) {
+            return res.status(response.status).json({ error: 'Failed to fetch media from Twilio' });
+        }
+        
+        const arrayBuffer = await response.arrayBuffer();
+        const buffer = Buffer.from(arrayBuffer);
+        const contentType = response.headers.get('content-type') || 'image/jpeg';
+        
+        res.json({
+            success: true,
+            contentType,
+            data: `data:${contentType};base64,${buffer.toString('base64')}`
+        });
+    } catch (err) {
+        console.error('[twilio-media]', err.message);
+        res.status(500).json({ error: err.message });
+    }
+});
+
 // ── DETAIL ────────────────────────────────────────────────────────────────────
 router.get('/:id', requireAdmin, async (req, res) => {
     try {
@@ -128,6 +163,15 @@ router.patch('/:id', requireAdmin, async (req, res) => {
                 const title = `${pending.bedrooms ? pending.bedrooms + ' Bed ' : ''}${pending.property_type || 'Property'} for ${pending.intent === 'sell' ? 'Sale' : 'Rent'}`;
                 const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-') + '-' + Date.now().toString(36);
                 const coverImage = Array.isArray(pending.photos) && pending.photos.length > 0 ? pending.photos[0] : null;
+
+                let titleTypeStr = (pending.title_type || '').toLowerCase();
+                let normalizedTitle = null;
+                if (titleTypeStr.includes('c_of_o') || titleTypeStr.includes('certificate')) normalizedTitle = 'c_of_o';
+                else if (titleTypeStr.includes('allocation')) normalizedTitle = 'allocation_letter';
+                else if (titleTypeStr.includes('deed')) normalizedTitle = 'deed_of_assignment';
+                else if (titleTypeStr.includes('governors') || titleTypeStr.includes('consent')) normalizedTitle = 'governors_consent';
+                else if (titleTypeStr.includes('customary')) normalizedTitle = 'customary';
+                else if (titleTypeStr.includes('r_of_o') || titleTypeStr.includes('right of')) normalizedTitle = 'r_of_o';
                 
                 await pool.query(
                     `INSERT INTO properties (
@@ -145,24 +189,24 @@ router.patch('/:id', requireAdmin, async (req, res) => {
                         title, 
                         slug, 
                         pending.description || '', 
-                        pending.price || 0, 
+                        (pending.price || 0).toString(), 
                         pending.property_type || 'other', 
                         pending.intent || 'sell', 
                         pending.intent === 'rent' ? 'rent' : 'sale',
-                        pending.bedrooms || null, 
-                        pending.bathrooms || null, 
+                        pending.bedrooms ? pending.bedrooms.toString() : null, 
+                        pending.bathrooms ? pending.bathrooms.toString() : null, 
                         pending.location || '', 
                         pending.location || '', 
                         'Abuja', 
                         pending.location || '',
                         coverImage, 
-                        pending.title_type || ''
+                        normalizedTitle
                     ]
                 );
             } catch (insertErr) {
-                console.error('[pending-listings] Error auto-creating property:', insertErr.message);
-                // We don't fail the request, just log it, or you might prefer to fail it:
-                // return res.status(500).json({ error: 'Failed to create live property: ' + insertErr.message });
+                console.error('[pending-listings] Error auto-creating property:', insertErr);
+                // Return immediately so the admin UI shows an error!
+                return res.status(500).json({ error: 'Failed to create live property. ' + insertErr.message });
             }
         }
 
