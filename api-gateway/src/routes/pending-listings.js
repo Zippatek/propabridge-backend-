@@ -121,7 +121,52 @@ router.patch('/:id', requireAdmin, async (req, res) => {
             [status, review_note || null, reviewed_by || 'admin', req.params.id]
         );
         if (!rows.length) return res.status(404).json({ error: 'Not found' });
-        res.json({ success: true, data: rows[0] });
+        const pending = rows[0];
+
+        if (status === 'approved' && pending) {
+            try {
+                const title = `${pending.bedrooms ? pending.bedrooms + ' Bed ' : ''}${pending.property_type || 'Property'} for ${pending.intent === 'sell' ? 'Sale' : 'Rent'}`;
+                const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-') + '-' + Date.now().toString(36);
+                const coverImage = Array.isArray(pending.photos) && pending.photos.length > 0 ? pending.photos[0] : null;
+                
+                await pool.query(
+                    `INSERT INTO properties (
+                        title, slug, description, price, property_type, intent, listing_type,
+                        bedrooms, bathrooms, location, address, city, neighborhood,
+                        status, verification_status, cover_image_url,
+                        title_type, created_at, updated_at
+                    ) VALUES (
+                        $1, $2, $3, $4, $5, $6, $7,
+                        $8, $9, $10, $11, $12, $13,
+                        'published', 'verified', $14,
+                        $15, NOW(), NOW()
+                    ) ON CONFLICT DO NOTHING`,
+                    [
+                        title, 
+                        slug, 
+                        pending.description || '', 
+                        pending.price || 0, 
+                        pending.property_type || 'other', 
+                        pending.intent || 'sell', 
+                        pending.intent === 'rent' ? 'rent' : 'sale',
+                        pending.bedrooms || null, 
+                        pending.bathrooms || null, 
+                        pending.location || '', 
+                        pending.location || '', 
+                        'Abuja', 
+                        pending.location || '',
+                        coverImage, 
+                        pending.title_type || ''
+                    ]
+                );
+            } catch (insertErr) {
+                console.error('[pending-listings] Error auto-creating property:', insertErr.message);
+                // We don't fail the request, just log it, or you might prefer to fail it:
+                // return res.status(500).json({ error: 'Failed to create live property: ' + insertErr.message });
+            }
+        }
+
+        res.json({ success: true, data: pending });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
