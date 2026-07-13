@@ -529,7 +529,7 @@ router.post('/listings/bulk-upload', verifyAgencyToken, csvUpload.single('file')
 
             res.json({
                 success: true,
-                message: \`Successfully queued \${successCount} properties for review.\`,
+                message: `Successfully queued ${successCount} properties for review.`,
                 errors
             });
         });
