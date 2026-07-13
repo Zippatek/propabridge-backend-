@@ -7,7 +7,7 @@ This monorepo contains the backend services for PropaBridge.
 - `api-gateway/`: Node.js + Express (API Gateway, Auth, Database Orchestration)
 - `fraud-service/`: Python + FastAPI (Fraud & Verification Service)
 - `docs/`: Documentation and architecture diagrams
-- `database/`: SQL migrations and schema definitions
+- `database/`: SQL migrations and schema definitions.
 
 ## Prerequisites
 
