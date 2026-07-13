@@ -49,7 +49,7 @@ python app/main.py
 
 ## Database Schema
 
-### PostgreSQL (Cloud SQL)
+### PostgreSQL (Cloud SQL). 
 - `Users`: Central user management
 - `Listings`: Property listings
 - `Leads`: Inquiry tracking
