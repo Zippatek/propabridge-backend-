@@ -220,9 +220,9 @@ router.patch('/:id', requireAdmin, async (req, res) => {
                     for (let i = 0; i < pending.photos.length; i++) {
                         const photoUrl = pending.photos[i];
                         await pool.query(
-                            `INSERT INTO property_media (property_id, url, is_cover, type, created_at)
+                            `INSERT INTO property_media (property_id, url, position, type, created_at)
                              VALUES ($1, $2, $3, 'image', NOW())`,
-                            [newPropertyId, photoUrl, i === 0]
+                            [newPropertyId, photoUrl, i]
                         );
                     }
                 }
