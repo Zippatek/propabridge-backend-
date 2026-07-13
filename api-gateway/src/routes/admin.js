@@ -462,7 +462,7 @@ router.post('/listings/bulk-upload', verifyAdminRole, upload.single('file'), asy
 
             res.json({
                 success: true,
-                message: \`Successfully queued \${successCount} properties for review.\`,
+                message: `Successfully queued ${successCount} properties for review.`,
                 errors
             });
         });
