@@ -173,7 +173,18 @@ router.patch('/:id', requireAdmin, async (req, res) => {
                 else if (titleTypeStr.includes('customary')) normalizedTitle = 'customary';
                 else if (titleTypeStr.includes('r_of_o') || titleTypeStr.includes('right of')) normalizedTitle = 'r_of_o';
                 
-                await pool.query(
+                let normalizedPropertyType = 'house';
+                let rawPropType = (pending.property_type || '').toLowerCase();
+                if (rawPropType.includes('apartment') || rawPropType.includes('flat')) normalizedPropertyType = 'apartment';
+                else if (rawPropType.includes('duplex')) normalizedPropertyType = 'duplex';
+                else if (rawPropType.includes('bungalow')) normalizedPropertyType = 'bungalow';
+                else if (rawPropType.includes('land') || rawPropType.includes('plot')) normalizedPropertyType = 'land';
+                else if (rawPropType.includes('commercial') || rawPropType.includes('office') || rawPropType.includes('shop')) normalizedPropertyType = 'commercial';
+                else if (rawPropType.includes('villa')) normalizedPropertyType = 'villa';
+                else if (rawPropType.includes('penthouse')) normalizedPropertyType = 'penthouse';
+                else if (rawPropType.includes('house') || rawPropType.includes('detached') || rawPropType.includes('terrace')) normalizedPropertyType = 'house';
+
+                const { rows } = await pool.query(
                     `INSERT INTO properties (
                         title, slug, description, price, property_type, intent, listing_type,
                         bedrooms, bathrooms, location, address, city, neighborhood,
@@ -184,13 +195,13 @@ router.patch('/:id', requireAdmin, async (req, res) => {
                         $8, $9, $10, $11, $12, $13,
                         'published', 'verified', $14,
                         $15, NOW(), NOW()
-                    ) ON CONFLICT DO NOTHING`,
+                    ) ON CONFLICT DO NOTHING RETURNING id`,
                     [
                         title, 
                         slug, 
                         pending.description || '', 
                         (pending.price || 0).toString(), 
-                        pending.property_type || 'other', 
+                        normalizedPropertyType, 
                         pending.intent || 'sell', 
                         pending.intent === 'rent' ? 'rent' : 'sale',
                         pending.bedrooms ? pending.bedrooms.toString() : null, 
@@ -203,6 +214,18 @@ router.patch('/:id', requireAdmin, async (req, res) => {
                         normalizedTitle
                     ]
                 );
+                
+                if (rows.length > 0 && Array.isArray(pending.photos) && pending.photos.length > 0) {
+                    const newPropertyId = rows[0].id;
+                    for (let i = 0; i < pending.photos.length; i++) {
+                        const photoUrl = pending.photos[i];
+                        await pool.query(
+                            `INSERT INTO property_media (property_id, url, is_cover, type, created_at)
+                             VALUES ($1, $2, $3, 'image', NOW())`,
+                            [newPropertyId, photoUrl, i === 0]
+                        );
+                    }
+                }
             } catch (insertErr) {
                 console.error('[pending-listings] Error auto-creating property:', insertErr);
                 // Return immediately so the admin UI shows an error!
