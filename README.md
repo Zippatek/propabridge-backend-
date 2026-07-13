@@ -1,4 +1,4 @@
-# PropaBridge Backend Monorepo
+# PropaBridge Backend Monorepo.
 
 This monorepo contains the backend services for PropaBridge.
 
