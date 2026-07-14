@@ -403,7 +403,14 @@ function coalesceStr(...vals) {
 
 function parsePriceNg(price) {
     if (price == null) return null;
-    const n = Number(String(price).replace(/[^0-9.]/g, ''));
+    let n;
+    if (typeof price === 'number') {
+        n = price;
+    } else {
+        const match = String(price).match(/(?:₦|NGN\s*)?(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)/i);
+        if (!match) return null;
+        n = Number(match[1].replace(/,/g, ''));
+    }
     return Number.isFinite(n) ? n : null;
 }
 

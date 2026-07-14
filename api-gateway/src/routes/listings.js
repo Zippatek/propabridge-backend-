@@ -77,7 +77,15 @@ function formatListingInsertError(err) {
 }
 
 function formatNairaAmount(amount) {
-    const n = typeof amount === 'number' ? amount : parseFloat(String(amount).replace(/[^\d.-]/g, ''));
+    if (amount == null) return null;
+    let n;
+    if (typeof amount === 'number') {
+        n = amount;
+    } else {
+        const match = String(amount).match(/(?:₦|NGN\s*)?(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)/i);
+        if (!match) return null;
+        n = parseFloat(match[1].replace(/,/g, ''));
+    }
     if (!Number.isFinite(n) || n <= 0) return null;
     return `₦${n.toLocaleString('en-NG', { maximumFractionDigits: 0 })}`;
 }
