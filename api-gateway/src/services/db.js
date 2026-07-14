@@ -493,12 +493,18 @@ async function updateLead(leadId, updates) {
 // PROPERTIES (Transitional: read from 'properties' table)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** Helper to format price for frontend */
 function formatNaira(amount) {
     if (!amount) return "Price TBC";
     try {
-        const n = typeof amount === 'number' ? amount : parseFloat(amount.replace(/[^\d.-]/g, ''));
-        return `₦${n.toLocaleString('en-NG')}`;
+        let n;
+        if (typeof amount === 'number') {
+            n = amount;
+        } else {
+            const match = String(amount).match(/(?:₦|NGN\s*)?(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)/i);
+            if (!match) return amount;
+            n = parseFloat(match[1].replace(/,/g, ''));
+        }
+        return Number.isFinite(n) ? `₦${n.toLocaleString('en-NG')}` : amount;
     } catch (e) {
         return amount;
     }
