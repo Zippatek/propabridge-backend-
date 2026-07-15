@@ -563,7 +563,9 @@ router.get('/verifications', verifyAdminRole, async (req, res) => {
                 COUNT(vf.id) FILTER (WHERE vf.state = 'open' AND vf.severity = 'flag')  AS open_flags
              FROM properties l
              LEFT JOIN agencies a ON a.id::text = l.agency_id::text
-             LEFT JOIN listing_verifications lv ON lv.listing_id::text = l.id::text
+             LEFT JOIN listing_verifications lv
+               ON lv.listing_id::text = l.id::text
+               OR (l.property_id IS NOT NULL AND lv.listing_id::text = l.property_id)
              LEFT JOIN verification_findings vf ON vf.verification_id::text = lv.id::text
              WHERE l.verification_status = ANY($1::varchar[])
              GROUP BY l.id, a.name, lv.id
@@ -592,7 +594,16 @@ router.get('/verifications/:listingId', verifyAdminRole, async (req, res) => {
         if (lrows.length === 0) return res.status(404).json({ error: 'Property not found' });
 
         const { rows: vrows } = await pool.query(
-            `SELECT * FROM listing_verifications WHERE listing_id::text = $1`,
+            `SELECT lv.*
+             FROM listing_verifications lv
+             WHERE lv.listing_id::text = $1
+                OR lv.listing_id::text = (
+                     SELECT property_id FROM properties
+                     WHERE id::text = $1 AND property_id IS NOT NULL
+                     LIMIT 1
+                   )
+             ORDER BY lv.updated_at DESC NULLS LAST
+             LIMIT 1`,
             [listingId]
         );
         const verificationRow = vrows[0] || null;
@@ -778,24 +789,29 @@ router.post('/verifications/:listingId/decision', verifyAdminRole, async (req, r
                 [reviewer_user_id || null, verificationId]
             );
 
-            // Promote to structured property_id PB-string on verification if not already present
-            const { rows: propData } = await client.query(
-                `SELECT property_id, city, location FROM properties WHERE id::text = $1`,
-                [listingId]
-            );
-            if (propData.length > 0 && !propData[0].property_id) {
-                const cityCode = getCityCode(propData[0].city || propData[0].location || '');
-                const generatedId = await generatePropertyId(cityCode || 'UNK');
-                
-                await client.query(
-                    `UPDATE properties SET property_id = $1, updated_at = NOW() WHERE id::text = $2`,
-                    [generatedId, listingId]
+            // Promote to structured property_id PB-string on verification if not already present.
+            // Never fail the verify decision if ID generation errors — visibility flip is the priority.
+            try {
+                const { rows: propData } = await client.query(
+                    `SELECT property_id, city, location FROM properties WHERE id::text = $1`,
+                    [listingId]
                 );
-                
-                await client.query(
-                    `UPDATE listing_verifications SET listing_id = $1, updated_at = NOW() WHERE listing_id::text = $2`,
-                    [generatedId, listingId]
-                );
+                if (propData.length > 0 && !propData[0].property_id) {
+                    const cityCode = getCityCode(propData[0].city || propData[0].location || '') || 'ABJ';
+                    const generatedId = await generatePropertyId(cityCode);
+
+                    await client.query(
+                        `UPDATE properties SET property_id = $1, updated_at = NOW() WHERE id::text = $2`,
+                        [generatedId, listingId]
+                    );
+
+                    await client.query(
+                        `UPDATE listing_verifications SET listing_id = $1, updated_at = NOW() WHERE listing_id::text = $2`,
+                        [generatedId, listingId]
+                    );
+                }
+            } catch (idErr) {
+                console.error('[POST /admin/verifications/:id/decision] property_id promote skipped:', idErr.message);
             }
         } else if (decision === 'rejected') {
             await client.query(

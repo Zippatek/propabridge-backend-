@@ -272,6 +272,8 @@ router.get('/', async (req, res) => {
             max_price,
             featured: featured === 'true' || featured === '1',
             limit: parseInt(limit) || 50,
+            // Public marketplace + WhatsApp concierge only surface verified listings.
+            verifiedOnly: true,
         };
         const listings = await getProperties(filters);
         
