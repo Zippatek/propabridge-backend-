@@ -824,6 +824,9 @@ router.post('/verifications/:listingId/decision', verifyAdminRole, async (req, r
         // Verifying a listing also takes it live: flip status 'pending' → 'active'
         // so it stops showing as pending in the agency view. Other decisions leave
         // the lifecycle status untouched.
+        // NOTE: do not RETURNING owner_id — production `properties` has no owner_id
+        // column (ownership is agency_id). Referencing it aborts verify with:
+        //   column "owner_id" does not exist
         const nextStatus = decision === 'verified' ? 'active' : null;
         const { rows: lrows } = await client.query(
             `UPDATE properties
@@ -831,65 +834,12 @@ router.post('/verifications/:listingId/decision', verifyAdminRole, async (req, r
                  status = COALESCE($2, status),
                  updated_at = NOW()
              WHERE id::text = $3
-             RETURNING id, title, status, verification_status, property_id, agency_id, owner_id`,
+             RETURNING id, title, status, verification_status, property_id, agency_id`,
             [decision, nextStatus, listingId]
         );
 
-        if (decision === 'verified' && lrows.length > 0 && !lrows[0].agency_id && lrows[0].owner_id) {
-            // Auto-create agency for WhatsApp/Public submitters
-            const { rows: users } = await client.query(`SELECT id, name, phone, email FROM users WHERE id = $1`, [lrows[0].owner_id]);
-            if (users.length > 0) {
-                const user = users[0];
-                const phone = user.phone || '';
-                const baseEmail = user.email || (phone ? `whatsapp_${phone.replace('+', '')}@propabridge.local` : `user_${user.id.substring(0,8)}@propabridge.local`);
-                
-                const { rows: existingAgency } = await client.query(`SELECT id FROM agencies WHERE email = $1`, [baseEmail]);
-                let agencyId;
-                
-                if (existingAgency.length > 0) {
-                    agencyId = existingAgency[0].id;
-                } else {
-                    const crypto = require('crypto');
-                    const bcrypt = require('bcryptjs');
-                    const tempPassword = crypto.randomBytes(4).toString('hex');
-                    const hash = await bcrypt.hash(tempPassword, 10);
-                    
-                    const { rows: newAgency } = await client.query(
-                        `INSERT INTO agencies (name, email, phone, password_hash, status)
-                         VALUES ($1, $2, $3, $4, 'active') RETURNING id`,
-                        [user.name || 'WhatsApp Partner', baseEmail, phone, hash]
-                    );
-                    agencyId = newAgency[0].id;
-                    
-                    if (phone) {
-                        try {
-                            const axios = require('axios');
-                            const twilioSid = process.env.TWILIO_ACCOUNT_SID;
-                            const twilioToken = process.env.TWILIO_AUTH_TOKEN;
-                            const twilioFrom = process.env.TWILIO_WHATSAPP_FROM || 'whatsapp:+14155238886';
-                            const formattedPhone = phone.startsWith('whatsapp:') ? phone : `whatsapp:${phone.startsWith('+') ? phone : '+234' + phone.replace(/^0/, '')}`;
-                            
-                            const msgBody = `Congratulations! Your property "${lrows[0].title}" has been approved and is now live! 🏠\n\nWe've created a Partner Agency account for you to manage your listings. You can log in at https://app.propabridge.com/agency/login\n\nEmail: ${baseEmail}\nPassword: ${tempPassword}\n\nPlease log in and change your password!`;
-                            
-                            const qs = require('querystring');
-                            await axios.post(
-                                `https://api.twilio.com/2010-04-01/Accounts/${twilioSid}/Messages.json`,
-                                qs.stringify({ To: formattedPhone, From: twilioFrom, Body: msgBody }),
-                                {
-                                    auth: { username: twilioSid, password: twilioToken },
-                                    headers: { 'Content-Type': 'application/x-www-form-urlencoded' }
-                                }
-                            );
-                        } catch (err) {
-                            console.error('[Admin Verification] Failed to send Twilio onboarding message:', err.message);
-                        }
-                    }
-                }
-                
-                await client.query(`UPDATE properties SET agency_id = $1 WHERE id = $2`, [agencyId, lrows[0].id]);
-                lrows[0].agency_id = agencyId;
-            }
-        }
+        // Legacy auto-agency-from-owner path removed: properties.owner_id does not
+        // exist in production. Agency ownership is set at listing create/edit time.
 
         const trust = await verification.computeTrustScore(client, verificationId);
 
