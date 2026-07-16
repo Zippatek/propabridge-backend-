@@ -75,6 +75,7 @@ async function insertVerification(client, listingId, fields) {
 // Each check returns null or { code, severity, section, message, payload }.
 
 async function checkTitleEvidence(client, v) {
+    if (v.intent === 'for_rent') return null;
     if (!v.title_file_no) {
         return {
             code: 'missing_title_file_no',
@@ -93,6 +94,7 @@ async function checkTitleEvidence(client, v) {
 }
 
 async function checkTitleHolderMatchesSeller(client, v) {
+    if (v.intent === 'for_rent') return null;
     if (!v.title_holder_name || !v.selling_entity_legal_name) return null;
     const a = v.title_holder_name.trim().toLowerCase();
     const b = v.selling_entity_legal_name.trim().toLowerCase();
@@ -181,18 +183,18 @@ async function checkNeighborhoodCatalog(client, v) {
 async function checkPricePerSqmOutlier(client, v) {
     const price = Number(v.asking_price_ngn);
     const built = Number(v.built_up_area_sqm) || Number(v.declared_plot_size_sqm);
-    if (!price || !built || !v.city || !v.property_type) return null;
+    if (!price || !built || !v.city || !v.property_type || !v.intent) return null;
     const target = price / built;
     const { rows } = await client.query(
         `SELECT asking_price_ngn, COALESCE(built_up_area_sqm, declared_plot_size_sqm) AS sqm
          FROM listing_verifications
-         WHERE city = $1 AND property_type = $2
+         WHERE city = $1 AND property_type = $2 AND intent = $3
            AND asking_price_ngn IS NOT NULL
            AND COALESCE(built_up_area_sqm, declared_plot_size_sqm) > 0
-           AND id <> $3
+           AND id <> $4
          ORDER BY created_at DESC
          LIMIT 50`,
-        [v.city, v.property_type, v.id]
+        [v.city, v.property_type, v.intent, v.id]
     );
     if (rows.length < 5) return null;  // not enough signal
     const ratios = rows.map((r) => Number(r.asking_price_ngn) / Number(r.sqm)).sort((a, b) => a - b);
