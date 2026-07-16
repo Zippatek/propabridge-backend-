@@ -442,6 +442,23 @@ router.patch('/listings/:id', verifyAdminRole, async (req, res) => {
     values.push(req.params.id);
 
     try {
+        // Capture snapshot before admin edit for diff view
+        try {
+            const { rows: snapshotRows } = await pool.query(
+                `SELECT * FROM properties WHERE id::text = $1`, [req.params.id]
+            );
+            if (snapshotRows.length > 0) {
+                const changedFields = Object.keys(req.body).filter(k => req.body[k] !== undefined && allowed.includes(k));
+                await pool.query(
+                    `INSERT INTO listing_history (listing_id, edit_source, snapshot, changed_fields)
+                     VALUES ($1, 'admin', $2, $3)`,
+                    [req.params.id, JSON.stringify(snapshotRows[0]), changedFields]
+                );
+            }
+        } catch (histErr) {
+            console.error('[admin PATCH] listing_history capture failed (non-fatal):', histErr.message);
+        }
+
         const { rows } = await pool.query(
             `UPDATE properties SET ${sets.join(', ')}
              WHERE id::text = $${i}
@@ -1726,6 +1743,85 @@ Return ONLY valid JSON in this exact shape — all counts refer to ONLY what's i
         });
     } catch (err) {
         console.error('[manual-satellite-analysis]', err.message);
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Listing history — snapshots before material edits for admin diff view
+// ─────────────────────────────────────────────────────────────────────────────
+router.get('/listings/:id/history', verifyAdminRole, async (req, res) => {
+    try {
+        const limit = Math.min(parseInt(req.query.limit) || 10, 50);
+        const { rows } = await pool.query(
+            `SELECT id, listing_id, agency_id::text AS agency_id, edited_by_user::text AS edited_by_user,
+                    edit_source, snapshot, changed_fields, created_at
+             FROM listing_history
+             WHERE listing_id::text = $1
+             ORDER BY created_at DESC
+             LIMIT $2`,
+            [req.params.id, limit]
+        );
+        res.json(rows);
+    } catch (err) {
+        // Table might not exist yet
+        if (err.code === '42P01') return res.json([]);
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// Diff between two snapshots, or between a snapshot and the current listing
+router.get('/listings/:id/diff', verifyAdminRole, async (req, res) => {
+    try {
+        const { history_id, compare_to } = req.query; // history_id = the older snapshot; compare_to = 'current' or another history_id
+        if (!history_id) return res.status(400).json({ error: 'history_id query param required' });
+
+        const { rows: histRows } = await pool.query(
+            `SELECT snapshot, changed_fields, created_at FROM listing_history WHERE id = $1 AND listing_id::text = $2`,
+            [history_id, req.params.id]
+        );
+        if (histRows.length === 0) return res.status(404).json({ error: 'History entry not found' });
+
+        const oldSnap = histRows[0].snapshot;
+        const oldChangedFields = histRows[0].changed_fields;
+
+        let newSnap;
+        if (!compare_to || compare_to === 'current') {
+            const { rows: curRows } = await pool.query(
+                `SELECT * FROM properties WHERE id::text = $1`, [req.params.id]
+            );
+            if (curRows.length === 0) return res.status(404).json({ error: 'Listing not found' });
+            newSnap = curRows[0];
+        } else {
+            const { rows: otherRows } = await pool.query(
+                `SELECT snapshot FROM listing_history WHERE id = $1 AND listing_id::text = $2`,
+                [compare_to, req.params.id]
+            );
+            if (otherRows.length === 0) return res.status(404).json({ error: 'Comparison history entry not found' });
+            newSnap = otherRows[0].snapshot;
+        }
+
+        // Build diff: only fields that actually changed
+        const diff = [];
+        const allKeys = new Set([...Object.keys(oldSnap), ...Object.keys(newSnap)]);
+        const skip = new Set(['updated_at', 'created_at', 'id']);
+        for (const key of allKeys) {
+            if (skip.has(key)) continue;
+            const oldVal = oldSnap[key];
+            const newVal = newSnap[key];
+            if (JSON.stringify(oldVal) !== JSON.stringify(newVal)) {
+                diff.push({ field: key, from: oldVal, to: newVal });
+            }
+        }
+
+        res.json({
+            history_id,
+            snapshot_created_at: histRows[0].created_at,
+            changed_fields: oldChangedFields,
+            diff,
+            snapshot: oldSnap,
+        });
+    } catch (err) {
         res.status(500).json({ error: err.message });
     }
 });

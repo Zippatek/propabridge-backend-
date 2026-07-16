@@ -592,6 +592,7 @@ const COSMETIC_FIELDS = new Set(['description', 'images', 'amenities', 'status']
 const MATERIAL_LISTING_KEYS = [
     'title', 'price', 'location', 'address_line', 'bedrooms', 'bathrooms',
     'neighborhood', 'neighbourhood', 'city', 'type', 'listing_type', 'property_type',
+    'intent', 'size_sqm', 'year_built', 'polygon_geojson',
 ];
 const VERIFICATION_FIELDS = [
     'address_line', 'city', 'lga_or_area_council', 'cadastral_zone', 'plot_number',
@@ -693,6 +694,26 @@ router.patch('/listings/:id', verifyAgencyToken, async (req, res) => {
 
         if (isMaterialEdit) {
             sets.push(`verification_status = 'submitted'`);
+        }
+
+        // Capture snapshot before material edit for admin diff view
+        if (isMaterialEdit && sets.length > 0) {
+            try {
+                const { rows: snapshotRows } = await client.query(
+                    `SELECT * FROM properties WHERE id::text = $1`, [req.params.id]
+                );
+                if (snapshotRows.length > 0) {
+                    const changedFields = Object.keys(b).filter(k => b[k] !== undefined);
+                    await client.query(
+                        `INSERT INTO listing_history (listing_id, agency_id, edit_source, snapshot, changed_fields)
+                         VALUES ($1, $2, 'agency', $3, $4)`,
+                        [req.params.id, req.agency.agency_id, JSON.stringify(snapshotRows[0]), changedFields]
+                    );
+                }
+            } catch (histErr) {
+                // Non-fatal — don't block the edit if history capture fails
+                console.error('[agency PATCH] listing_history capture failed (non-fatal):', histErr.message);
+            }
         }
 
         if (sets.length > 0) {
