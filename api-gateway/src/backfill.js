@@ -30,16 +30,16 @@ async function backfill() {
                 
                 const result = await pool.query(
                     `INSERT INTO properties (
-                        title, slug, description, price, property_type, intent, listing_type,
-                        bedrooms, bathrooms, location, address, city, neighborhood,
-                        status, verification_status, cover_image_url,
-                        title_type, created_at, updated_at
-                    ) VALUES (
-                        $1, $2, $3, $4, $5, $6, $7,
-                        $8, $9, $10, $11, $12, $13,
-                        'published', 'verified', $14,
-                        $15, NOW(), NOW()
-                    ) ON CONFLICT DO NOTHING RETURNING id`,
+                         title, slug, description, price, property_type, intent, listing_type,
+                         bedrooms, bathrooms, location, address, city, neighborhood,
+                         status, verification_status, cover_image_url,
+                         title_type, created_at, updated_at
+                     ) VALUES (
+                         $1, $2, $3, $4, $5, $6, $7,
+                         $8, $9, $10, $11, $12, $13,
+                         'published', 'verified', $14,
+                         $15, NOW(), NOW()
+                     ) ON CONFLICT DO NOTHING RETURNING id`,
                     [
                         title, 
                         slug, 

@@ -184,7 +184,7 @@ router.patch('/:id', requireAdmin, async (req, res) => {
                 else if (rawPropType.includes('penthouse')) normalizedPropertyType = 'penthouse';
                 else if (rawPropType.includes('house') || rawPropType.includes('detached') || rawPropType.includes('terrace')) normalizedPropertyType = 'house';
 
-                const { rows } = await pool.query(
+                const { rows: propRows } = await pool.query(
                     `INSERT INTO properties (
                         title, slug, description, price, property_type, intent, listing_type,
                         bedrooms, bathrooms, location, address, city, neighborhood,
@@ -215,8 +215,8 @@ router.patch('/:id', requireAdmin, async (req, res) => {
                     ]
                 );
                 
-                if (rows.length > 0 && Array.isArray(pending.photos) && pending.photos.length > 0) {
-                    const newPropertyId = rows[0].id;
+                if (propRows.length > 0 && Array.isArray(pending.photos) && pending.photos.length > 0) {
+                    const newPropertyId = propRows[0].id;
                     for (let i = 0; i < pending.photos.length; i++) {
                         const photoUrl = pending.photos[i];
                         await pool.query(
