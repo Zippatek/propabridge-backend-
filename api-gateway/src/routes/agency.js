@@ -353,6 +353,7 @@ router.get('/overview', verifyAgencyToken, async (req, res) => {
                  AND EXTRACT(YEAR FROM COALESCE(paid_at, closing_date)) = EXTRACT(YEAR FROM NOW())`,
                 [aid]
             ),
+            pool.query(`SELECT COALESCE(SUM(COALESCE(views,0)),0) AS s FROM properties WHERE agency_id = $1`, [aid]),
         ];
 
         return Promise.all(queries);
@@ -373,6 +374,7 @@ router.get('/overview', verifyAgencyToken, async (req, res) => {
             leadsTotal, leadsNew,
             apptsUpcoming, apptsCompleted,
             commPending, commPaid,
+            viewsTotal,
         ] = results;
 
         res.json({
@@ -384,6 +386,7 @@ router.get('/overview', verifyAgencyToken, async (req, res) => {
             inspections_completed:  Number(apptsCompleted.rows[0].count),
             commission_pending_ngn: Number(commPending.rows[0].s),
             commission_paid_ngn:    Number(commPaid.rows[0].s),
+            views_total:            Number(viewsTotal.rows[0].s),
         });
     } catch (err) {
         res.status(500).json({ error: err.message });

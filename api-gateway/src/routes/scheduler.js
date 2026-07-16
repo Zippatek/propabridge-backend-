@@ -5,7 +5,7 @@
 
 const router = require('express').Router();
 const { createViewingEvent, cancelViewingEvent, getAvailableSlots } = require('../services/calendar');
-const { saveAppointment, getAppointmentById, getAppointments, updateAppointment, getProperty, checkAppointmentConflict } = require('../services/db');
+const { saveAppointment, getAppointmentById, getAppointments, updateAppointment, getProperty, checkAppointmentConflict, saveLead, resolveAgencyForProperty } = require('../services/db');
 const { sendWhatsApp, templates } = require('../services/twilio');
 
 /**
@@ -82,8 +82,9 @@ router.post('/book', async (req, res) => {
         }
 
 
+        const propId = property.property_id || property.id;
         const appt = await saveAppointment({
-            property_id: property.property_id || property.id,
+            property_id: propId,
             lead_name, lead_phone, lead_email: lead_email || null,
             property_title: property.title || 'Property Viewing',
             property_address: property.location || property.address || 'Address on file',
@@ -93,6 +94,28 @@ router.post('/book', async (req, res) => {
             calendar_event_id: calendarEvent?.event_id || null,
             calendar_link: calendarEvent?.event_link || null,
         });
+
+        // Also create a lead record so it shows on the agency's leads page
+        try {
+            const { v4: uuidv4 } = require('uuid');
+            const agencyId = await resolveAgencyForProperty(propId);
+            await saveLead({
+                id: `lead_${uuidv4().slice(0, 8)}`,
+                name: lead_name,
+                phone: lead_phone,
+                email: lead_email || null,
+                status: 'new',
+                source: 'scheduler',
+                intent: 'viewing',
+                property_id: propId,
+                property_interest: propId ? [propId] : [],
+                agency_id: agencyId,
+                session_id: session_id || null,
+            });
+        } catch (leadErr) {
+            // Non-critical — appointment is already saved
+            console.warn('[scheduler/book] lead capture failed (non-fatal):', leadErr.message);
+        }
 
         let whatsappSent = false;
         let whatsappError = null;
