@@ -471,10 +471,35 @@ router.post('/listings', verifyAgencyToken, async (req, res) => {
         const { rows: listingRows } = await client.query(
             `INSERT INTO properties (
                 agency_id, title, listing_type, property_type, price, address, neighborhood, city,
-                bedrooms, bathrooms, overview, amenities,
+                bedrooms, bathrooms, size_sqm, overview, amenities,
+                latitude, longitude, year_built, condition, floors,
+                video_url, virtual_tour_url,
+                plan_url, plan_file_name, title_documents,
+                intent, payment_plan, currency,
+                cadastral_zone, plot_number, polygon_geojson,
+                title_type, title_file_no, title_holder_name, title_issued_date, title_issuing_authority,
+                built_up_area_sqm, declared_plot_size_sqm,
+                construction_status,
+                selling_entity_type, selling_entity_legal_name, cac_rc_number,
+                power_supply, water_supply, sewage, road_access,
+                is_estate_unit, estate_name,
                 status, verification_status, created_at, updated_at
-             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'pending','submitted',NOW(),NOW())
-             RETURNING *`,
+             ) VALUES (
+                $1,$2,$3,$4,$5,$6,$7,$8,
+                $9,$10,$11,$12,$13,
+                $14,$15,$16,$17,$18,
+                $19,$20,
+                $21,$22,$23::text[],
+                $24,$25,'NGN',
+                $26,$27,$28,
+                $29,$30,$31,$32,$33,
+                $34,$35,
+                $36,
+                $37,$38,$39,
+                $40,$41,$42,$43,
+                $44,$45,
+                'pending','submitted',NOW(),NOW()
+             ) RETURNING *`,
             [
                 req.agency.agency_id,
                 b.title || null,
@@ -486,8 +511,41 @@ router.post('/listings', verifyAgencyToken, async (req, res) => {
                 b.city || null,
                 b.bedrooms != null ? String(b.bedrooms) : null,
                 b.bathrooms != null ? String(b.bathrooms) : null,
+                b.size_sqm != null ? String(b.size_sqm) : null,
                 b.description || null,
                 JSON.stringify(b.amenities || []),
+                b.latitude != null ? Number(b.latitude) : null,
+                b.longitude != null ? Number(b.longitude) : null,
+                b.year_built != null ? Number(b.year_built) : null,
+                b.condition || null,
+                b.floors != null ? String(b.floors) : null,
+                b.video_url || null,
+                b.virtual_tour_url || null,
+                b.plan_url || null,
+                b.plan_file_name || null,
+                Array.isArray(b.title_documents) ? b.title_documents : [],
+                b.intent || null,
+                b.payment_plan || null,
+                b.cadastral_zone || null,
+                b.plot_number || null,
+                b.polygon_geojson || null,
+                b.title_type || null,
+                b.title_file_no || null,
+                b.title_holder_name || null,
+                b.title_issued_date || null,
+                b.title_issuing_authority || null,
+                b.built_up_area_sqm != null ? Number(b.built_up_area_sqm) : null,
+                b.declared_plot_size_sqm != null ? Number(b.declared_plot_size_sqm) : null,
+                b.construction_status || null,
+                b.selling_entity_type || null,
+                b.selling_entity_legal_name || null,
+                b.cac_rc_number || null,
+                b.power_supply || null,
+                b.water_supply || null,
+                b.sewage || null,
+                b.road_access || null,
+                b.is_estate_unit || false,
+                b.estate_name || null,
             ]
         );
         const listing = listingRows[0];
@@ -540,7 +598,7 @@ const VERIFICATION_FIELDS = [
     'title_type', 'title_file_no', 'title_holder_name', 'title_issued_date',
     'title_issuing_authority',
     'property_type', 'bedrooms', 'bathrooms', 'declared_plot_size_sqm',
-    'built_up_area_sqm', 'construction_status',
+    'built_up_area_sqm', 'construction_status', 'condition',
     'asking_price_ngn', 'currency', 'payment_plan',
     'selling_entity_type', 'selling_entity_legal_name', 'cac_rc_number',
     'power_supply', 'water_supply', 'sewage', 'road_access',
@@ -582,6 +640,7 @@ router.patch('/listings/:id', verifyAgencyToken, async (req, res) => {
         if (b.status !== undefined) push('status', b.status);
         if (b.bedrooms !== undefined) push('bedrooms', b.bedrooms);
         if (b.bathrooms !== undefined) push('bathrooms', b.bathrooms);
+        if (b.size_sqm !== undefined) push('size_sqm', b.size_sqm != null ? String(b.size_sqm) : null);
         if (b.neighborhood !== undefined) push('neighborhood', b.neighborhood);
         if (b.neighbourhood !== undefined) push('neighborhood', b.neighbourhood);
         if (b.city !== undefined) push('city', b.city);
@@ -589,6 +648,41 @@ router.patch('/listings/:id', verifyAgencyToken, async (req, res) => {
         if (b.listing_type !== undefined) push('listing_type', normalizeListingType(b.listing_type));
         if (b.property_type !== undefined) push('property_type', normalizePropertyType(b.property_type));
         if (b.amenities !== undefined) push('amenities', JSON.stringify(b.amenities));
+        if (b.latitude !== undefined) push('latitude', b.latitude != null ? Number(b.latitude) : null);
+        if (b.longitude !== undefined) push('longitude', b.longitude != null ? Number(b.longitude) : null);
+        if (b.year_built !== undefined) push('year_built', b.year_built != null ? Number(b.year_built) : null);
+        if (b.condition !== undefined) push('condition', b.condition || null);
+        if (b.floors !== undefined) push('floors', b.floors != null ? String(b.floors) : null);
+        if (b.video_url !== undefined) push('video_url', b.video_url || null);
+        if (b.virtual_tour_url !== undefined) push('virtual_tour_url', b.virtual_tour_url || null);
+        if (b.plan_url !== undefined) push('plan_url', b.plan_url || null);
+        if (b.plan_file_name !== undefined) push('plan_file_name', b.plan_file_name || null);
+        if (b.title_documents !== undefined) {
+            sets.push(`title_documents = $${idx++}::text[]`);
+            values.push(Array.isArray(b.title_documents) ? b.title_documents : []);
+        }
+        if (b.intent !== undefined) push('intent', b.intent || null);
+        if (b.payment_plan !== undefined) push('payment_plan', b.payment_plan || null);
+        if (b.cadastral_zone !== undefined) push('cadastral_zone', b.cadastral_zone || null);
+        if (b.plot_number !== undefined) push('plot_number', b.plot_number || null);
+        if (b.polygon_geojson !== undefined) push('polygon_geojson', b.polygon_geojson || null);
+        if (b.title_type !== undefined) push('title_type', b.title_type || null);
+        if (b.title_file_no !== undefined) push('title_file_no', b.title_file_no || null);
+        if (b.title_holder_name !== undefined) push('title_holder_name', b.title_holder_name || null);
+        if (b.title_issued_date !== undefined) push('title_issued_date', b.title_issued_date || null);
+        if (b.title_issuing_authority !== undefined) push('title_issuing_authority', b.title_issuing_authority || null);
+        if (b.built_up_area_sqm !== undefined) push('built_up_area_sqm', b.built_up_area_sqm != null ? Number(b.built_up_area_sqm) : null);
+        if (b.declared_plot_size_sqm !== undefined) push('declared_plot_size_sqm', b.declared_plot_size_sqm != null ? Number(b.declared_plot_size_sqm) : null);
+        if (b.construction_status !== undefined) push('construction_status', b.construction_status || null);
+        if (b.selling_entity_type !== undefined) push('selling_entity_type', b.selling_entity_type || null);
+        if (b.selling_entity_legal_name !== undefined) push('selling_entity_legal_name', b.selling_entity_legal_name || null);
+        if (b.cac_rc_number !== undefined) push('cac_rc_number', b.cac_rc_number || null);
+        if (b.power_supply !== undefined) push('power_supply', b.power_supply || null);
+        if (b.water_supply !== undefined) push('water_supply', b.water_supply || null);
+        if (b.sewage !== undefined) push('sewage', b.sewage || null);
+        if (b.road_access !== undefined) push('road_access', b.road_access || null);
+        if (b.is_estate_unit !== undefined) push('is_estate_unit', b.is_estate_unit || false);
+        if (b.estate_name !== undefined) push('estate_name', b.estate_name || null);
 
         // 2. Detect "material" changes — resets verification to submitted.
         const touchedListingMaterial = MATERIAL_LISTING_KEYS.some((k) => b[k] !== undefined);
@@ -765,6 +859,46 @@ router.post('/uploads/listing-image', verifyAgencyToken, uploadLimiter, (req, re
             res.status(201).json({ url, path: objectName });
         } catch (e) {
             console.error('[agency upload]', e.message);
+            const detail = process.env.NODE_ENV === 'production' ? 'Upload failed' : e.message;
+            res.status(500).json({ error: detail });
+        }
+    });
+});
+
+// ── Plan upload (agency-scoped) ─────────────────────────────────────────────
+// Same GCS bucket under agency-plans/{agency_id}/{uuid}.{ext}
+const planUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 20 * 1024 * 1024 },
+    fileFilter: (_req, file, cb) => {
+        if (!/^image\/(jpeg|png|webp|gif)$/.test(file.mimetype) && file.mimetype !== 'application/pdf') {
+            return cb(new Error('Only JPEG, PNG, WebP, GIF images or PDF files are allowed.'));
+        }
+        cb(null, true);
+    },
+});
+
+router.post('/uploads/plan', verifyAgencyToken, uploadLimiter, (req, res) => {
+    planUpload.single('file')(req, res, async (err) => {
+        if (err) return res.status(400).json({ error: err.message });
+        if (!req.file) return res.status(400).json({ error: 'No file uploaded.' });
+
+        try {
+            const ext = (req.file.originalname.split('.').pop() || 'pdf').toLowerCase();
+            const objectName = `agency-plans/${req.agency.agency_id}/${uuidv4()}.${ext}`;
+            const bucket = getGcsBucket();
+            const file = bucket.file(objectName);
+
+            await file.save(req.file.buffer, {
+                metadata: { contentType: req.file.mimetype },
+                resumable: false,
+                public: true,
+            });
+
+            const url = `https://storage.googleapis.com/${GCS_BUCKET}/${objectName}`;
+            res.status(201).json({ url, path: objectName, fileName: req.file.originalname });
+        } catch (e) {
+            console.error('[agency plan upload]', e.message);
             const detail = process.env.NODE_ENV === 'production' ? 'Upload failed' : e.message;
             res.status(500).json({ error: detail });
         }
