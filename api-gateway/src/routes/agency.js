@@ -594,6 +594,123 @@ router.post('/listings', verifyAgencyToken, async (req, res) => {
     }
 });
 
+router.post('/listings/bulk', verifyAgencyToken, async (req, res) => {
+    const { listings } = req.body || {};
+    if (!Array.isArray(listings) || listings.length === 0) {
+        return res.status(400).json({ error: 'listings array is required' });
+    }
+    const maxBulk = 50;
+    if (listings.length > maxBulk) {
+        return res.status(400).json({ error: `Maximum ${maxBulk} listings per bulk upload` });
+    }
+
+    const created = [];
+    const errors = [];
+    const client = await pool.connect();
+    try {
+        for (let i = 0; i < listings.length; i++) {
+            const b = listings[i] || {};
+            try {
+                const { rows: listingRows } = await client.query(
+                    `INSERT INTO properties (
+                        agency_id, title, listing_type, property_type,
+                        price, address_line, neighborhood, city,
+                        bedrooms, bathrooms, size_sqm,
+                        description, amenities,
+                        latitude, longitude,
+                        year_built, condition, floors,
+                        video_url, virtual_tour_url,
+                        plan_url, plan_file_name, title_documents,
+                        intent, payment_plan,
+                        cadastral_zone, plot_number, polygon_geojson,
+                        title_type, title_file_no, title_holder_name, title_issued_date, title_issuing_authority,
+                        built_up_area_sqm, declared_plot_size_sqm,
+                        construction_status,
+                        selling_entity_type, selling_entity_legal_name, cac_rc_number,
+                        power_supply, water_supply, sewage, road_access,
+                        is_estate_unit, estate_name,
+                        status, verification_status, created_at, updated_at
+                     ) VALUES (
+                        $1,$2,$3,$4,$5,$6,$7,$8,
+                        $9,$10,$11,
+                        $12,$13,
+                        $14,$15,
+                        $16,$17,$18,
+                        $19,$20,
+                        $21,$22,$23::text[],
+                        $24,$25,
+                        $26,$27,$28,
+                        $29,$30,$31,$32,$33,
+                        $34,$35,
+                        $36,
+                        $37,$38,$39,
+                        $40,$41,$42,$43,
+                        $44,$45,
+                        'pending','submitted',NOW(),NOW()
+                     ) RETURNING id, title`,
+                    [
+                        req.agency.agency_id,
+                        b.title || null,
+                        normalizeListingType(b.type || b.listing_type || null),
+                        b.property_type || null,
+                        b.price != null ? String(b.price) : null,
+                        b.address_line || b.location || null,
+                        b.neighborhood || null,
+                        b.city || null,
+                        b.bedrooms != null ? String(b.bedrooms) : null,
+                        b.bathrooms != null ? String(b.bathrooms) : null,
+                        b.size != null ? String(b.size) : (b.size_sqm != null ? String(b.size_sqm) : null),
+                        b.description || null,
+                        JSON.stringify(b.amenities || []),
+                        b.latitude != null ? Number(b.latitude) : null,
+                        b.longitude != null ? Number(b.longitude) : null,
+                        b.year_built != null ? Number(b.year_built) : null,
+                        b.condition || null,
+                        b.floors != null ? String(b.floors) : null,
+                        b.video_url || null,
+                        b.virtual_tour_url || null,
+                        b.plan_url || null,
+                        b.plan_file_name || null,
+                        Array.isArray(b.title_documents) ? b.title_documents : [],
+                        b.intent || null,
+                        b.payment_plan || null,
+                        b.cadastral_zone || null,
+                        b.plot_number || null,
+                        b.polygon_geojson || null,
+                        b.title_type || null,
+                        b.title_file_no || null,
+                        b.title_holder_name || null,
+                        b.title_issued_date || null,
+                        b.title_issuing_authority || null,
+                        b.built_up_area_sqm != null ? Number(b.built_up_area_sqm) : null,
+                        b.declared_plot_size_sqm != null ? Number(b.declared_plot_size_sqm) : null,
+                        b.construction_status || null,
+                        b.selling_entity_type || null,
+                        b.selling_entity_legal_name || null,
+                        b.cac_rc_number || null,
+                        b.power_supply || null,
+                        b.water_supply || null,
+                        b.sewage || null,
+                        b.road_access || null,
+                        b.is_estate_unit || false,
+                        b.estate_name || null,
+                    ]
+                );
+                created.push(listingRows[0]);
+            } catch (rowErr) {
+                errors.push({ index: i, title: b.title || `Row ${i + 1}`, error: rowErr.message });
+            }
+        }
+        await client.query('COMMIT');
+        res.status(201).json({ created: created.length, errors, items: created });
+    } catch (err) {
+        await client.query('ROLLBACK');
+        res.status(500).json({ error: err.message });
+    } finally {
+        client.release();
+    }
+});
+
 // PATCH /listings/:id — Edit a listing.
 //
 // The fraud surface: an agency could verify a clean listing then swap its
@@ -659,7 +776,8 @@ router.patch('/listings/:id', verifyAgencyToken, async (req, res) => {
         const addressVal = b.location ?? b.address_line;
         if (addressVal !== undefined) push('address', addressVal);
         if (b.description !== undefined) push('overview', b.description);
-        if (b.status !== undefined) push('status', b.status);
+        // Agencies can only archive their own listings; status=active is admin-only
+        if (b.status !== undefined && b.status === 'archived') push('status', 'archived');
         if (b.bedrooms !== undefined) push('bedrooms', b.bedrooms);
         if (b.bathrooms !== undefined) push('bathrooms', b.bathrooms);
         if (b.size_sqm !== undefined) push('size_sqm', b.size_sqm != null ? String(b.size_sqm) : null);
