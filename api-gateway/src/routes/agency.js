@@ -416,7 +416,7 @@ const AGENCY_LISTING_SELECT = `
     l.power_supply, l.water_supply, l.sewage, l.road_access,
     l.is_estate_unit, l.estate_name,
     l.verification_status, l.featured,
-    l.views, l.favorites AS leads, l.created_at, l.updated_at,
+    l.views, (SELECT COUNT(*)::int FROM leads ll WHERE ll.agency_id = l.agency_id AND (l.details->>'external_property_id' = ANY(SELECT jsonb_array_elements_text(COALESCE(ll.property_interest,'[]'::jsonb))))) AS leads, l.created_at, l.updated_at,
     l.cover_image_url, l.details->'images' AS raw_images,
     (SELECT COUNT(*) FROM verification_findings vf
        JOIN listing_verifications lv ON lv.id = vf.verification_id
