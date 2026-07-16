@@ -257,7 +257,7 @@ router.post('/profile/reset-password', verifyAgencyToken, async (req, res) => {
 
 router.get('/neighborhoods', verifyAgencyToken, async (req, res) => {
     try {
-        const limit = Math.min(parseInt(req.query.limit, 10) || 200, 200);
+        const limit = Math.min(parseInt(req.query.limit, 10) || 1000, 5000);
         const { rows } = await pool.query(
             `SELECT * FROM neighborhoods
              WHERE status = 'verified'
