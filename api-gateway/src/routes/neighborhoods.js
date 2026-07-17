@@ -39,7 +39,7 @@ async function adminStatusCounts() {
 router.get('/', async (req, res) => {
     try {
         const { city, minSafetyScore } = req.query;
-        const limit = Math.min(parseInt(req.query.limit, 10) || 50, 200);
+        const limit = Math.min(parseInt(req.query.limit, 10) || 1000, 5000);
         const where = [];
         const vals = [];
         let i = 1;

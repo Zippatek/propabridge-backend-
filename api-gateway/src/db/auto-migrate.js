@@ -808,6 +808,33 @@ async function ensureListingVerificationPropertyType() {
     }
 }
 
+async function ensureListingHistoryTable() {
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        await client.query(`
+            CREATE TABLE IF NOT EXISTS listing_history (
+                id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                listing_id      INTEGER NOT NULL REFERENCES properties(id) ON DELETE CASCADE,
+                agency_id       UUID,
+                edited_by_user  UUID,
+                edit_source     VARCHAR NOT NULL DEFAULT 'agency',
+                snapshot        JSONB NOT NULL,
+                changed_fields  TEXT[] DEFAULT '{}',
+                created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+        `);
+        await client.query('CREATE INDEX IF NOT EXISTS idx_listing_history_listing_id ON listing_history(listing_id)');
+        await client.query('CREATE INDEX IF NOT EXISTS idx_listing_history_created_at ON listing_history(created_at DESC)');
+        await client.query('COMMIT');
+    } catch (e) {
+        await client.query('ROLLBACK');
+        console.error('[Startup] listing_history table setup skipped (non-fatal):', e.message);
+    } finally {
+        client.release();
+    }
+}
+
 async function ensureListingPublishLog() {
     const client = await pool.connect();
     try {
@@ -846,5 +873,6 @@ module.exports = {
     ensureLandMapInfra,
     ensurePaymentInfra,
     ensurePropertyMediaUrlConstraint,
+    ensureListingHistoryTable,
     ensureListingPublishLog,
 };
