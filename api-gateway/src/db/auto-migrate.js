@@ -335,7 +335,7 @@ async function ensurePropertiesPropertyIdColumn() {
                     WHEN LOWER(COALESCE(city, '')) LIKE '%kano%'          THEN 'KAN'
                     WHEN LOWER(COALESCE(city, '')) LIKE '%port harcourt%' THEN 'PHC'
                     ELSE 'ABJ'
-                END || '-' || LPAD(id::text, 4, '0')
+                END || '-' || LPAD(id::text, GREATEST(4, LENGTH(id::text)), '0')
             WHERE (property_id IS NULL OR property_id = '')
               AND COALESCE(details->>'external_property_id', '') = '';
         `).catch((e) => {
@@ -835,6 +835,29 @@ async function ensureListingHistoryTable() {
     }
 }
 
+async function ensureListingPublishLog() {
+    const client = await pool.connect();
+    try {
+        await client.query(`
+            CREATE TABLE IF NOT EXISTS listing_publish_log (
+                id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                property_id     INTEGER NOT NULL,
+                published_by    VARCHAR,
+                source_env      VARCHAR NOT NULL DEFAULT 'staging',
+                dest_env        VARCHAR NOT NULL DEFAULT 'production',
+                fields_snapshot JSONB,
+                created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+        `).catch(() => {});
+        await client.query(`
+            CREATE INDEX IF NOT EXISTS idx_listing_publish_log_property_id
+                ON listing_publish_log (property_id);
+        `).catch(() => {});
+    } finally {
+        client.release();
+    }
+}
+
 module.exports = {
     runStartupMigrations,
     ensurePropertyTypeTaxonomy,
@@ -851,4 +874,5 @@ module.exports = {
     ensurePaymentInfra,
     ensurePropertyMediaUrlConstraint,
     ensureListingHistoryTable,
+    ensureListingPublishLog,
 };

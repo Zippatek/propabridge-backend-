@@ -643,25 +643,26 @@ function bootstrapVerificationFieldsFromProperty(p) {
 async function ensureVerificationRow(client, listingId) {
     const lid = String(listingId).trim();
 
-    // 1. Look up the property by integer id OR by PB-string property_id first
+    // Look up the property first so we can match verification rows keyed on
+    // either the numeric/uuid id OR the PB-prefixed property_id.
     const { rows: props } = await client.query(
-        `SELECT id, property_id, agency_id FROM properties WHERE id::text = $1 OR property_id = $1 LIMIT 1`,
+        `SELECT * FROM properties WHERE id::text = $1 OR property_id = $1 LIMIT 1`,
         [lid]
     );
     if (props.length === 0) return null;
-
     const p = props[0];
     const canonicalId = p.property_id || String(p.id);
-    const intId = String(p.id);
+    const candidates = Array.from(new Set([lid, String(p.id), canonicalId].filter(Boolean)));
 
-    // 2. Query listing_verifications using both the canonical property_id and the integer id
     const { rows: existing } = await client.query(
-        `SELECT id FROM listing_verifications WHERE listing_id::text = $1 OR listing_id::text = $2`,
-        [canonicalId, intId]
+        `SELECT id FROM listing_verifications
+         WHERE listing_id::text = ANY($1::text[])
+         ORDER BY updated_at DESC NULLS LAST
+         LIMIT 1`,
+        [candidates]
     );
     if (existing.length > 0) return existing[0].id;
 
-    // 3. Insert a new row if none exists
     const body = bootstrapVerificationFieldsFromProperty(p);
     const fields = pickFields(body);
     fields.submitted_by_agency_id = p.agency_id || null;
@@ -674,8 +675,11 @@ async function ensureVerificationRow(client, listingId) {
     } catch (e) {
         if (e.code === '23505') {
             const { rows: again } = await client.query(
-                `SELECT id FROM listing_verifications WHERE listing_id::text = $1 OR listing_id::text = $2`,
-                [canonicalId, intId]
+                `SELECT id FROM listing_verifications
+                 WHERE listing_id::text = ANY($1::text[])
+                 ORDER BY updated_at DESC NULLS LAST
+                 LIMIT 1`,
+                [candidates]
             );
             if (again.length > 0) return again[0].id;
         }

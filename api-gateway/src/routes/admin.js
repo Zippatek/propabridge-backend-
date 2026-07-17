@@ -11,7 +11,10 @@ const { CDN_DOMAIN } = require('../services/media/uploadToCDN');
 const { toPublicMediaUrl } = require('../services/media/publicMediaUrl');
 const { fetchOsmBuildings, mergeFootprints } = require('../services/overpass');
 const { generatePropertyId, getCityCode } = require('../utils/propertyId');
-
+const multer = require('multer');
+const csv = require('csv-parser');
+const fs = require('fs');
+const upload = multer({ dest: '/tmp/csv-uploads/' });
 /** Accepts property id (including PB- prefixed) or listing_verifications.id UUID in the URL. */
 async function resolveListingIdForVerificationParam(db, rawParam) {
     const id = rawParam == null ? '' : String(rawParam).trim();
@@ -393,6 +396,78 @@ router.get('/listings', verifyAdminRole, async (req, res) => {
     }
 });
 
+// POST /admin/listings/bulk-upload
+router.post('/listings/bulk-upload', verifyAdminRole, upload.single('file'), async (req, res) => {
+    if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
+
+    const results = [];
+    const errors = [];
+    let rowNum = 1;
+
+    fs.createReadStream(req.file.path)
+        .pipe(csv())
+        .on('data', (data) => {
+            rowNum++;
+            // Trim headers to be safe
+            const row = {};
+            for (const key of Object.keys(data)) {
+                row[key.trim()] = data[key];
+            }
+            results.push({ rowNum, data: row });
+        })
+        .on('end', async () => {
+            let successCount = 0;
+            for (const item of results) {
+                const row = item.data;
+                const rn = item.rowNum;
+
+                // Mandatory fields
+                if (!row.title || !row.price || !row.property_type || !row.location) {
+                    errors.push(`Row ${rn}: Missing mandatory fields (title, price, property_type, location)`);
+                    continue;
+                }
+
+                try {
+                    const price = parseFloat(row.price.replace(/,/g, ''));
+                    const pt = normalizePropertyType(row.property_type);
+                    const lt = normalizeListingType(row.intent || 'sale');
+
+                    const { rows } = await pool.query(`
+                        INSERT INTO properties (
+                            title, description, price, property_type, listing_type,
+                            address, city, bedrooms, bathrooms,
+                            verification_status
+                        ) VALUES (
+                            $1, $2, $3, $4, $5, $6, $7, $8, $9, 'pending_review'
+                        ) RETURNING id
+                    `, [
+                        row.title,
+                        row.description || '',
+                        price,
+                        pt,
+                        lt,
+                        row.location,
+                        row.city || 'Abuja',
+                        parseInt(row.bedrooms) || null,
+                        parseInt(row.bathrooms) || null
+                    ]);
+                    successCount++;
+                } catch (e) {
+                    errors.push(`Row ${rn}: DB Error - ${e.message}`);
+                }
+            }
+
+            // Cleanup
+            fs.unlink(req.file.path, () => {});
+
+            res.json({
+                success: true,
+                message: `Successfully queued ${successCount} properties for review.`,
+                errors
+            });
+        });
+});
+
 // PATCH /admin/listings/:id — edit editable fields
 router.patch('/listings/:id', verifyAdminRole, async (req, res) => {
     const allowed = [
@@ -505,7 +580,9 @@ router.get('/verifications', verifyAdminRole, async (req, res) => {
                 COUNT(vf.id) FILTER (WHERE vf.state = 'open' AND vf.severity = 'flag')  AS open_flags
              FROM properties l
              LEFT JOIN agencies a ON a.id::text = l.agency_id::text
-             LEFT JOIN listing_verifications lv ON lv.listing_id::text = l.id::text
+             LEFT JOIN listing_verifications lv
+               ON lv.listing_id::text = l.id::text
+               OR (l.property_id IS NOT NULL AND lv.listing_id::text = l.property_id)
              LEFT JOIN verification_findings vf ON vf.verification_id::text = lv.id::text
              WHERE l.verification_status = ANY($1::varchar[])
              GROUP BY l.id, a.name, lv.id
@@ -534,7 +611,16 @@ router.get('/verifications/:listingId', verifyAdminRole, async (req, res) => {
         if (lrows.length === 0) return res.status(404).json({ error: 'Property not found' });
 
         const { rows: vrows } = await pool.query(
-            `SELECT * FROM listing_verifications WHERE listing_id::text = $1`,
+            `SELECT lv.*
+             FROM listing_verifications lv
+             WHERE lv.listing_id::text = $1
+                OR lv.listing_id::text = (
+                     SELECT property_id FROM properties
+                     WHERE id::text = $1 AND property_id IS NOT NULL
+                     LIMIT 1
+                   )
+             ORDER BY lv.updated_at DESC NULLS LAST
+             LIMIT 1`,
             [listingId]
         );
         const verificationRow = vrows[0] || null;
@@ -720,24 +806,29 @@ router.post('/verifications/:listingId/decision', verifyAdminRole, async (req, r
                 [reviewer_user_id || null, verificationId]
             );
 
-            // Promote to structured property_id PB-string on verification if not already present
-            const { rows: propData } = await client.query(
-                `SELECT property_id, city, location FROM properties WHERE id::text = $1`,
-                [listingId]
-            );
-            if (propData.length > 0 && !propData[0].property_id) {
-                const cityCode = getCityCode(propData[0].city || propData[0].location || '');
-                const generatedId = await generatePropertyId(cityCode || 'UNK');
-                
-                await client.query(
-                    `UPDATE properties SET property_id = $1, updated_at = NOW() WHERE id::text = $2`,
-                    [generatedId, listingId]
+            // Promote to structured property_id PB-string on verification if not already present.
+            // Never fail the verify decision if ID generation errors — visibility flip is the priority.
+            try {
+                const { rows: propData } = await client.query(
+                    `SELECT property_id, city, location FROM properties WHERE id::text = $1`,
+                    [listingId]
                 );
-                
-                await client.query(
-                    `UPDATE listing_verifications SET listing_id = $1, updated_at = NOW() WHERE listing_id::text = $2`,
-                    [generatedId, listingId]
-                );
+                if (propData.length > 0 && !propData[0].property_id) {
+                    const cityCode = getCityCode(propData[0].city || propData[0].location || '') || 'ABJ';
+                    const generatedId = await generatePropertyId(cityCode);
+
+                    await client.query(
+                        `UPDATE properties SET property_id = $1, updated_at = NOW() WHERE id::text = $2`,
+                        [generatedId, listingId]
+                    );
+
+                    await client.query(
+                        `UPDATE listing_verifications SET listing_id = $1, updated_at = NOW() WHERE listing_id::text = $2`,
+                        [generatedId, listingId]
+                    );
+                }
+            } catch (idErr) {
+                console.error('[POST /admin/verifications/:id/decision] property_id promote skipped:', idErr.message);
             }
         } else if (decision === 'rejected') {
             await client.query(
@@ -750,6 +841,9 @@ router.post('/verifications/:listingId/decision', verifyAdminRole, async (req, r
         // Verifying a listing also takes it live: flip status 'pending' → 'active'
         // so it stops showing as pending in the agency view. Other decisions leave
         // the lifecycle status untouched.
+        // NOTE: do not RETURNING owner_id — production `properties` has no owner_id
+        // column (ownership is agency_id). Referencing it aborts verify with:
+        //   column "owner_id" does not exist
         const nextStatus = decision === 'verified' ? 'active' : null;
         const { rows: lrows } = await client.query(
             `UPDATE properties
@@ -757,9 +851,12 @@ router.post('/verifications/:listingId/decision', verifyAdminRole, async (req, r
                  status = COALESCE($2, status),
                  updated_at = NOW()
              WHERE id::text = $3
-             RETURNING id, title, status, verification_status, property_id`,
+             RETURNING id, title, status, verification_status, property_id, agency_id`,
             [decision, nextStatus, listingId]
         );
+
+        // Legacy auto-agency-from-owner path removed: properties.owner_id does not
+        // exist in production. Agency ownership is set at listing create/edit time.
 
         const trust = await verification.computeTrustScore(client, verificationId);
 
@@ -1821,6 +1918,17 @@ router.get('/listings/:id/diff', verifyAdminRole, async (req, res) => {
             diff,
             snapshot: oldSnap,
         });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.post('/sync-media', verifyAdminRole, async (req, res) => {
+    try {
+        const { migrate } = require('../../scripts/migrate-images-to-cdn.js');
+        // Run migration without awaiting so we don't block the response for too long
+        migrate().catch(console.error);
+        res.json({ message: 'Migration triggered in background' });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }

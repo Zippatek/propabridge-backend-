@@ -19,34 +19,43 @@ async function backfill() {
                 const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-') + '-' + Date.now().toString(36) + Math.floor(Math.random() * 1000);
                 const coverImage = Array.isArray(pending.photos) && pending.photos.length > 0 ? pending.photos[0] : null;
                 
+                let titleTypeStr = (pending.title_type || '').toLowerCase();
+                let normalizedTitle = null;
+                if (titleTypeStr.includes('c_of_o') || titleTypeStr.includes('certificate')) normalizedTitle = 'c_of_o';
+                else if (titleTypeStr.includes('allocation')) normalizedTitle = 'allocation_letter';
+                else if (titleTypeStr.includes('deed')) normalizedTitle = 'deed_of_assignment';
+                else if (titleTypeStr.includes('governors') || titleTypeStr.includes('consent')) normalizedTitle = 'governors_consent';
+                else if (titleTypeStr.includes('customary')) normalizedTitle = 'customary';
+                else if (titleTypeStr.includes('r_of_o') || titleTypeStr.includes('right of')) normalizedTitle = 'r_of_o';
+                
                 const result = await pool.query(
                     `INSERT INTO properties (
-                        title, slug, description, price, property_type, intent, listing_type,
-                        bedrooms, bathrooms, location, address, city, neighborhood,
-                        status, verification_status, cover_image_url,
-                        title_type, created_at, updated_at
-                    ) VALUES (
-                        $1, $2, $3, $4, $5, $6, $7,
-                        $8, $9, $10, $11, $12, $13,
-                        'published', 'verified', $14,
-                        $15, NOW(), NOW()
-                    ) ON CONFLICT DO NOTHING RETURNING id`,
+                         title, slug, description, price, property_type, intent, listing_type,
+                         bedrooms, bathrooms, location, address, city, neighborhood,
+                         status, verification_status, cover_image_url,
+                         title_type, created_at, updated_at
+                     ) VALUES (
+                         $1, $2, $3, $4, $5, $6, $7,
+                         $8, $9, $10, $11, $12, $13,
+                         'published', 'verified', $14,
+                         $15, NOW(), NOW()
+                     ) ON CONFLICT DO NOTHING RETURNING id`,
                     [
                         title, 
                         slug, 
                         pending.description || '', 
-                        pending.price || 0, 
+                        (pending.price || 0).toString(), 
                         pending.property_type || 'other', 
                         pending.intent || 'sell', 
                         pending.intent === 'rent' ? 'rent' : 'sale',
-                        pending.bedrooms || null, 
-                        pending.bathrooms || null, 
+                        pending.bedrooms ? pending.bedrooms.toString() : null, 
+                        pending.bathrooms ? pending.bathrooms.toString() : null, 
                         pending.location || '', 
                         pending.location || '', 
                         'Abuja', 
                         pending.location || '',
                         coverImage, 
-                        pending.title_type || ''
+                        normalizedTitle
                     ]
                 );
                 

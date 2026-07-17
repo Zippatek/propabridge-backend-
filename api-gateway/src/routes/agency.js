@@ -24,6 +24,9 @@ const bcrypt = require('bcryptjs');
 const multer = require('multer');
 const rateLimit = require('express-rate-limit');
 const { v4: uuidv4 } = require('uuid');
+const csv = require('csv-parser');
+const fs = require('fs');
+const csvUpload = multer({ dest: '/tmp/agency-csv-uploads/' });
 const { Storage } = require('@google-cloud/storage');
 const { pool } = require('../config/database');
 const { normalizeListingType } = require('../utils/normalizeListingType');
@@ -480,6 +483,78 @@ router.get('/listings/:id', verifyAgencyToken, async (req, res) => {
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
+});
+
+// POST /agency/listings/bulk-upload
+router.post('/listings/bulk-upload', verifyAgencyToken, csvUpload.single('file'), async (req, res) => {
+    if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
+
+    const results = [];
+    const errors = [];
+    let rowNum = 1;
+
+    fs.createReadStream(req.file.path)
+        .pipe(csv())
+        .on('data', (data) => {
+            rowNum++;
+            const row = {};
+            for (const key of Object.keys(data)) {
+                row[key.trim()] = data[key];
+            }
+            results.push({ rowNum, data: row });
+        })
+        .on('end', async () => {
+            let successCount = 0;
+            const agency_id = req.agency.id;
+            
+            for (const item of results) {
+                const row = item.data;
+                const rn = item.rowNum;
+
+                if (!row.title || !row.price || !row.property_type || !row.location) {
+                    errors.push(`Row ${rn}: Missing mandatory fields (title, price, property_type, location)`);
+                    continue;
+                }
+
+                try {
+                    const price = parseFloat(row.price.replace(/,/g, ''));
+                    const pt = normalizePropertyType(row.property_type);
+                    const lt = normalizeListingType(row.intent || 'sale');
+
+                    await pool.query(`
+                        INSERT INTO properties (
+                            title, description, price, property_type, listing_type,
+                            address, city, bedrooms, bathrooms,
+                            verification_status, agency_id
+                        ) VALUES (
+                            $1, $2, $3, $4, $5, $6, $7, $8, $9, 'submitted', $10
+                        )
+                    `, [
+                        row.title,
+                        row.description || '',
+                        price,
+                        pt,
+                        lt,
+                        row.location,
+                        row.city || 'Abuja',
+                        parseInt(row.bedrooms) || null,
+                        parseInt(row.bathrooms) || null,
+                        agency_id
+                    ]);
+                    successCount++;
+                } catch (e) {
+                    errors.push(`Row ${rn}: DB Error - ${e.message}`);
+                }
+            }
+
+            fs.unlink(req.file.path, () => {});
+
+            res.json({
+                success: true,
+                message: `Successfully queued ${successCount} properties for review.`,
+                errors
+            });
+        });
 });
 
 router.post('/listings', verifyAgencyToken, async (req, res) => {

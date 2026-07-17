@@ -45,10 +45,20 @@ async function normalizeImage(url) {
         }
     }
 
-    // 3. Handle external HTTP(S) URLs (Framer, old GCS links, etc.)
+    // 3. Handle external HTTP(S) URLs (Framer, old GCS links, Twilio Media, etc.)
     if (trimmed.startsWith('http')) {
         try {
-            const res = await axios.get(trimmed, { responseType: 'arraybuffer', timeout: 10000 });
+            const reqConfig = { responseType: 'arraybuffer', timeout: 15000 };
+            
+            // Inject Twilio Auth for Twilio Media URLs to prevent 401 Unauthorized
+            if (trimmed.includes('api.twilio.com')) {
+                reqConfig.auth = {
+                    username: process.env.TWILIO_ACCOUNT_SID,
+                    password: process.env.TWILIO_AUTH_TOKEN
+                };
+            }
+
+            const res = await axios.get(trimmed, reqConfig);
             const contentType = res.headers['content-type'] || 'image/jpeg';
             const buffer = Buffer.from(res.data);
             

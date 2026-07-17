@@ -104,6 +104,7 @@ async function dispatchActions({ actions, dataExtracted, session, sessionId, pro
                         bedrooms: dataExtracted.bedrooms,
                         neighbourhood: dataExtracted.location_preference,
                         limit: 6,
+                        verifiedOnly: true,
                     };
                     propertiesFound = await searchProperties(filters);
                     results.propertiesFound = propertiesFound;
