@@ -421,6 +421,7 @@ const AGENCY_LISTING_SELECT = `
     l.verification_status, l.featured,
     l.views, (SELECT COUNT(*)::int FROM leads ll WHERE ll.agency_id = l.agency_id AND (l.details->>'external_property_id' = ANY(SELECT jsonb_array_elements_text(COALESCE(ll.property_interest,'[]'::jsonb))))) AS leads, l.created_at, l.updated_at,
     l.cover_image_url, l.details->'images' AS raw_images,
+    l.details->'payment_plans' AS payment_plans_json,
     (SELECT COUNT(*) FROM verification_findings vf
        JOIN listing_verifications lv ON lv.id = vf.verification_id
       WHERE lv.listing_id::text = l.id::text AND vf.state = 'open' AND vf.severity = 'block') AS open_blocks,
@@ -697,6 +698,17 @@ router.post('/listings/bulk', verifyAgencyToken, async (req, res) => {
                     ]
                 );
                 created.push(listingRows[0]);
+
+                // Merge structured payment_plans into details JSONB
+                if (Array.isArray(b.payment_plans) && b.payment_plans.length > 0) {
+                    await client.query(
+                        `UPDATE properties
+                         SET details = COALESCE(details, '{}'::jsonb) || $1::jsonb,
+                             updated_at = NOW()
+                         WHERE id = $2`,
+                        [JSON.stringify({ payment_plans: b.payment_plans }), listingRows[0].id]
+                    );
+                }
             } catch (rowErr) {
                 errors.push({ index: i, title: b.title || `Row ${i + 1}`, error: rowErr.message });
             }
@@ -862,6 +874,20 @@ router.patch('/listings/:id', verifyAgencyToken, async (req, res) => {
                 `UPDATE properties SET ${sets.join(', ')}
                  WHERE id::text = $${idx++} AND agency_id = $${idx}`,
                 values
+            );
+        }
+
+        // Merge structured payment_plans into the details JSONB column.
+        if (b.payment_plans !== undefined) {
+            const ppPatch = Array.isArray(b.payment_plans) && b.payment_plans.length > 0
+                ? { payment_plans: b.payment_plans }
+                : { payment_plans: [] };
+            await client.query(
+                `UPDATE properties
+                 SET details = COALESCE(details, '{}'::jsonb) || $1::jsonb,
+                     updated_at = NOW()
+                 WHERE id::text = $2`,
+                [JSON.stringify(ppPatch), req.params.id]
             );
         }
 
