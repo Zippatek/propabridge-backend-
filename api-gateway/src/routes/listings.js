@@ -843,23 +843,34 @@ router.patch('/:id', requireAdmin, async (req, res) => {
 });
 
 // DELETE /listings/:id — soft-delete if deleted_at column exists, else hard.
+// Accepts numeric PK or PB-prefixed property_id.
 router.delete('/:id', requireAdmin, async (req, res) => {
+    const id = String(req.params.id || '').trim();
+    if (!id) return res.status(400).json({ error: 'id required' });
+    const match = `(id::text = $1 OR property_id = $1)`;
     try {
         // Try soft-delete first.
         const soft = await pool.query(
             `UPDATE properties SET deleted_at = NOW(), updated_at = NOW()
-             WHERE id::text = $1 AND deleted_at IS NULL
+             WHERE ${match} AND deleted_at IS NULL
              RETURNING id`,
-            [req.params.id]
+            [id]
         ).catch(() => null);
 
         if (soft && soft.rowCount > 0) {
             return res.json({ ok: true, mode: 'soft' });
         }
 
-        // Fallback: hard delete (column missing, or already soft-deleted).
-        await pool.query(`DELETE FROM property_media WHERE property_id::text = $1`, [req.params.id]).catch(() => {});
-        const hard = await pool.query(`DELETE FROM properties WHERE id::text = $1`, [req.params.id]);
+        // Fallback: hard delete (column missing, or row already soft-deleted).
+        // Resolve the numeric PK first so child tables keyed by INTEGER clean up.
+        const { rows: found } = await pool.query(
+            `SELECT id FROM properties WHERE ${match} LIMIT 1`,
+            [id]
+        );
+        if (found.length === 0) return res.status(404).json({ error: 'Listing not found' });
+        const pk = found[0].id;
+        await pool.query(`DELETE FROM property_media WHERE property_id = $1`, [pk]).catch(() => {});
+        const hard = await pool.query(`DELETE FROM properties WHERE id = $1`, [pk]);
         if (hard.rowCount === 0) return res.status(404).json({ error: 'Listing not found' });
         res.json({ ok: true, mode: 'hard' });
     } catch (err) {
