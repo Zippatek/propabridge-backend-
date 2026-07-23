@@ -12,6 +12,7 @@ const crypto = require('crypto');
 const { pool } = require('../config/database');
 const { v4: uuidv4 } = require('uuid');
 const bcrypt = require('bcryptjs');
+const { sendEmail, hasEmailProvider } = require('../services/mail');
 const multer = require('multer');
 
 const avatarUpload = multer({
@@ -412,27 +413,33 @@ router.post('/forgot-password', proxyRoute(async (req, res) => {
             [hashedToken, expires, user.id]
         );
 
-        // Email delivery: no transactional email provider wired yet.
-        const dashboardBase = (req.body.dashboardUrl || 'http://localhost:3000').trim().replace(/\/+$/, '');
+        const dashboardBase = (req.body.dashboardUrl || process.env.DASHBOARD_PUBLIC_URL || 'http://localhost:3000').trim().replace(/\/+$/, '');
         const resetLink = `${dashboardBase}/reset-password?token=${rawToken}&email=${encodeURIComponent(user.email)}`;
 
-        const emailProvider = process.env.EMAIL_PROVIDER || process.env.SMTP_HOST || process.env.RESEND_API_KEY;
-        if (!emailProvider) {
+        if (!hasEmailProvider()) {
             console.warn(`
 ============================================================
 [EMAIL NOT CONFIGURED] Password reset token created but not emailed.
 To: ${user.email}
 Name: ${user.first_name || ''} ${user.last_name || ''}
 Link: ${resetLink}
-Set EMAIL_PROVIDER / SMTP_HOST / RESEND_API_KEY to send mail.
+Set RESEND_API_KEY / SENDGRID_API_KEY / SMTP_HOST to send mail.
 ============================================================
             `);
             if (process.env.NODE_ENV === 'production' && process.env.ALLOW_EMAIL_MOCK !== 'true') {
                 return res.status(503).json({
-                    error: 'Password reset email is not configured (EMAIL_PROVIDER / SMTP / RESEND). Token was not emailed.',
+                    error: 'Password reset email is not configured (RESEND / SENDGRID / SMTP). Token was not emailed.',
                     configured: false,
                 });
             }
+        } else {
+            const name = `${user.first_name || ''} ${user.last_name || ''}`.trim() || 'there';
+            await sendEmail({
+                to: user.email,
+                subject: 'Reset your Propabridge password',
+                text: `Hi ${name},\n\nReset your password using this link (expires in 1 hour):\n${resetLink}\n\nIf you did not request this, ignore this email.\n`,
+                html: `<p>Hi ${name},</p><p>Reset your password using this link (expires in 1 hour):</p><p><a href="${resetLink}">${resetLink}</a></p><p>If you did not request this, ignore this email.</p>`,
+            });
         }
 
         res.json({

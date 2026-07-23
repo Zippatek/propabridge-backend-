@@ -224,7 +224,7 @@ async function sendSMS(phone, message) {
 
     return await twilioClient.messages.create({
         body: message,
-        from: process.env.TWILIO_SMS_NUMBER,
+        from: process.env.TWILIO_SMS_NUMBER || process.env.TWILIO_SMS_FROM,
         to,
     });
 }
