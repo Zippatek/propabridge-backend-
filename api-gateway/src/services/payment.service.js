@@ -2,7 +2,15 @@ const axios = require('axios');
 const { pool } = require('../config/database');
 const crypto = require('crypto');
 
-const PAYSTACK_SECRET = process.env.PAYSTACK_SECRET_KEY || 'sk_test_mock_secret_key';
+function resolvePaystackSecret() {
+  const secret = process.env.PAYSTACK_SECRET_KEY;
+  if (secret && !secret.includes('mock')) return secret;
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('PAYSTACK_SECRET_KEY is not configured for production payments');
+  }
+  return secret || 'sk_test_mock_secret_key';
+}
+
 const PAYSTACK_BASE_URL = 'https://api.paystack.co';
 
 class PaymentService {
@@ -11,6 +19,7 @@ class PaymentService {
    */
   static async initializePayment({ amount, email, reference, metadata = {} }) {
     try {
+      const PAYSTACK_SECRET = resolvePaystackSecret();
       const response = await axios.post(
         `${PAYSTACK_BASE_URL}/transaction/initialize`,
         {
@@ -39,6 +48,7 @@ class PaymentService {
    */
   static async verifyTransaction(reference) {
     try {
+      const PAYSTACK_SECRET = resolvePaystackSecret();
       const response = await axios.get(
         `${PAYSTACK_BASE_URL}/transaction/verify/${reference}`,
         {
@@ -60,6 +70,7 @@ class PaymentService {
   static async getOrCreateVirtualAccount(userId, email, firstName, lastName, phone) {
     const client = await pool.connect();
     try {
+      const PAYSTACK_SECRET = resolvePaystackSecret();
       // 1. Check if user already has an active DVA
       const existingAccountQuery = await client.query(
         'SELECT * FROM virtual_accounts WHERE user_id = $1 AND status = $2',
@@ -141,7 +152,13 @@ class PaymentService {
    */
   static verifyWebhookSignature(signature, rawBody) {
     if (!signature || !rawBody) return false;
-    const hash = crypto.createHmac('sha512', PAYSTACK_SECRET)
+    let secret;
+    try {
+      secret = resolvePaystackSecret();
+    } catch {
+      return false;
+    }
+    const hash = crypto.createHmac('sha512', secret)
                        .update(rawBody)
                        .digest('hex');
     return hash === signature;

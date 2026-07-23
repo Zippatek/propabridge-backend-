@@ -412,18 +412,28 @@ router.post('/forgot-password', proxyRoute(async (req, res) => {
             [hashedToken, expires, user.id]
         );
 
-        // Send mock email
+        // Email delivery: no transactional email provider wired yet.
         const dashboardBase = (req.body.dashboardUrl || 'http://localhost:3000').trim().replace(/\/+$/, '');
         const resetLink = `${dashboardBase}/reset-password?token=${rawToken}&email=${encodeURIComponent(user.email)}`;
 
-        console.log(`
+        const emailProvider = process.env.EMAIL_PROVIDER || process.env.SMTP_HOST || process.env.RESEND_API_KEY;
+        if (!emailProvider) {
+            console.warn(`
 ============================================================
-[MOCK EMAIL SERVICE] Password Reset Link
+[EMAIL NOT CONFIGURED] Password reset token created but not emailed.
 To: ${user.email}
 Name: ${user.first_name || ''} ${user.last_name || ''}
 Link: ${resetLink}
+Set EMAIL_PROVIDER / SMTP_HOST / RESEND_API_KEY to send mail.
 ============================================================
-        `);
+            `);
+            if (process.env.NODE_ENV === 'production' && process.env.ALLOW_EMAIL_MOCK !== 'true') {
+                return res.status(503).json({
+                    error: 'Password reset email is not configured (EMAIL_PROVIDER / SMTP / RESEND). Token was not emailed.',
+                    configured: false,
+                });
+            }
+        }
 
         res.json({
             success: true,

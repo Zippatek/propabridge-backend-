@@ -148,7 +148,26 @@ app.get('/api-status', async (req, res) => {
     databaseMode: dbConfig.isMock ? 'pg-mem (mock)' : 'postgres (real)',
     databaseVersion: dbVersion,
     ai: process.env.GEMINI_API_KEY ? 'Gemini connected' : 'Gemini key not set',
-    whatsapp: process.env.TWILIO_ACCOUNT_SID ? 'Twilio connected' : 'Twilio not configured',
+    whatsapp: (() => {
+      try {
+        const { getWhatsAppStatus } = require('./services/twilio');
+        const status = getWhatsAppStatus();
+        if (status.ready) return 'Twilio ready';
+        if (status.will_mock) return 'Twilio mock mode';
+        return status.moduleError
+          ? `Twilio unavailable: ${status.moduleError}`
+          : 'Twilio not configured';
+      } catch (err) {
+        return `Twilio status error: ${err.message}`;
+      }
+    })(),
+    whatsappDetail: (() => {
+      try {
+        return require('./services/twilio').getWhatsAppStatus();
+      } catch (err) {
+        return { error: err.message };
+      }
+    })(),
     endpoints: {
       chat: 'POST /ai/chat',
       session: 'GET /ai/session/:id',

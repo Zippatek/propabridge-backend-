@@ -1,11 +1,18 @@
 /**
  * PROPABRIDGE — Google Calendar Service
- * Creates and manages property viewing appointments
- * Gracefully handles missing/invalid credentials
+ * Creates and manages property viewing appointments.
+ * In production, never invents fake event IDs — returns skipped/warning instead.
  */
 
 let calendar = null;
 let calendarAvailable = false;
+let calendarInitError = null;
+
+function allowCalendarMock() {
+    if (process.env.ALLOW_CALENDAR_MOCK === 'true') return true;
+    if (process.env.ALLOW_CALENDAR_MOCK === 'false') return false;
+    return process.env.NODE_ENV !== 'production';
+}
 
 function getCalendarClient() {
     if (calendar) return calendar;
@@ -22,7 +29,8 @@ function getCalendarClient() {
                 });
                 calendar = google.calendar({ version: 'v3', auth });
                 calendarAvailable = true;
-                console.log('✅ Google Calendar connected (service account)');
+                calendarInitError = null;
+                console.log('✅ Google Calendar connected (service account key file)');
                 return calendar;
             }
         }
@@ -36,13 +44,29 @@ function getCalendarClient() {
             oauth2Client.setCredentials({ refresh_token: process.env.GOOGLE_CALENDAR_REFRESH_TOKEN });
             calendar = google.calendar({ version: 'v3', auth: oauth2Client });
             calendarAvailable = true;
-            console.log('✅ Google Calendar connected (OAuth)');
+            calendarInitError = null;
+            console.log('✅ Google Calendar connected (OAuth refresh token)');
             return calendar;
         }
 
-        throw new Error('No calendar credentials available');
+        // Cloud Run / GCE: Application Default Credentials (no key file required)
+        if (process.env.K_SERVICE || process.env.GOOGLE_CLOUD_PROJECT || process.env.GCLOUD_PROJECT) {
+            const auth = new google.auth.GoogleAuth({
+                scopes: ['https://www.googleapis.com/auth/calendar'],
+            });
+            calendar = google.calendar({ version: 'v3', auth });
+            calendarAvailable = true;
+            calendarInitError = null;
+            console.log('✅ Google Calendar connected (ADC)');
+            return calendar;
+        }
+
+        throw new Error(
+            'No calendar credentials available (set GOOGLE_APPLICATION_CREDENTIALS, GOOGLE_CALENDAR_REFRESH_TOKEN, or run on GCP with ADC)',
+        );
     } catch (err) {
-        console.warn(`⚠️  Google Calendar not available: ${err.message}`);
+        calendarInitError = err.message || 'Calendar init failed';
+        console.warn(`⚠️  Google Calendar not available: ${calendarInitError}`);
         console.warn('   Viewings will be saved to DB without calendar events');
         calendarAvailable = false;
         return null;
@@ -51,12 +75,38 @@ function getCalendarClient() {
 
 const CALENDAR_ID = process.env.GOOGLE_CALENDAR_ID || 'primary';
 
+function unavailableResult({ lead, property, date, time }) {
+    const warning =
+        calendarInitError ||
+        'Google Calendar not configured (need ADC, key file, or GOOGLE_CALENDAR_REFRESH_TOKEN)';
+    if (allowCalendarMock()) {
+        console.log(`[Calendar Mock] Viewing: ${property.title} for ${lead.name || 'Unknown'} on ${date} at ${time}`);
+        return {
+            event_id: 'mock_' + Date.now(),
+            event_link: null,
+            start: date,
+            end: date,
+            mock: true,
+            warning,
+        };
+    }
+    console.warn(`[Calendar] Skipping event create — ${warning}`);
+    return {
+        event_id: null,
+        event_link: null,
+        start: date,
+        end: date,
+        skipped: true,
+        mock: false,
+        warning,
+    };
+}
+
 // ─── Create a viewing appointment ────────────────────────────────────────────
 async function createViewingEvent({ lead, property, date, time }) {
     const cal = getCalendarClient();
     if (!cal) {
-        console.log(`[Calendar Mock] Viewing: ${property.title} for ${lead.name || 'Unknown'} on ${date} at ${time}`);
-        return { event_id: 'mock_' + Date.now(), event_link: null, start: date, end: date };
+        return unavailableResult({ lead, property, date, time });
     }
 
     const startDateTime = parseDateTime(date, time);
@@ -106,13 +156,17 @@ propabridge.com
         event_link: response.data.htmlLink,
         start: response.data.start.dateTime,
         end: response.data.end.dateTime,
+        mock: false,
     };
 }
 
 // ─── Cancel a viewing ────────────────────────────────────────────────────────
 async function cancelViewingEvent(eventId) {
+    if (!eventId || String(eventId).startsWith('mock_')) {
+        return { cancelled: true, eventId, skipped: true };
+    }
     const cal = getCalendarClient();
-    if (!cal) return { cancelled: true, eventId, mock: true };
+    if (!cal) return { cancelled: true, eventId, skipped: true, warning: calendarInitError };
     await cal.events.delete({ calendarId: CALENDAR_ID, eventId, sendUpdates: 'all' });
     return { cancelled: true, eventId };
 }
@@ -122,7 +176,7 @@ async function getAvailableSlots(date) {
     const cal = getCalendarClient();
     if (!cal) {
         return ['9:00 AM', '10:00 AM', '11:00 AM', '1:00 PM', '2:00 PM', '3:00 PM', '4:00 PM']
-            .map(time => ({ time, available: true }));
+            .map(time => ({ time, available: true, approximate: true }));
     }
 
     const startOfDay = new Date(`${date}T07:00:00+01:00`);

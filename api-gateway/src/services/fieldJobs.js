@@ -308,7 +308,7 @@ async function dispatchWhatsApp(job, { baseUrl } = {}) {
                 job.id,
                 sid,
                 isMock
-                    ? 'Twilio not configured — message logged as mock (assignment saved)'
+                    ? 'WhatsApp mock mode (ALLOW_WHATSAPP_MOCK or non-production) — assignment saved, message not sent'
                     : null,
             ],
         );
@@ -318,7 +318,7 @@ async function dispatchWhatsApp(job, { baseUrl } = {}) {
             messageId: sid,
             evidenceUrl,
             warning: isMock
-                ? 'WhatsApp not configured (TWILIO_ACCOUNT_SID / TWILIO_AUTH_TOKEN). Assignment saved; message was mocked.'
+                ? 'WhatsApp mock mode — assignment saved; message was not sent to the vendor.'
                 : null,
             job: mapRow(rows[0]),
         };

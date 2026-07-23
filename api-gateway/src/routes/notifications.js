@@ -19,7 +19,21 @@ router.post('/whatsapp', async (req, res) => {
         const { phone, message } = req.body;
         if (!phone || !message) return res.status(400).json({ error: 'phone and message are required' });
         const result = await sendWhatsApp(phone, message);
-        res.json({ success: true, message_sid: result.sid, to: phone });
+        const sid =
+            typeof result === 'string'
+                ? result
+                : result && result.sid
+                  ? String(result.sid)
+                  : null;
+        const mock = Boolean(result && result.mock) || (sid && String(sid).startsWith('mock_'));
+        res.json({
+            success: true,
+            message_sid: sid,
+            to: phone,
+            mock: Boolean(mock),
+            will_mock: Boolean(mock),
+            configured: !mock,
+        });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }

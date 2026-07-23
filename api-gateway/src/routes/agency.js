@@ -1376,13 +1376,20 @@ router.post('/inspections', verifyAgencyToken, async (req, res) => {
             ]
         );
         const saved = rows[0];
-        console.log('[appointments] notification stub: inspection scheduled', {
+        console.warn('[appointments] WhatsApp/email notification not sent — stub only', {
             id: saved.id,
             scheduled_at: saved.scheduled_at,
             agency_id: saved.agency_id,
             property_id: saved.property_id,
         });
-        res.status(201).json(saved);
+        res.status(201).json({
+            ...saved,
+            notification: {
+                sent: false,
+                channel: null,
+                warning: 'Inspection saved; buyer/agent WhatsApp notification not wired yet',
+            },
+        });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }

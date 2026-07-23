@@ -1,28 +1,82 @@
 /**
  * PROPABRIDGE — Twilio Notifications Service
  * WhatsApp + SMS outreach pipeline
- * Handles sandbox mode gracefully — logs if credentials not set
+ *
+ * Mock sends are allowed only when:
+ *   - ALLOW_WHATSAPP_MOCK=true, OR
+ *   - NODE_ENV is not "production"
+ * In production without ALLOW_WHATSAPP_MOCK, missing/broken Twilio fails loudly.
  */
 
 let client = null;
+let clientInitError = null;
+
+function allowWhatsAppMock() {
+    if (process.env.ALLOW_WHATSAPP_MOCK === 'true') return true;
+    if (process.env.ALLOW_WHATSAPP_MOCK === 'false') return false;
+    return process.env.NODE_ENV !== 'production';
+}
+
+function credentialsConfigured() {
+    const sid = process.env.TWILIO_ACCOUNT_SID;
+    const token = process.env.TWILIO_AUTH_TOKEN;
+    return Boolean(sid && token && !String(sid).startsWith('ACxx'));
+}
+
+function getWhatsAppStatus() {
+    const sid = process.env.TWILIO_ACCOUNT_SID || '';
+    const token = process.env.TWILIO_AUTH_TOKEN || '';
+    const from = process.env.TWILIO_WHATSAPP_FROM || '';
+    const configured = credentialsConfigured();
+    let moduleOk = false;
+    let moduleError = null;
+    try {
+        require.resolve('twilio');
+        moduleOk = true;
+    } catch (err) {
+        moduleError = err.message || 'twilio package missing';
+    }
+    if (clientInitError) {
+        moduleError = moduleError || clientInitError;
+    }
+    const ready = configured && moduleOk && !clientInitError;
+    const mockAllowed = allowWhatsAppMock();
+    return {
+        configured,
+        moduleOk,
+        moduleError,
+        fromSet: Boolean(from),
+        ready,
+        mockAllowed,
+        will_mock: !ready && mockAllowed,
+        accountSidPrefix: sid ? `${String(sid).slice(0, 4)}…` : null,
+    };
+}
 
 function getClient() {
     if (client) return client;
-    const sid = process.env.TWILIO_ACCOUNT_SID;
-    const token = process.env.TWILIO_AUTH_TOKEN;
 
-    if (!sid || !token || sid.startsWith('ACxx')) {
-        console.warn('⚠️  Twilio not configured — WhatsApp/SMS will be logged but not sent');
+    if (!credentialsConfigured()) {
+        const msg = 'Twilio not configured (TWILIO_ACCOUNT_SID / TWILIO_AUTH_TOKEN)';
+        if (!allowWhatsAppMock()) {
+            throw new Error(msg);
+        }
+        console.warn(`⚠️  ${msg} — WhatsApp/SMS will be logged but not sent`);
         return null;
     }
 
     try {
         const twilio = require('twilio');
-        client = twilio(sid, token);
+        client = twilio(process.env.TWILIO_ACCOUNT_SID, process.env.TWILIO_AUTH_TOKEN);
+        clientInitError = null;
         console.log('✅ Twilio client initialized');
         return client;
     } catch (err) {
-        console.warn('⚠️  Twilio init failed:', err.message);
+        clientInitError = err.message || 'Twilio init failed';
+        console.warn('⚠️  Twilio init failed:', clientInitError);
+        if (!allowWhatsAppMock()) {
+            throw new Error(`Twilio init failed: ${clientInitError}`);
+        }
         return null;
     }
 }
@@ -107,6 +161,11 @@ function sanitizeParam(param) {
     return String(param).replace(/[\u1000-\uFFFF]/g, '').trim();
 }
 
+function mockResult(channel, to, message) {
+    console.log(`[${channel} Mock] To: ${to}\n${message}\n---`);
+    return { sid: 'mock_' + Date.now(), status: 'mock_sent', mock: true };
+}
+
 // ─── Send WhatsApp message ────────────────────────────────────────────────────
 async function sendWhatsApp(phone, message) {
     if (!isSendablePhone(phone)) {
@@ -119,8 +178,7 @@ async function sendWhatsApp(phone, message) {
 
     const twilioClient = getClient();
     if (!twilioClient) {
-        console.log(`[WhatsApp Mock] To: ${to}\n${message}\n---`);
-        return { sid: 'mock_' + Date.now(), status: 'mock_sent' };
+        return mockResult('WhatsApp', to, message);
     }
 
     let chunks = chunkForWhatsApp(message);
@@ -161,8 +219,7 @@ async function sendSMS(phone, message) {
 
     const twilioClient = getClient();
     if (!twilioClient) {
-        console.log(`[SMS Mock] To: ${to}\n${message}\n---`);
-        return { sid: 'mock_' + Date.now(), status: 'mock_sent' };
+        return mockResult('SMS', to, message);
     }
 
     return await twilioClient.messages.create({
@@ -414,4 +471,11 @@ Time: ${new Date().toLocaleString('en-NG')}
 
 };
 
-module.exports = { sendWhatsApp, sendSMS, formatNigerianPhone, templates };
+module.exports = {
+    sendWhatsApp,
+    sendSMS,
+    formatNigerianPhone,
+    templates,
+    getWhatsAppStatus,
+    allowWhatsAppMock,
+};
