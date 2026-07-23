@@ -110,6 +110,11 @@ app.use('/pending-listings', require('./routes/pending-listings'));
 // —— ADMIN / AGENCY routes —— (own separate token schemes, unaffected by proxy secret)
 app.use('/admin', require('./routes/admin'));
 app.use('/admin/property-audit', require('./routes/property-audit'));
+{
+  const { adminRouter: fieldJobsAdmin, publicRouter: fieldJobsPublic } = require('./routes/field-jobs');
+  app.use('/admin/field-jobs', fieldJobsAdmin);
+  app.use('/field-jobs/public', fieldJobsPublic);
+}
 app.use('/agency', require('./routes/agency'));
 
 // —— PRIVATE routes —— (buyer dashboard proxy; require trusted Next.js origin)
@@ -179,7 +184,7 @@ server.listen(PORT, async () => {
     console.error('[Startup] Database connection failed:', e.message);
   }
   try {
-    const { runStartupMigrations, ensurePropertiesPropertyIdColumn, ensureAgencyIdentityColumns, ensureDeveloperConsolidation, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns, ensurePropertyTextMetadataAndAuditTables, ensureOpenBuildingsInfra, ensureLandMapInfra, ensurePaymentInfra, ensurePropertyMediaUrlConstraint, ensurePropertyTypeTaxonomy, ensureListingVerificationPropertyType, ensureListingVerificationImagerySource, ensureNeighborhoodVerification, ensureListingPublishLog } = require('./db/auto-migrate');
+    const { runStartupMigrations, ensurePropertiesPropertyIdColumn, ensureAgencyIdentityColumns, ensureDeveloperConsolidation, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns, ensurePropertyTextMetadataAndAuditTables, ensureOpenBuildingsInfra, ensureLandMapInfra, ensurePaymentInfra, ensurePropertyMediaUrlConstraint, ensurePropertyTypeTaxonomy, ensureListingVerificationPropertyType, ensureListingVerificationImagerySource, ensureNeighborhoodVerification, ensureListingPublishLog, ensureFieldJobsInfra } = require('./db/auto-migrate');
     try {
       const r = await runStartupMigrations();
       if (r.applied > 0) {
@@ -228,6 +233,9 @@ server.listen(PORT, async () => {
     );
     await ensureListingPublishLog().catch(e =>
       console.error('[Startup] listing_publish_log safeguard failed (non-fatal):', e.message)
+    );
+    await ensureFieldJobsInfra().catch(e =>
+      console.error('[Startup] field_jobs infra safeguard failed (non-fatal):', e.message)
     );
   } catch (e) {
     console.error('[Startup] Database safeguard failed:', e.message);

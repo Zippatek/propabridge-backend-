@@ -892,6 +892,96 @@ async function ensureListingPublishLog() {
     }
 }
 
+/**
+ * Field Jobs (L3 Looker / L4 Survey) + vendor roster.
+ * Idempotent safeguard so Cloud Run still gets tables if migration 046 was skipped.
+ */
+async function ensureFieldJobsInfra() {
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        await client.query(`
+            CREATE TABLE IF NOT EXISTS field_vendors (
+                id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                name        VARCHAR NOT NULL,
+                phone       VARCHAR NOT NULL,
+                role        VARCHAR NOT NULL CHECK (role IN ('looker', 'surveyor')),
+                active      BOOLEAN NOT NULL DEFAULT true,
+                notes       TEXT,
+                created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+        `);
+        await client.query(`
+            CREATE INDEX IF NOT EXISTS idx_field_vendors_active
+                ON field_vendors (active) WHERE active = true;
+        `);
+        await client.query(`
+            CREATE TABLE IF NOT EXISTS field_jobs (
+                id                   UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                listing_id           TEXT NOT NULL,
+                property_id          VARCHAR,
+                title_snapshot       TEXT,
+                address_snapshot     TEXT,
+                tier                 VARCHAR NOT NULL CHECK (tier IN ('L3', 'L4')),
+                kind                 VARCHAR NOT NULL CHECK (kind IN ('looker', 'survey_legal')),
+                status               VARCHAR NOT NULL DEFAULT 'queued'
+                                         CHECK (status IN (
+                                             'queued', 'assigned', 'in_progress', 'submitted',
+                                             'qa_pass', 'qa_fail', 'cancelled'
+                                         )),
+                vendor_id            UUID REFERENCES field_vendors(id) ON DELETE SET NULL,
+                vendor_name          VARCHAR,
+                vendor_phone         VARCHAR,
+                notes                TEXT,
+                evidence             JSONB NOT NULL DEFAULT '[]'::jsonb,
+                checklist            JSONB NOT NULL DEFAULT '{}'::jsonb,
+                evidence_token       VARCHAR NOT NULL UNIQUE,
+                assigned_at          TIMESTAMPTZ,
+                submitted_at         TIMESTAMPTZ,
+                completed_at         TIMESTAMPTZ,
+                whatsapp_sent_at     TIMESTAMPTZ,
+                whatsapp_message_id  VARCHAR,
+                whatsapp_error       TEXT,
+                created_by           VARCHAR,
+                created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at           TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+        `);
+        await client.query(`
+            CREATE INDEX IF NOT EXISTS idx_field_jobs_listing_id ON field_jobs (listing_id);
+        `);
+        await client.query(`
+            CREATE INDEX IF NOT EXISTS idx_field_jobs_status ON field_jobs (status);
+        `);
+        await client.query(`
+            CREATE INDEX IF NOT EXISTS idx_field_jobs_created_at ON field_jobs (created_at DESC);
+        `);
+        await client.query(`
+            CREATE INDEX IF NOT EXISTS idx_field_jobs_evidence_token ON field_jobs (evidence_token);
+        `);
+        await client.query(`
+            INSERT INTO field_vendors (name, phone, role, notes)
+            SELECT v.name, v.phone, v.role, v.notes
+            FROM (VALUES
+                ('Amina Looker — Abuja', '08031234567', 'looker', 'Demo Looker for Verification OS L3 jobs'),
+                ('Chidi Field Ops — Abuja', '08039876543', 'looker', 'Demo Looker residual coverage'),
+                ('Estate Survey Residual — FCT', '08035551234', 'surveyor', 'Demo L4 survey / legal residual')
+            ) AS v(name, phone, role, notes)
+            WHERE NOT EXISTS (
+                SELECT 1 FROM field_vendors fv
+                WHERE fv.phone = v.phone AND fv.role = v.role
+            );
+        `);
+        await client.query('COMMIT');
+    } catch (e) {
+        await client.query('ROLLBACK').catch(() => {});
+        console.error('[Startup] field_jobs infra setup skipped (non-fatal):', e.message);
+    } finally {
+        client.release();
+    }
+}
+
 module.exports = {
     runStartupMigrations,
     ensurePropertyTypeTaxonomy,
@@ -910,4 +1000,5 @@ module.exports = {
     ensurePropertyMediaUrlConstraint,
     ensureListingHistoryTable,
     ensureListingPublishLog,
+    ensureFieldJobsInfra,
 };
