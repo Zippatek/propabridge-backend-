@@ -150,6 +150,32 @@ async function listVendors({ role, activeOnly = true } = {}) {
     return rows.map(mapVendor);
 }
 
+async function createVendor({ name, phone, role, notes } = {}) {
+    const trimmedName = String(name || '').trim();
+    const trimmedPhone = String(phone || '').trim();
+    const resolvedRole =
+        role === 'surveyor' || role === 'survey_legal' ? 'surveyor' : role === 'looker' ? 'looker' : null;
+
+    if (!trimmedName) {
+        throw Object.assign(new Error('name is required'), { status: 400 });
+    }
+    if (!trimmedPhone) {
+        throw Object.assign(new Error('phone is required'), { status: 400 });
+    }
+    if (!resolvedRole) {
+        throw Object.assign(new Error("role must be 'looker' or 'surveyor'"), { status: 400 });
+    }
+
+    const formatted = formatNigerianPhone(trimmedPhone) || trimmedPhone;
+    const { rows } = await pool.query(
+        `INSERT INTO field_vendors (name, phone, role, notes, active)
+         VALUES ($1, $2, $3, $4, true)
+         RETURNING *`,
+        [trimmedName, formatted, resolvedRole, notes ? String(notes).trim() : null],
+    );
+    return mapVendor(rows[0]);
+}
+
 async function listJobs({ listingId, status, limit = 100 } = {}) {
     const params = [];
     const where = [];
@@ -229,10 +255,73 @@ async function createJob({
     return mapRow(rows[0]);
 }
 
-function publicEvidenceUrl(token, baseUrl) {
-    const base = (baseUrl || process.env.FIELD_JOBS_PUBLIC_BASE || process.env.DASHBOARD_PUBLIC_URL || '')
+/**
+ * Reject listen/loopback/private hosts that Cloud Run / containers put in Host
+ * (e.g. http://0.0.0.0:8080). Public WhatsApp links must never use these.
+ */
+function isUntrustedPublicBase(raw) {
+    if (!raw || typeof raw !== 'string') return true;
+    const trimmed = raw.trim();
+    if (!trimmed) return true;
+    try {
+        const u = new URL(trimmed.includes('://') ? trimmed : `https://${trimmed}`);
+        const host = (u.hostname || '').toLowerCase();
+        if (!host) return true;
+        if (
+            host === 'localhost' ||
+            host === '127.0.0.1' ||
+            host === '0.0.0.0' ||
+            host === '::' ||
+            host === '::1' ||
+            host === '[::]' ||
+            host === '[::1]'
+        ) {
+            return true;
+        }
+        if (host.endsWith('.internal') || host.endsWith('.local')) return true;
+        // Private / link-local IPv4
+        if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) {
+            const parts = host.split('.').map((n) => Number(n));
+            if (parts.some((n) => Number.isNaN(n) || n > 255)) return true;
+            const [a, b] = parts;
+            if (a === 10 || a === 127 || a === 0) return true;
+            if (a === 192 && b === 168) return true;
+            if (a === 172 && b >= 16 && b <= 31) return true;
+            if (a === 169 && b === 254) return true;
+        }
+        return false;
+    } catch {
+        return true;
+    }
+}
+
+function envPublicBase() {
+    return (
+        process.env.FIELD_JOBS_PUBLIC_BASE ||
+        process.env.DASHBOARD_PUBLIC_URL ||
+        process.env.PUBLIC_DASHBOARD_URL ||
+        ''
+    )
         .trim()
         .replace(/\/+$/, '');
+}
+
+/**
+ * Prefer configured public dashboard URL over request-derived hosts.
+ * Never emit 0.0.0.0 / localhost / private hosts in vendor WhatsApp links.
+ */
+function resolvePublicBase(candidate) {
+    const fromEnv = envPublicBase();
+    // Production: always prefer configured public URL over request Origin/Host.
+    if (fromEnv && !isUntrustedPublicBase(fromEnv)) return fromEnv;
+
+    const cand = (candidate || '').trim().replace(/\/+$/, '');
+    if (cand && !isUntrustedPublicBase(cand)) return cand;
+    return '';
+}
+
+function publicEvidenceUrl(token, baseUrl) {
+    const base = resolvePublicBase(baseUrl);
     if (!base) return `/verify/field/${token}`;
     return `${base}/verify/field/${token}`;
 }
@@ -593,6 +682,7 @@ async function requestRedo(jobId, { notes } = {}) {
 
 module.exports = {
     listVendors,
+    createVendor,
     listJobs,
     getJobById,
     getJobByToken,
@@ -605,6 +695,8 @@ module.exports = {
     submitJob,
     requestRedo,
     publicEvidenceUrl,
+    resolvePublicBase,
+    isUntrustedPublicBase,
     checklistComplete,
     defaultChecklist,
     mapRow,

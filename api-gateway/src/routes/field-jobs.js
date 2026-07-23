@@ -27,13 +27,9 @@ function errStatus(err, fallback = 500) {
 
 function dashboardBaseFromReq(req) {
     const fromBody = req.body && req.body.publicBaseUrl;
-    if (fromBody) return String(fromBody).replace(/\/+$/, '');
-    return (
-        process.env.FIELD_JOBS_PUBLIC_BASE ||
-        process.env.DASHBOARD_PUBLIC_URL ||
-        process.env.PUBLIC_DASHBOARD_URL ||
-        ''
-    );
+    // Env (FIELD_JOBS_PUBLIC_BASE / DASHBOARD_PUBLIC_URL) wins over body/host
+    // when the candidate is 0.0.0.0 / localhost / private — see resolvePublicBase.
+    return fieldJobs.resolvePublicBase(fromBody ? String(fromBody) : '');
 }
 
 // ─── Admin ───────────────────────────────────────────────────────────────────
@@ -43,6 +39,16 @@ adminRouter.get('/vendors', verifyAdminRole, async (req, res) => {
         const role = req.query.role ? String(req.query.role) : undefined;
         const items = await fieldJobs.listVendors({ role, activeOnly: req.query.all !== '1' });
         res.json({ items });
+    } catch (err) {
+        res.status(errStatus(err)).json({ error: err.message });
+    }
+});
+
+adminRouter.post('/vendors', verifyAdminRole, async (req, res) => {
+    try {
+        const { name, phone, role, notes } = req.body || {};
+        const vendor = await fieldJobs.createVendor({ name, phone, role, notes });
+        res.status(201).json({ vendor });
     } catch (err) {
         res.status(errStatus(err)).json({ error: err.message });
     }
