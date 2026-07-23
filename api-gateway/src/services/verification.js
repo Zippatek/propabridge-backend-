@@ -248,6 +248,84 @@ const ALL_CHECKS = [
     checkPricePerSqmOutlier,
 ];
 
+/**
+ * Sync open findings for a verification without churning row IDs.
+ *
+ * Recheck used to DELETE all open rows then INSERT fresh UUIDs. Admins who
+ * still had the prior detail pane open would Waive/Resolve a stale id → 404.
+ * This upserts by `code` (keep existing open row id), drops duplicates, and
+ * deletes owned open codes that are no longer present.
+ *
+ * @param {object} client
+ * @param {string} verificationId
+ * @param {Array<{section:number,code:string,severity:string,message:string,payload?:object|null}>} findings
+ * @param {(code: string) => boolean} codeFilter which open finding codes this writer owns
+ */
+async function syncOpenFindings(client, verificationId, findings, codeFilter) {
+    const byCode = new Map();
+    for (const f of findings || []) {
+        if (f && f.code) byCode.set(String(f.code), f);
+    }
+
+    const { rows: existing } = await client.query(
+        `SELECT id, code FROM verification_findings
+         WHERE verification_id = $1 AND state = 'open'
+         ORDER BY created_at ASC`,
+        [verificationId]
+    );
+    const owned = existing.filter((r) => codeFilter(String(r.code || '')));
+    const existingByCode = new Map();
+    for (const r of owned) {
+        const code = String(r.code);
+        if (!existingByCode.has(code)) existingByCode.set(code, []);
+        existingByCode.get(code).push(r.id);
+    }
+
+    const synced = [];
+    for (const [code, f] of byCode) {
+        if (!codeFilter(code)) continue;
+        const ids = existingByCode.get(code) || [];
+        const payload = f.payload === undefined ? null : f.payload;
+        if (ids.length > 0) {
+            const keepId = ids[0];
+            const { rows } = await client.query(
+                `UPDATE verification_findings
+                 SET section = $1, severity = $2, message = $3, payload = $4
+                 WHERE id = $5
+                 RETURNING *`,
+                [f.section, f.severity, f.message, payload, keepId]
+            );
+            if (rows[0]) synced.push(rows[0]);
+            for (const dupId of ids.slice(1)) {
+                await client.query(`DELETE FROM verification_findings WHERE id = $1`, [dupId]);
+            }
+            existingByCode.delete(code);
+        } else {
+            const { rows } = await client.query(
+                `INSERT INTO verification_findings
+                    (verification_id, section, code, severity, message, payload)
+                 VALUES ($1,$2,$3,$4,$5,$6)
+                 RETURNING *`,
+                [verificationId, f.section, f.code, f.severity, f.message, payload]
+            );
+            if (rows[0]) synced.push(rows[0]);
+        }
+    }
+
+    for (const ids of existingByCode.values()) {
+        for (const id of ids) {
+            await client.query(`DELETE FROM verification_findings WHERE id = $1`, [id]);
+        }
+    }
+
+    return synced;
+}
+
+function isAnomalyFindingCode(code) {
+    const c = String(code || '');
+    return !c.startsWith('satellite.') && !c.startsWith('footprint.');
+}
+
 async function runAnomalyChecks(client, verificationId) {
     const { rows } = await client.query(
         `SELECT * FROM listing_verifications WHERE id = $1`,
@@ -255,12 +333,6 @@ async function runAnomalyChecks(client, verificationId) {
     );
     if (rows.length === 0) return [];
     const v = rows[0];
-
-    // Reset open findings — re-runs replace, not append.
-    await client.query(
-        `DELETE FROM verification_findings WHERE verification_id = $1 AND state = 'open'`,
-        [verificationId]
-    );
 
     const findings = [];
     for (const check of ALL_CHECKS) {
@@ -273,20 +345,9 @@ async function runAnomalyChecks(client, verificationId) {
         }
     }
 
-    if (findings.length === 0) return [];
-
-    const inserted = [];
-    for (const f of findings) {
-        const { rows: r } = await client.query(
-            `INSERT INTO verification_findings
-                (verification_id, section, code, severity, message, payload)
-             VALUES ($1,$2,$3,$4,$5,$6)
-             RETURNING *`,
-            [verificationId, f.section, f.code, f.severity, f.message, f.payload || null]
-        );
-        inserted.push(r[0]);
-    }
-    return inserted;
+    // Upsert by code — preserve open finding UUIDs so Waive/Resolve still work
+    // after recheck without a hard UI refresh.
+    return syncOpenFindings(client, verificationId, findings, isAnomalyFindingCode);
 }
 
 async function createSubmission(client, { listingId, agencyId, userId, body }) {
@@ -893,23 +954,13 @@ async function runOpenBuildingsCheck(client, verificationId) {
         }
     }
 
-    // Write findings (upsert-style: delete existing open footprint findings first).
-    await client.query(
-        `DELETE FROM verification_findings
-         WHERE verification_id = $1
-           AND code LIKE 'footprint.%'
-           AND state = 'open'`,
-        [verificationId]
+    // Upsert open footprint.* findings — keep row ids stable across rechecks.
+    await syncOpenFindings(
+        client,
+        verificationId,
+        findingsToWrite,
+        (code) => String(code).startsWith('footprint.')
     );
-
-    for (const f of findingsToWrite) {
-        await client.query(
-            `INSERT INTO verification_findings
-               (verification_id, section, code, severity, message, payload)
-             VALUES ($1, $2, $3, $4, $5, $6)`,
-            [verificationId, f.section, f.code, f.severity, f.message, f.payload]
-        );
-    }
 
     // §10 stats. imagery_source CHECK historically only allowed satellite vendors
     // (sentinel_2/planet/airbus/manual_drone). Writing google_open_buildings_v3
@@ -1127,18 +1178,19 @@ Return ONLY valid JSON:
             message: `AI confirms ${analysis.structures_visible} structure(s) on live imagery, consistent with a "${propType}" listing.` });
     }
 
-    // Replace prior open satellite findings (re-runs replace, not append).
-    await client.query(
-        `DELETE FROM verification_findings WHERE verification_id = $1 AND code LIKE 'satellite.%' AND state = 'open'`,
-        [verificationId]
+    // Upsert open satellite.* findings — keep row ids stable across rechecks.
+    await syncOpenFindings(
+        client,
+        verificationId,
+        toWrite.map((f) => ({
+            section: 10,
+            code: f.code,
+            severity: f.severity,
+            message: f.message,
+            payload: analysis,
+        })),
+        (code) => String(code).startsWith('satellite.')
     );
-    for (const f of toWrite) {
-        await client.query(
-            `INSERT INTO verification_findings (verification_id, section, code, severity, message, payload)
-             VALUES ($1, 10, $2, $3, $4, $5)`,
-            [verificationId, f.code, f.severity, f.message, JSON.stringify(analysis)]
-        );
-    }
 
     // 6. §10 audit fields.
     await client.query(

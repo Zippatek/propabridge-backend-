@@ -773,22 +773,52 @@ router.post('/verifications/:listingId/recheck', verifyAdminRole, async (req, re
 // Resolve a single finding. Reviewer says either 'resolved' (the issue was
 // fixed) or 'waived' (we accept the risk; mandatory note).
 router.patch('/findings/:findingId', verifyAdminRole, async (req, res) => {
-    const { state, note } = req.body || {};
+    const body = req.body || {};
+    // Accept `status` as a legacy alias — some clients sent {"status":"waived"}.
+    const state = body.state || body.status;
+    const note = body.note;
     if (!['resolved', 'waived', 'acknowledged'].includes(state)) {
         return res.status(400).json({ error: "state must be one of 'resolved','waived','acknowledged'" });
     }
-    if (state === 'waived' && !note) {
+    if (state === 'waived' && !(note && String(note).trim())) {
         return res.status(400).json({ error: 'A note is required when waiving a finding.' });
     }
+    const findingId = String(req.params.findingId || '').trim();
     try {
+        // Idempotent: already in the requested state → success.
+        const { rows: current } = await pool.query(
+            `SELECT * FROM verification_findings WHERE id::text = $1 LIMIT 1`,
+            [findingId]
+        );
+        if (current.length === 0) {
+            return res.status(404).json({
+                error: 'Finding not found',
+                hint: 'It may have been cleared by a recheck — refresh the verification detail.',
+            });
+        }
+        if (current[0].state === state) {
+            let trust = null;
+            try {
+                trust = await verification.computeTrustScore(pool, current[0].verification_id);
+            } catch (e) {
+                console.warn('[findings] trust recompute failed (non-fatal):', e.message);
+            }
+            return res.json({ ...current[0], trust });
+        }
+
         const { rows } = await pool.query(
             `UPDATE verification_findings
              SET state = $1, resolution_note = $2, resolved_at = NOW()
-             WHERE id = $3
+             WHERE id::text = $3
              RETURNING *`,
-            [state, note || null, req.params.findingId]
+            [state, note || null, findingId]
         );
-        if (rows.length === 0) return res.status(404).json({ error: 'Finding not found' });
+        if (rows.length === 0) {
+            return res.status(404).json({
+                error: 'Finding not found',
+                hint: 'It may have been cleared by a recheck — refresh the verification detail.',
+            });
+        }
         // Resolving/waiving a finding changes the trust math — recompute.
         let trust = null;
         try {
