@@ -1248,13 +1248,22 @@ router.get('/:id/satellite-analysis', requireAdmin, async (req, res) => {
         const model = genAI.getGenerativeModel({ model: process.env.GEMINI_VISION_MODEL || 'gemini-3.5-flash' });
 
         const propertyType = l.property_type || 'property';
-        const propertyTitle = l.title || '';
+        // Strip TEST / internal QA annotations from titles so Gemini does not
+        // treat seed-script labels (e.g. "coords mismatch") as imagery anomalies.
+        const rawTitle = String(l.title || '');
+        const sanitizedTitle = rawTitle
+            .replace(/\bTEST[-_\s]?[A-Z0-9-]+\b/gi, '')
+            .replace(/\([^)]*(coords?|mismatch|institutional|pin|qa|seed)[^)]*\)/gi, '')
+            .replace(/\s{2,}/g, ' ')
+            .trim();
         const prompt = `You are a senior property verification analyst for Propabridge, Nigeria's verification-first real estate platform. You are reviewing a high-resolution satellite image of a listing in Abuja, Nigeria to determine whether it is genuine and accurately described.
 
 Property details:
-- Title: ${propertyTitle || 'Not provided'}
 - Declared type: ${propertyType}
 - Coordinates: ${lat.toFixed(6)}, ${lng.toFixed(6)}
+${sanitizedTitle ? `- Marketing label (ignore for anomaly detection; judge imagery only): ${sanitizedTitle}` : ''}
+
+Important: Base anomalies ONLY on what is visible in the imagery. Do not invent anomalies from the marketing label or test annotations.
 
 Perform a comprehensive satellite analysis and return ONLY valid JSON with this exact structure:
 {

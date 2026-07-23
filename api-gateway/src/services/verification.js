@@ -273,7 +273,29 @@ async function syncOpenFindings(client, verificationId, findings, codeFilter) {
          ORDER BY created_at ASC`,
         [verificationId]
     );
-    const owned = existing.filter((r) => codeFilter(String(r.code || '')));
+    // Waived findings must not spawn a second open row on recheck — waiver is sticky
+    // until an admin explicitly reopens. Resolved/acknowledged may reopen if still present.
+    const { rows: waivedRows } = await client.query(
+        `SELECT DISTINCT code FROM verification_findings
+         WHERE verification_id = $1 AND state = 'waived'`,
+        [verificationId]
+    );
+    const waivedCodes = new Set(
+        waivedRows
+            .map((r) => String(r.code || ''))
+            .filter((c) => c && codeFilter(c))
+    );
+
+    // Drop any open rows that already have a sticky waiver (heals prior duplicates).
+    for (const r of existing) {
+        const code = String(r.code || '');
+        if (waivedCodes.has(code) && codeFilter(code)) {
+            await client.query(`DELETE FROM verification_findings WHERE id = $1`, [r.id]);
+        }
+    }
+
+    const owned = existing
+        .filter((r) => codeFilter(String(r.code || '')) && !waivedCodes.has(String(r.code || '')));
     const existingByCode = new Map();
     for (const r of owned) {
         const code = String(r.code);
@@ -284,6 +306,15 @@ async function syncOpenFindings(client, verificationId, findings, codeFilter) {
     const synced = [];
     for (const [code, f] of byCode) {
         if (!codeFilter(code)) continue;
+        // Respect sticky waiver — do not re-open the same code.
+        if (waivedCodes.has(code)) {
+            const ids = existingByCode.get(code) || [];
+            for (const dupId of ids) {
+                await client.query(`DELETE FROM verification_findings WHERE id = $1`, [dupId]);
+            }
+            existingByCode.delete(code);
+            continue;
+        }
         const ids = existingByCode.get(code) || [];
         const payload = f.payload === undefined ? null : f.payload;
         if (ids.length > 0) {

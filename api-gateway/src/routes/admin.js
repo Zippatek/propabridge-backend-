@@ -639,6 +639,33 @@ router.get('/verifications/:listingId', verifyAdminRole, async (req, res) => {
         );
         if (lrows.length === 0) return res.status(404).json({ error: 'Property not found' });
 
+        // Attach property_media URLs so Verification OS / UI see cover + gallery
+        // even when properties.images JSONB is empty.
+        const listing = lrows[0];
+        try {
+            const { rows: mediaRows } = await pool.query(
+                `SELECT url FROM property_media
+                 WHERE property_id::text = $1
+                 ORDER BY position ASC NULLS LAST, created_at ASC NULLS LAST`,
+                [listingId]
+            );
+            const mediaUrls = mediaRows.map((r) => r.url).filter(Boolean);
+            const existingImages = Array.isArray(listing.images) ? listing.images : [];
+            const merged = [];
+            const pushUrl = (u) => {
+                if (typeof u === 'string' && u.trim() && !merged.includes(u.trim())) merged.push(u.trim());
+            };
+            for (const img of existingImages) {
+                if (typeof img === 'string') pushUrl(img);
+                else if (img && typeof img === 'object' && img.url) pushUrl(String(img.url));
+            }
+            for (const u of mediaUrls) pushUrl(u);
+            if (listing.cover_image_url) pushUrl(listing.cover_image_url);
+            if (merged.length > 0) listing.images = merged;
+        } catch (mediaErr) {
+            console.warn('[GET /admin/verifications/:id] property_media attach skipped:', mediaErr.message);
+        }
+
         const { rows: vrows } = await pool.query(
             `SELECT lv.*
              FROM listing_verifications lv
@@ -671,7 +698,7 @@ router.get('/verifications/:listingId', verifyAdminRole, async (req, res) => {
             documents = dr.rows;
         }
 
-        res.json({ listing: lrows[0], verification: verificationRow, findings, documents });
+        res.json({ listing, verification: verificationRow, findings, documents });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
