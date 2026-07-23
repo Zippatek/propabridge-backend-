@@ -188,7 +188,10 @@ CREATE TABLE IF NOT EXISTS listing_verifications (
 
     -- §10 Geospatial cross-check (output of U-Net + Sentinel-2) -----------
     imagery_source              VARCHAR
-                                    CHECK (imagery_source IN ('sentinel_2','planet','airbus','manual_drone')),
+                                    CHECK (imagery_source IN (
+                                        'sentinel_2','planet','airbus','manual_drone',
+                                        'google_open_buildings_v3','google_maps_static'
+                                    )),
     imagery_date                DATE,
     imagery_cloud_cover_pct     NUMERIC,
     detected_built_footprint_sqm NUMERIC,

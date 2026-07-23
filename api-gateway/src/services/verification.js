@@ -54,6 +54,36 @@ function pickFields(body) {
     return out;
 }
 
+/**
+ * Isolate a SQL-using sub-operation so a failure does not abort the outer txn.
+ * Catching a query error in JS alone leaves Postgres in "aborted transaction".
+ */
+async function withSavepoint(client, name, fn) {
+    const sp = String(name || 'sp').replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 60) || 'sp';
+    let spActive = false;
+    try {
+        await client.query(`SAVEPOINT ${sp}`);
+        spActive = true;
+    } catch {
+        // Not inside a transaction block — run without isolation.
+        return fn();
+    }
+    try {
+        const result = await fn();
+        await client.query(`RELEASE SAVEPOINT ${sp}`);
+        return result;
+    } catch (err) {
+        if (spActive) {
+            try {
+                await client.query(`ROLLBACK TO SAVEPOINT ${sp}`);
+            } catch (rollbackErr) {
+                console.warn(`[verification] ROLLBACK TO ${sp} failed:`, rollbackErr.message);
+            }
+        }
+        throw err;
+    }
+}
+
 async function insertVerification(client, listingId, fields) {
     const cols = ['listing_id', ...Object.keys(fields)];
     const placeholders = cols.map((_, i) => `$${i + 1}`);
@@ -234,8 +264,13 @@ async function runAnomalyChecks(client, verificationId) {
 
     const findings = [];
     for (const check of ALL_CHECKS) {
-        const f = await check(client, v);
-        if (f) findings.push(f);
+        const checkName = check.name || 'anomaly_check';
+        try {
+            const f = await withSavepoint(client, `sp_${checkName}`, () => check(client, v));
+            if (f) findings.push(f);
+        } catch (e) {
+            console.warn(`[anomaly] ${checkName} failed (non-fatal):`, e.message);
+        }
     }
 
     if (findings.length === 0) return [];
@@ -643,8 +678,8 @@ function bootstrapVerificationFieldsFromProperty(p) {
 async function ensureVerificationRow(client, listingId) {
     const lid = String(listingId).trim();
 
-    // Look up the property first so we can match verification rows keyed on
-    // either the numeric/uuid id OR the PB-prefixed property_id.
+    // Full property row — admin-created void listings often lack a verification
+    // row; match by numeric id or PB property_id; bootstrap needs address/city/type.
     const { rows: props } = await client.query(
         `SELECT * FROM properties WHERE id::text = $1 OR property_id = $1 LIMIT 1`,
         [lid]
@@ -652,6 +687,7 @@ async function ensureVerificationRow(client, listingId) {
     if (props.length === 0) return null;
     const p = props[0];
     const canonicalId = p.property_id || String(p.id);
+    const intId = String(p.id);
     const candidates = Array.from(new Set([lid, String(p.id), canonicalId].filter(Boolean)));
 
     const { rows: existing } = await client.query(
@@ -663,14 +699,19 @@ async function ensureVerificationRow(client, listingId) {
     );
     if (existing.length > 0) return existing[0].id;
 
+    // Insert a new row if none exists (admin-created / intake may skip createSubmission)
     const body = bootstrapVerificationFieldsFromProperty(p);
-    const fields = pickFields(body);
+    const fields = sanitizeSubmissionFields(body);
     fields.submitted_by_agency_id = p.agency_id || null;
     if (!fields.submission_channel) fields.submission_channel = 'portal';
     if (!fields.intent) fields.intent = 'for_sale';
+    if (!fields.address_line) fields.address_line = 'Address on file';
+    if (!fields.city) fields.city = 'Unknown';
 
     try {
-        const row = await insertVerification(client, canonicalId, fields);
+        const row = await withSavepoint(client, 'sp_ensure_verification', () =>
+            insertVerification(client, canonicalId, fields)
+        );
         return row.id;
     } catch (e) {
         if (e.code === '23505') {
@@ -683,6 +724,26 @@ async function ensureVerificationRow(client, listingId) {
             );
             if (again.length > 0) return again[0].id;
         }
+        // Last resort: try integer listing_id key if PB-string insert failed (type/constraint).
+        if (canonicalId !== intId) {
+            try {
+                const row = await withSavepoint(client, 'sp_ensure_verification_int', () =>
+                    insertVerification(client, intId, fields)
+                );
+                return row.id;
+            } catch (e2) {
+                if (e2.code === '23505') {
+                    const { rows: again } = await client.query(
+                        `SELECT id FROM listing_verifications WHERE listing_id::text = $1 OR listing_id::text = $2`,
+                        [canonicalId, intId]
+                    );
+                    if (again.length > 0) return again[0].id;
+                }
+                console.error('[ensureVerificationRow] insert failed:', e.message, e2.message);
+                throw e2;
+            }
+        }
+        console.error('[ensureVerificationRow] insert failed:', e.message);
         throw e;
     }
 }
@@ -723,14 +784,18 @@ async function runOpenBuildingsCheck(client, verificationId) {
     }
 
     // 2. Check dataset availability.
+    // Must use a SAVEPOINT: a missing-table error aborts the outer transaction
+    // even if we catch the exception in JS.
     let datasetReady = false;
     try {
-        const { rows: cnt } = await client.query(
-            `SELECT COUNT(*)::int AS n FROM building_footprints_abuja LIMIT 1`
-        );
-        datasetReady = cnt[0]?.n > 0;
+        await withSavepoint(client, 'sp_ob_dataset_probe', async () => {
+            const { rows: cnt } = await client.query(
+                `SELECT COUNT(*)::int AS n FROM building_footprints_abuja LIMIT 1`
+            );
+            datasetReady = cnt[0]?.n > 0;
+        });
     } catch {
-        // Table doesn't exist yet.
+        // Table doesn't exist yet (or not readable) — leave datasetReady false.
         datasetReady = false;
     }
 
@@ -846,15 +911,30 @@ async function runOpenBuildingsCheck(client, verificationId) {
         );
     }
 
-    // Also update §10 stats in the verification record for audit trail.
+    // §10 stats. imagery_source CHECK historically only allowed satellite vendors
+    // (sentinel_2/planet/airbus/manual_drone). Writing google_open_buildings_v3
+    // aborted the whole recheck txn — set footprint always; set imagery_source
+    // only when the widened constraint is present (startup auto-migrate).
     await client.query(
         `UPDATE listing_verifications
          SET detected_built_footprint_sqm = $1,
-             imagery_source               = 'google_open_buildings_v3',
              updated_at                   = NOW()
          WHERE id = $2`,
         [footprintArea || null, verificationId]
     );
+    try {
+        await withSavepoint(client, 'sp_ob_imagery_source', () =>
+            client.query(
+                `UPDATE listing_verifications
+                 SET imagery_source = 'google_open_buildings_v3',
+                     updated_at = NOW()
+                 WHERE id = $1`,
+                [verificationId]
+            )
+        );
+    } catch (e) {
+        console.warn('[open-buildings] imagery_source update skipped:', e.message);
+    }
 
     return {
         status: 'complete',
@@ -878,7 +958,7 @@ async function runOpenBuildingsCheck(client, verificationId) {
  */
 async function runSatelliteVisionCheck(client, verificationId) {
     const https = require('https');
-    const googleKey = process.env.GOOGLE_MAPS_KEY || process.env.GOOGLE_CLOUD_API_KEY || '';
+    const googleKey = process.env.GOOGLE_MAPS_KEY || process.env.GOOGLE_MAPS_API_KEY || process.env.GOOGLE_CLOUD_API_KEY || '';
     const geminiKey = process.env.GEMINI_API_KEY || '';
     if (!googleKey || !geminiKey) {
         return { status: 'unavailable', note: 'GOOGLE_MAPS_KEY / GEMINI_API_KEY not configured' };

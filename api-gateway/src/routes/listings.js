@@ -1201,7 +1201,7 @@ router.get('/:id/satellite-analysis', requireAdmin, async (req, res) => {
 
         // Resolve Google Maps key — try dedicated key first, then fall back to GEMINI_API_KEY
         // (works when the GCP project has both Maps Static and Generative AI enabled)
-        const googleKey = process.env.GOOGLE_MAPS_KEY || process.env.GOOGLE_CLOUD_API_KEY || process.env.GEMINI_API_KEY || '';
+        const googleKey = process.env.GOOGLE_MAPS_KEY || process.env.GOOGLE_MAPS_API_KEY || process.env.GOOGLE_CLOUD_API_KEY || process.env.GEMINI_API_KEY || '';
 
         if (!googleKey) {
             return res.status(503).json({ error: 'No Google API key configured for Maps Static API.' });

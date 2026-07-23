@@ -835,6 +835,40 @@ async function ensureListingHistoryTable() {
     }
 }
 
+/**
+ * Open Buildings recheck writes imagery_source='google_open_buildings_v3', but the
+ * 002-era CHECK only allowed satellite vendors. Without this widen, the UPDATE
+ * aborts the recheck transaction (even when JS catches the error).
+ */
+async function ensureListingVerificationImagerySource() {
+    const client = await pool.connect();
+    try {
+        await client.query(
+            `ALTER TABLE IF EXISTS listing_verifications
+                DROP CONSTRAINT IF EXISTS listing_verifications_imagery_source_check;`
+        ).catch(() => {});
+
+        await client.query(`
+            ALTER TABLE IF EXISTS listing_verifications
+                ADD CONSTRAINT listing_verifications_imagery_source_check
+                CHECK (
+                    imagery_source IS NULL OR imagery_source IN (
+                        'sentinel_2',
+                        'planet',
+                        'airbus',
+                        'manual_drone',
+                        'google_open_buildings_v3',
+                        'google_maps_static'
+                    )
+                );
+        `).catch((e) =>
+            console.error('[Startup] listing_verifications imagery_source_check skipped (non-fatal):', e.message)
+        );
+    } finally {
+        client.release();
+    }
+}
+
 async function ensureListingPublishLog() {
     const client = await pool.connect();
     try {
@@ -862,6 +896,7 @@ module.exports = {
     runStartupMigrations,
     ensurePropertyTypeTaxonomy,
     ensureListingVerificationPropertyType,
+    ensureListingVerificationImagerySource,
     ensureNeighborhoodVerification,
     ensurePropertiesPropertyIdColumn,
     ensureAgencyIdentityColumns,

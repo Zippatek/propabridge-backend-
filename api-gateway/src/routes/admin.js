@@ -39,6 +39,35 @@ async function resolveListingIdForVerificationParam(db, rawParam) {
     return null;
 }
 
+/**
+ * Run fn inside a SAVEPOINT so a SQL failure does not abort the outer transaction.
+ * Postgres leaves the whole txn unusable after any error unless rolled back to a savepoint.
+ */
+async function withSavepoint(client, name, fn) {
+    const sp = String(name || 'sp').replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 60) || 'sp';
+    let spActive = false;
+    try {
+        await client.query(`SAVEPOINT ${sp}`);
+        spActive = true;
+    } catch {
+        return fn();
+    }
+    try {
+        const result = await fn();
+        await client.query(`RELEASE SAVEPOINT ${sp}`);
+        return result;
+    } catch (err) {
+        if (spActive) {
+            try {
+                await client.query(`ROLLBACK TO SAVEPOINT ${sp}`);
+            } catch (rollbackErr) {
+                console.warn(`[savepoint] ROLLBACK TO ${sp} failed:`, rollbackErr.message);
+            }
+        }
+        throw err;
+    }
+}
+
 // Admin auth — token read from ADMIN_BACKEND_TOKEN env var.
 // Falls back to 'supersecret-admin-token' so the service still works locally without a .env.
 const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
@@ -665,12 +694,20 @@ router.post('/verifications/:listingId/geospatial-recheck', verifyAdminRole, asy
             await client.query('ROLLBACK');
             return res.status(404).json({ error: 'Property not found' });
         }
-        const result = await verification.runGeospatialCheck(client, verificationId);
+        let result;
+        try {
+            result = await withSavepoint(client, 'sp_geo_check', () =>
+                verification.runGeospatialCheck(client, verificationId)
+            );
+        } catch (e) {
+            console.warn('[geospatial-recheck] check failed (non-fatal):', e.message);
+            result = { status: 'error', note: e.message };
+        }
         const trust = await verification.computeTrustScore(client, verificationId);
         await client.query('COMMIT');
         res.json({ ...result, trust });
     } catch (err) {
-        await client.query('ROLLBACK');
+        try { await client.query('ROLLBACK'); } catch { /* ignore */ }
         res.status(500).json({ error: err.message });
     } finally {
         client.release();
@@ -699,10 +736,12 @@ router.post('/verifications/:listingId/recheck', verifyAdminRole, async (req, re
         const findings = await verification.runAnomalyChecks(client, verificationId);
 
         // Run Google Open Buildings footprint check and persist findings.
-        // This is a best-effort addition — a failure here should not abort the recheck.
+        // Best-effort: SAVEPOINT so a SQL error does not poison the outer txn.
         let footprintResult = null;
         try {
-            footprintResult = await verification.runOpenBuildingsCheck(client, verificationId);
+            footprintResult = await withSavepoint(client, 'sp_recheck_footprint', () =>
+                verification.runOpenBuildingsCheck(client, verificationId)
+            );
         } catch (e) {
             console.warn('[recheck] Open Buildings check failed (non-fatal):', e.message);
         }
@@ -711,7 +750,9 @@ router.post('/verifications/:listingId/recheck', verifyAdminRole, async (req, re
         // findings + §10 fields. A failure here must not abort the recheck.
         let satelliteResult = null;
         try {
-            satelliteResult = await verification.runSatelliteVisionCheck(client, verificationId);
+            satelliteResult = await withSavepoint(client, 'sp_recheck_satellite', () =>
+                verification.runSatelliteVisionCheck(client, verificationId)
+            );
         } catch (e) {
             console.warn('[recheck] Satellite vision check failed (non-fatal):', e.message);
         }
@@ -722,7 +763,7 @@ router.post('/verifications/:listingId/recheck', verifyAdminRole, async (req, re
         await client.query('COMMIT');
         res.json({ findings, footprint_check: footprintResult, satellite_check: satelliteResult, trust });
     } catch (err) {
-        await client.query('ROLLBACK');
+        try { await client.query('ROLLBACK'); } catch { /* ignore */ }
         res.status(500).json({ error: err.message });
     } finally {
         client.release();
@@ -1483,7 +1524,7 @@ router.post('/manual-satellite-analysis', verifyAdminRole, async (req, res) => {
         return res.status(400).json({ error: 'Valid latitude and longitude are required.' });
     }
 
-    const googleKey = process.env.GOOGLE_MAPS_KEY || process.env.GOOGLE_CLOUD_API_KEY || process.env.GEMINI_API_KEY || '';
+    const googleKey = process.env.GOOGLE_MAPS_KEY || process.env.GOOGLE_MAPS_API_KEY || process.env.GOOGLE_CLOUD_API_KEY || process.env.GEMINI_API_KEY || '';
     if (!googleKey) return res.status(503).json({ error: 'No Google API key configured for Maps Static API.' });
 
     const geminiKey = process.env.GEMINI_API_KEY;
