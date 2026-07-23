@@ -38,7 +38,7 @@ async function lookupSession(token) {
     if (!token) return null;
     const tokenHash = hashToken(token);
     const result = await pool.query(
-        `SELECT s.agency_id, s.expires_at, a.id, a.name, a.email, a.status,
+        `SELECT s.agency_id, s.expires_at, a.id, a.name, a.email, a.phone, a.status,
                 a.commission_rate
          FROM agency_sessions s
          JOIN agencies a ON a.id = s.agency_id
@@ -59,8 +59,12 @@ async function lookupSession(token) {
 
     return {
         agency_id: row.agency_id,
+        id: row.id,
+        name: row.name,
         agency_name: row.name,
         agency_email: row.email,
+        email: row.email,
+        phone: row.phone || null,
         commission_rate: row.commission_rate,
         expires_at: row.expires_at,
     };

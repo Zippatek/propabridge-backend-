@@ -168,6 +168,25 @@ app.get('/api-status', async (req, res) => {
         return { error: err.message };
       }
     })(),
+    paystack: (() => {
+      const key = process.env.PAYSTACK_SECRET_KEY || '';
+      if (key && !key.includes('mock')) return 'configured';
+      return 'missing — PAYSTACK_SECRET_KEY required for plot payments (Monnify secret unused)';
+    })(),
+    calendar: (() => {
+      const hasRefresh = Boolean(process.env.GOOGLE_CALENDAR_REFRESH_TOKEN);
+      const hasKeyFile = Boolean(process.env.GOOGLE_APPLICATION_CREDENTIALS);
+      if (hasRefresh) return 'OAuth refresh token present';
+      if (hasKeyFile) return 'service account key file configured';
+      if (process.env.K_SERVICE) return 'ADC available on Cloud Run (lazy-init)';
+      return 'not configured';
+    })(),
+    email: (() => {
+      if (process.env.RESEND_API_KEY) return 'Resend configured';
+      if (process.env.SENDGRID_API_KEY) return 'SendGrid configured';
+      if (process.env.SMTP_HOST) return 'SMTP configured';
+      return 'not configured';
+    })(),
     endpoints: {
       chat: 'POST /ai/chat',
       session: 'GET /ai/session/:id',

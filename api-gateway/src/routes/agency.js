@@ -38,6 +38,7 @@ const {
     revokeSession,
     verifyAgencyToken,
 } = require('../services/agency-auth');
+const { sendWhatsApp, templates } = require('../services/twilio');
 const { getPropertyMedia, syncPropertyMedia, resolvePropertyMedia } = require('../services/db');
 const verification = require('../services/verification');
 
@@ -1371,24 +1372,92 @@ router.post('/inspections', verifyAgencyToken, async (req, res) => {
                 dateStr, timeStr || '10:00',
                 scheduledAt,
                 notes != null ? String(notes) : null,
-                agent_name || req.agency.name || null, agent_phone || null,
+                agent_name || req.agency.agency_name || req.agency.name || null, agent_phone || null,
                 status || null,
             ]
         );
         const saved = rows[0];
-        console.warn('[appointments] WhatsApp/email notification not sent — stub only', {
-            id: saved.id,
-            scheduled_at: saved.scheduled_at,
-            agency_id: saved.agency_id,
-            property_id: saved.property_id,
-        });
+        const property = {
+            title: property_title || saved.property_title || 'Property Viewing',
+            location: property_address || saved.property_address || 'Address on file',
+            address: property_address || saved.property_address || 'Address on file',
+        };
+        const apptDate = dateStr;
+        const apptTime = timeStr || '10:00';
+        const agentLabel = agent_name || req.agency.agency_name || req.agency.name || 'Propabridge Agent';
+
+        const notification = {
+            sent: false,
+            channel: null,
+            buyer: null,
+            agent: null,
+            warning: null,
+        };
+
+        if (leadPhone) {
+            try {
+                const buyerResult = await sendWhatsApp(
+                    leadPhone,
+                    templates.viewingConfirmation(leadName, property, apptDate, apptTime, agentLabel),
+                );
+                const buyerMock = Boolean(buyerResult?.mock)
+                    || (buyerResult?.sid && String(buyerResult.sid).startsWith('mock_'));
+                notification.buyer = {
+                    ok: !buyerMock,
+                    sid: buyerResult?.sid || null,
+                    mock: buyerMock,
+                    error: buyerMock ? 'WhatsApp mock mode — message not delivered' : null,
+                };
+                if (!buyerMock) {
+                    notification.sent = true;
+                    notification.channel = 'whatsapp';
+                } else {
+                    notification.warning = 'Buyer WhatsApp ran in mock mode — message not delivered';
+                }
+            } catch (waErr) {
+                notification.buyer = { ok: false, sid: null, mock: false, error: waErr.message };
+                notification.warning = `Buyer WhatsApp failed: ${waErr.message}`;
+                console.warn('[agency/inspections] buyer WhatsApp failed:', waErr.message);
+            }
+        } else {
+            notification.warning = 'Inspection saved; no buyer phone — WhatsApp skipped';
+        }
+
+        const agentNotifyPhone = agent_phone || req.agency.phone || null;
+        if (agentNotifyPhone) {
+            try {
+                const agentMsg = [
+                    `📅 *New inspection booked*`,
+                    ``,
+                    `Buyer: ${leadName}${leadPhone ? ` (${leadPhone})` : ''}`,
+                    `Property: ${property.title}`,
+                    `📍 ${property.location}`,
+                    `📅 ${apptDate} at ${apptTime}`,
+                    ``,
+                    `— Propabridge Agency Portal`,
+                ].join('\n');
+                const agentResult = await sendWhatsApp(agentNotifyPhone, agentMsg);
+                const agentMock = Boolean(agentResult?.mock)
+                    || (agentResult?.sid && String(agentResult.sid).startsWith('mock_'));
+                notification.agent = {
+                    ok: !agentMock,
+                    sid: agentResult?.sid || null,
+                    mock: agentMock,
+                    error: agentMock ? 'WhatsApp mock mode — message not delivered' : null,
+                };
+                if (!agentMock && !notification.sent) {
+                    notification.sent = true;
+                    notification.channel = 'whatsapp';
+                }
+            } catch (waErr) {
+                notification.agent = { ok: false, sid: null, mock: false, error: waErr.message };
+                console.warn('[agency/inspections] agent WhatsApp failed:', waErr.message);
+            }
+        }
+
         res.status(201).json({
             ...saved,
-            notification: {
-                sent: false,
-                channel: null,
-                warning: 'Inspection saved; buyer/agent WhatsApp notification not wired yet',
-            },
+            notification,
         });
     } catch (err) {
         res.status(500).json({ error: err.message });

@@ -40,6 +40,14 @@ const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token'
 const PAYSTACK_SECRET = process.env.PAYSTACK_SECRET_KEY || '';
 const HOLD_MINUTES = parseInt(process.env.PLOT_HOLD_MINUTES || '15', 10);
 
+function requirePaystackForPayments() {
+    if (PAYSTACK_SECRET && !PAYSTACK_SECRET.includes('mock')) return null;
+    if (process.env.NODE_ENV === 'production') {
+        return 'PAYSTACK_SECRET_KEY is not configured — cannot initialize plot payment. Add the live Paystack secret to propabridge-api-gateway (Monnify secret exists in Secret Manager but is unused by this codebase).';
+    }
+    return null;
+}
+
 const requireAdmin = (req, res, next) => {
     if (req.headers['x-admin-token'] !== ADMIN_TOKEN) {
         return res.status(401).json({ error: 'Unauthorized — admin token required' });
@@ -430,17 +438,37 @@ router.post('/reservations', requireAdmin, async (req, res) => {
         );
         await client.query('COMMIT');
 
-        let authorization_url = null;
-        if (PAYSTACK_SECRET && b.user_email) {
-            const init = await paystack('/transaction/initialize', 'POST', {
-                email: b.user_email,
-                amount: deposit * 100, // kobo
-                reference,
-                currency: 'NGN',
-                callback_url: b.callback_url || undefined,
-                metadata: { reservation_id: reservation.id, plot_id: b.plot_id, type: 'deposit' },
-            }).catch((e) => ({ status: false, message: e.message }));
-            authorization_url = init?.data?.authorization_url || null;
+        const paystackMissing = requirePaystackForPayments();
+        if (paystackMissing) {
+            return res.status(503).json({
+                error: paystackMissing,
+                reservation: { ...reservation, total_price: total, deposit_amount: deposit },
+                payment: { reference, amount: deposit, authorization_url: null },
+            });
+        }
+        if (!b.user_email) {
+            return res.status(400).json({
+                error: 'user_email is required to initialize Paystack checkout',
+                reservation: { ...reservation, total_price: total, deposit_amount: deposit },
+                payment: { reference, amount: deposit, authorization_url: null },
+            });
+        }
+
+        const init = await paystack('/transaction/initialize', 'POST', {
+            email: b.user_email,
+            amount: deposit * 100, // kobo
+            reference,
+            currency: 'NGN',
+            callback_url: b.callback_url || undefined,
+            metadata: { reservation_id: reservation.id, plot_id: b.plot_id, type: 'deposit' },
+        });
+        const authorization_url = init?.data?.authorization_url || null;
+        if (!authorization_url) {
+            return res.status(502).json({
+                error: init?.message || 'Paystack did not return an authorization_url',
+                reservation: { ...reservation, total_price: total, deposit_amount: deposit },
+                payment: { reference, amount: deposit, authorization_url: null },
+            });
         }
 
         res.json({
@@ -474,17 +502,31 @@ router.post('/payments/installment', verifyReservationAccess, async (req, res) =
              VALUES ($1,$2,$3,$4,$5,$6,'initialized')`,
             [r.id, r.plot_id, r.user_id, amount, type, reference]
         );
-        let authorization_url = null;
-        if (PAYSTACK_SECRET && (b.user_email || r.user_email)) {
-            const init = await paystack('/transaction/initialize', 'POST', {
-                email: b.user_email || r.user_email,
-                amount: amount * 100,
-                reference,
-                currency: 'NGN',
-                callback_url: b.callback_url || undefined,
-                metadata: { reservation_id: r.id, plot_id: r.plot_id, type },
-            }).catch((e) => ({ status: false, message: e.message }));
-            authorization_url = init?.data?.authorization_url || null;
+        const paystackMissing = requirePaystackForPayments();
+        if (paystackMissing) {
+            return res.status(503).json({ error: paystackMissing, payment: { reference, amount, authorization_url: null } });
+        }
+        const email = b.user_email || r.user_email;
+        if (!email) {
+            return res.status(400).json({
+                error: 'user_email is required to initialize Paystack checkout',
+                payment: { reference, amount, authorization_url: null },
+            });
+        }
+        const init = await paystack('/transaction/initialize', 'POST', {
+            email,
+            amount: amount * 100,
+            reference,
+            currency: 'NGN',
+            callback_url: b.callback_url || undefined,
+            metadata: { reservation_id: r.id, plot_id: r.plot_id, type },
+        });
+        const authorization_url = init?.data?.authorization_url || null;
+        if (!authorization_url) {
+            return res.status(502).json({
+                error: init?.message || 'Paystack did not return an authorization_url',
+                payment: { reference, amount, authorization_url: null },
+            });
         }
         res.json({ ok: true, payment: { reference, amount, authorization_url } });
     } catch (err) {
