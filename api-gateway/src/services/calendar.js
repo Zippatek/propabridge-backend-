@@ -11,7 +11,9 @@ let calendarInitError = null;
 function allowCalendarMock() {
     if (process.env.ALLOW_CALENDAR_MOCK === 'true') return true;
     if (process.env.ALLOW_CALENDAR_MOCK === 'false') return false;
-    return process.env.NODE_ENV !== 'production';
+    // Cloud Run / production never invents mock_ event IDs
+    if (process.env.K_SERVICE || process.env.NODE_ENV === 'production') return false;
+    return true;
 }
 
 function getCalendarClient() {
@@ -145,19 +147,32 @@ propabridge.com
         colorId: '9',
     };
 
-    const response = await cal.events.insert({
-        calendarId: CALENDAR_ID,
-        resource: event,
-        sendUpdates: 'all',
-    });
+    try {
+        const response = await cal.events.insert({
+            calendarId: CALENDAR_ID,
+            resource: event,
+            sendUpdates: 'all',
+        });
 
-    return {
-        event_id: response.data.id,
-        event_link: response.data.htmlLink,
-        start: response.data.start.dateTime,
-        end: response.data.end.dateTime,
-        mock: false,
-    };
+        if (!response?.data?.id) {
+            throw new Error('Google Calendar insert returned no event id');
+        }
+
+        return {
+            event_id: response.data.id,
+            event_link: response.data.htmlLink,
+            start: response.data.start.dateTime,
+            end: response.data.end.dateTime,
+            mock: false,
+        };
+    } catch (err) {
+        const msg = err.message || 'Google Calendar insert failed';
+        console.error(`[Calendar] create failed: ${msg}`);
+        if (!allowCalendarMock()) {
+            throw new Error(`Google Calendar create failed: ${msg}`);
+        }
+        return unavailableResult({ lead, property, date, time });
+    }
 }
 
 // ─── Cancel a viewing ────────────────────────────────────────────────────────

@@ -43,7 +43,7 @@ const HOLD_MINUTES = parseInt(process.env.PLOT_HOLD_MINUTES || '15', 10);
 function requirePaystackForPayments() {
     if (PAYSTACK_SECRET && !PAYSTACK_SECRET.includes('mock')) return null;
     if (process.env.NODE_ENV === 'production') {
-        return 'PAYSTACK_SECRET_KEY is not configured — cannot initialize plot payment. Add the live Paystack secret to propabridge-api-gateway (Monnify secret exists in Secret Manager but is unused by this codebase).';
+        return 'PAYSTACK_SECRET_KEY is not configured — cannot initialize plot payment. Add the live Paystack secret to propabridge-api-gateway.';
     }
     return null;
 }

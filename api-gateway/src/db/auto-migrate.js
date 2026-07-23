@@ -960,19 +960,31 @@ async function ensureFieldJobsInfra() {
         await client.query(`
             CREATE INDEX IF NOT EXISTS idx_field_jobs_evidence_token ON field_jobs (evidence_token);
         `);
-        await client.query(`
-            INSERT INTO field_vendors (name, phone, role, notes)
-            SELECT v.name, v.phone, v.role, v.notes
-            FROM (VALUES
-                ('Amina Looker — Abuja', '08031234567', 'looker', 'Demo Looker for Verification OS L3 jobs'),
-                ('Chidi Field Ops — Abuja', '08039876543', 'looker', 'Demo Looker residual coverage'),
-                ('Estate Survey Residual — FCT', '08035551234', 'surveyor', 'Demo L4 survey / legal residual')
-            ) AS v(name, phone, role, notes)
-            WHERE NOT EXISTS (
-                SELECT 1 FROM field_vendors fv
-                WHERE fv.phone = v.phone AND fv.role = v.role
-            );
-        `);
+        // Demo vendors: local/dev only. Never auto-seed on production Cloud Run.
+        if (process.env.NODE_ENV !== 'production' && !process.env.K_SERVICE) {
+            await client.query(`
+                INSERT INTO field_vendors (name, phone, role, notes, active)
+                SELECT v.name, v.phone, v.role, v.notes, true
+                FROM (VALUES
+                    ('Amina Looker — Abuja', '08031234567', 'looker', 'Demo Looker for Verification OS L3 jobs'),
+                    ('Chidi Field Ops — Abuja', '08039876543', 'looker', 'Demo Looker residual coverage'),
+                    ('Estate Survey Residual — FCT', '08035551234', 'surveyor', 'Demo L4 survey / legal residual')
+                ) AS v(name, phone, role, notes)
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM field_vendors fv
+                    WHERE fv.phone = v.phone AND fv.role = v.role
+                );
+            `);
+        } else {
+            // Deactivate known demo seed phones if they already exist in prod
+            await client.query(`
+                UPDATE field_vendors
+                SET active = false, updated_at = NOW()
+                WHERE active = true
+                  AND phone IN ('08031234567', '08039876543', '08035551234')
+                  AND (notes ILIKE '%Demo%' OR name ILIKE '%Demo%' OR name ILIKE '%Residual%');
+            `);
+        }
         await client.query('COMMIT');
     } catch (e) {
         await client.query('ROLLBACK').catch(() => {});

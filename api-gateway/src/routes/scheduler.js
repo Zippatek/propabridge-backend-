@@ -70,6 +70,7 @@ router.post('/book', async (req, res) => {
         }
 
         let calendarEvent = null;
+        let calendarError = null;
         try {
             calendarEvent = await createViewingEvent({
                 lead: { name: lead_name, phone: lead_phone, email: lead_email, session_id },
@@ -77,8 +78,31 @@ router.post('/book', async (req, res) => {
                 date: apptDate,
                 time: apptTime,
             });
+            if (calendarEvent?.mock || (calendarEvent?.event_id && String(calendarEvent.event_id).startsWith('mock_'))) {
+                calendarError = calendarEvent.warning || 'Calendar returned a mock event id (dev-only)';
+                if (process.env.NODE_ENV === 'production' || process.env.K_SERVICE) {
+                    throw new Error(calendarError);
+                }
+            } else if (calendarEvent?.skipped || !calendarEvent?.event_id) {
+                calendarError = calendarEvent?.warning || 'Google Calendar event was not created';
+                if (process.env.NODE_ENV === 'production' || process.env.K_SERVICE) {
+                    console.error('[scheduler/book] Calendar fail-loud:', calendarError);
+                    return res.status(503).json({
+                        error: calendarError,
+                        calendar_configured: false,
+                    });
+                }
+            }
         } catch (e) {
-            console.warn('Calendar unavailable (non-critical):', e.message);
+            calendarError = e.message;
+            if (process.env.NODE_ENV === 'production' || process.env.K_SERVICE) {
+                console.error('[scheduler/book] Calendar unavailable:', e.message);
+                return res.status(503).json({
+                    error: `Google Calendar booking failed: ${e.message}`,
+                    calendar_configured: false,
+                });
+            }
+            console.warn('Calendar unavailable (non-critical in non-prod):', e.message);
         }
 
 
@@ -135,7 +159,9 @@ router.post('/book', async (req, res) => {
         res.json({
             success: true,
             appointment: appt,
+            calendar_event_id: calendarEvent?.event_id || null,
             calendar_link: calendarEvent?.event_link || null,
+            calendar_warning: calendarError || calendarEvent?.warning || null,
             whatsapp_sent: whatsappSent,
             whatsapp_error: whatsappError,
         });

@@ -217,6 +217,11 @@ async function sendSMS(phone, message) {
     const to = formatNigerianPhone(phone);
     if (!to) throw new Error('Invalid phone number');
 
+    const from = process.env.TWILIO_SMS_NUMBER || process.env.TWILIO_SMS_FROM;
+    if (!from) {
+        throw new Error('TWILIO_SMS_FROM / TWILIO_SMS_NUMBER is not configured');
+    }
+
     const twilioClient = getClient();
     if (!twilioClient) {
         return mockResult('SMS', to, message);
@@ -224,7 +229,7 @@ async function sendSMS(phone, message) {
 
     return await twilioClient.messages.create({
         body: message,
-        from: process.env.TWILIO_SMS_NUMBER || process.env.TWILIO_SMS_FROM,
+        from,
         to,
     });
 }

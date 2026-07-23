@@ -50,15 +50,5 @@ CREATE INDEX IF NOT EXISTS idx_field_jobs_status ON field_jobs (status);
 CREATE INDEX IF NOT EXISTS idx_field_jobs_created_at ON field_jobs (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_field_jobs_evidence_token ON field_jobs (evidence_token);
 
--- Demo vendors (idempotent by phone+role)
-INSERT INTO field_vendors (name, phone, role, notes)
-SELECT v.name, v.phone, v.role, v.notes
-FROM (VALUES
-    ('Amina Looker — Abuja', '08031234567', 'looker', 'Demo Looker for Verification OS L3 jobs'),
-    ('Chidi Field Ops — Abuja', '08039876543', 'looker', 'Demo Looker residual coverage'),
-    ('Estate Survey Residual — FCT', '08035551234', 'surveyor', 'Demo L4 survey / legal residual')
-) AS v(name, phone, role, notes)
-WHERE NOT EXISTS (
-    SELECT 1 FROM field_vendors fv
-    WHERE fv.phone = v.phone AND fv.role = v.role
-);
+-- Demo vendors are seeded only by auto-migrate.js when NODE_ENV !== production.
+-- Do not INSERT demo vendors here — production must use Add Vendor UI.
