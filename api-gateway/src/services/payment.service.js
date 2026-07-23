@@ -4,11 +4,11 @@ const crypto = require('crypto');
 
 function resolvePaystackSecret() {
   const secret = process.env.PAYSTACK_SECRET_KEY;
-  if (secret && !secret.includes('mock')) return secret;
-  if (process.env.NODE_ENV === 'production') {
-    throw new Error('PAYSTACK_SECRET_KEY is not configured for production payments');
+  if (secret && !secret.includes('mock') && !secret.includes('sk_test_mock')) {
+    return secret;
   }
-  return secret || 'sk_test_mock_secret_key';
+  // Never invent a mock secret — callers must fail loud when payments are attempted.
+  throw new Error('PAYSTACK_SECRET_KEY is not configured for payments');
 }
 
 const PAYSTACK_BASE_URL = 'https://api.paystack.co';
@@ -27,7 +27,10 @@ class PaymentService {
           amount: amount * 100, // Paystack expects amount in Kobo
           reference,
           metadata,
-          callback_url: `${process.env.NEXTAUTH_URL || 'http://localhost:3000'}/portal/payments/verify`
+          callback_url:
+            metadata.callback_url ||
+            process.env.PAYSTACK_CALLBACK_URL ||
+            `${process.env.DASHBOARD_PUBLIC_URL || process.env.NEXTAUTH_URL || 'https://app.propabridge.com'}/dashboard/plots`
         },
         {
           headers: {
