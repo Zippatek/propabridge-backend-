@@ -1,0 +1,152 @@
+/**
+ * Authenticated capture admin + public evidence routes (L2).
+ *
+ * Admin:  /admin/authenticated-captures
+ * Public: /authenticated-captures/public
+ */
+
+const express = require('express');
+const captures = require('../services/authenticatedCaptures');
+
+const adminRouter = express.Router();
+const publicRouter = express.Router();
+
+const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
+
+function verifyAdminRole(req, res, next) {
+    const adminToken = req.headers['x-admin-token'];
+    if (!adminToken || adminToken !== ADMIN_TOKEN) {
+        return res.status(403).json({ success: false, message: 'Forbidden. Admin role required.' });
+    }
+    next();
+}
+
+function errStatus(err, fallback = 500) {
+    return err && err.status ? err.status : fallback;
+}
+
+adminRouter.post('/', verifyAdminRole, async (req, res) => {
+    try {
+        const { listingId, radiusM, lat, lng, forceNew, requiredShots, createdBy } = req.body || {};
+        const geofence =
+            lat != null && lng != null
+                ? { lat, lng, radiusM: radiusM ?? 200 }
+                : null;
+        const result = await captures.createSession({
+            listingId,
+            requiredShots,
+            geofence,
+            createdBy: createdBy || 'verification-os',
+            forceNew: !!forceNew,
+        });
+        res.status(result.reused ? 200 : 201).json(result);
+    } catch (err) {
+        res.status(errStatus(err)).json({ error: err.message });
+    }
+});
+
+adminRouter.get('/', verifyAdminRole, async (req, res) => {
+    try {
+        const listingId = req.query.listingId ? String(req.query.listingId) : null;
+        if (!listingId) {
+            return res.status(400).json({ error: 'listingId required' });
+        }
+        const items = await captures.listForListing(listingId);
+        const active = await captures.getActiveForListing(listingId);
+        res.json({ items, active });
+    } catch (err) {
+        res.status(errStatus(err)).json({ error: err.message });
+    }
+});
+
+adminRouter.post('/certificates', verifyAdminRole, async (req, res) => {
+    try {
+        const cert = await captures.upsertCertificate(req.body || {});
+        res.status(201).json({ certificate: cert });
+    } catch (err) {
+        res.status(errStatus(err)).json({ error: err.message });
+    }
+});
+
+adminRouter.get('/certificates/:id', verifyAdminRole, async (req, res) => {
+    try {
+        const cert = await captures.getCertificate(req.params.id);
+        if (!cert) return res.status(404).json({ error: 'Not found' });
+        res.json({ certificate: cert });
+    } catch (err) {
+        res.status(errStatus(err)).json({ error: err.message });
+    }
+});
+
+adminRouter.get('/certificates', verifyAdminRole, async (req, res) => {
+    try {
+        const listingId = req.query.listingId ? String(req.query.listingId) : null;
+        if (!listingId) {
+            return res.status(400).json({ error: 'listingId required' });
+        }
+        const certificate = await captures.getCertificateForListing(listingId);
+        res.json({ listingId, certificate });
+    } catch (err) {
+        res.status(errStatus(err)).json({ error: err.message });
+    }
+});
+
+publicRouter.get('/:token', async (req, res) => {
+    try {
+        const session = await captures.getByToken(req.params.token);
+        if (!session) return res.status(404).json({ error: 'Capture session not found' });
+        res.json({
+            token: session.token,
+            listingId: session.listingId,
+            status: session.status,
+            requiredShots: session.requiredShots,
+            shots: session.shots.map((s) => ({
+                kind: s.kind,
+                capturedAt: s.capturedAt,
+                geofenceOk: s.antiSpoof?.geofenceOk,
+                hasUrl: captures.isRealEvidenceUrl(s.url),
+            })),
+            geofence: session.geofence
+                ? { radiusM: session.geofence.radiusM, hasCenter: true }
+                : null,
+            remaining: session.requiredShots.filter(
+                (k) => !session.shots.some((s) => s.kind === k),
+            ),
+        });
+    } catch (err) {
+        res.status(errStatus(err)).json({ error: err.message });
+    }
+});
+
+publicRouter.post('/:token/shots', async (req, res) => {
+    try {
+        const body = req.body || {};
+        const result = await captures.addShot(req.params.token, {
+            kind: body.kind,
+            imageDataUrl: body.imageDataUrl,
+            lat: body.lat,
+            lng: body.lng,
+            accuracyM: body.accuracyM,
+            heading: body.heading,
+            pictureOfPicture: body.pictureOfPicture,
+            livenessOk: body.livenessOk,
+        });
+        res.status(201).json({
+            ok: true,
+            antiSpoofOk: result.antiSpoofOk,
+            geofenceOk: result.geofenceOk,
+            complete: result.complete,
+            remaining: result.remaining,
+            session: {
+                token: result.session.token,
+                listingId: result.session.listingId,
+                status: result.session.status,
+                shotsCount: result.session.shots.length,
+            },
+        });
+    } catch (err) {
+        res.status(errStatus(err)).json({ error: err.message });
+    }
+});
+
+module.exports = { adminRouter, publicRouter };

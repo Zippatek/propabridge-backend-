@@ -115,6 +115,14 @@ app.use('/admin/property-audit', require('./routes/property-audit'));
   app.use('/admin/field-jobs', fieldJobsAdmin);
   app.use('/field-jobs/public', fieldJobsPublic);
 }
+{
+  const {
+    adminRouter: authCapturesAdmin,
+    publicRouter: authCapturesPublic,
+  } = require('./routes/authenticated-captures');
+  app.use('/admin/authenticated-captures', authCapturesAdmin);
+  app.use('/authenticated-captures/public', authCapturesPublic);
+}
 app.use('/agency', require('./routes/agency'));
 
 // —— PRIVATE routes —— (buyer dashboard proxy; require trusted Next.js origin)
@@ -222,7 +230,7 @@ server.listen(PORT, async () => {
     console.error('[Startup] Database connection failed:', e.message);
   }
   try {
-    const { runStartupMigrations, ensurePropertiesPropertyIdColumn, ensureAgencyIdentityColumns, ensureDeveloperConsolidation, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns, ensurePropertyTextMetadataAndAuditTables, ensureOpenBuildingsInfra, ensureLandMapInfra, ensurePaymentInfra, ensurePropertyMediaUrlConstraint, ensurePropertyTypeTaxonomy, ensureListingVerificationPropertyType, ensureListingVerificationImagerySource, ensureNeighborhoodVerification, ensureListingPublishLog, ensureFieldJobsInfra } = require('./db/auto-migrate');
+    const { runStartupMigrations, ensurePropertiesPropertyIdColumn, ensureAgencyIdentityColumns, ensureDeveloperConsolidation, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns, ensurePropertyTextMetadataAndAuditTables, ensureOpenBuildingsInfra, ensureLandMapInfra, ensurePaymentInfra, ensurePropertyMediaUrlConstraint, ensurePropertyTypeTaxonomy, ensureListingVerificationPropertyType, ensureListingVerificationImagerySource, ensureNeighborhoodVerification, ensureListingPublishLog, ensureFieldJobsInfra, ensureAuthenticatedCapturesInfra } = require('./db/auto-migrate');
     try {
       const r = await runStartupMigrations();
       if (r.applied > 0) {
@@ -274,6 +282,9 @@ server.listen(PORT, async () => {
     );
     await ensureFieldJobsInfra().catch(e =>
       console.error('[Startup] field_jobs infra safeguard failed (non-fatal):', e.message)
+    );
+    await ensureAuthenticatedCapturesInfra().catch(e =>
+      console.error('[Startup] authenticated_captures infra safeguard failed (non-fatal):', e.message)
     );
   } catch (e) {
     console.error('[Startup] Database safeguard failed:', e.message);
