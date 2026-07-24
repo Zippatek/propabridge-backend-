@@ -60,6 +60,25 @@ adminRouter.get('/', verifyAdminRole, async (req, res) => {
 });
 
 /**
+ * Push capture shots into property_media + stamp GPS on the property.
+ * Safe to re-run (idempotent). Used after uploads and for one-time backfill.
+ */
+adminRouter.post('/:token/sync-evidence', verifyAdminRole, async (req, res) => {
+    try {
+        const session = await captures.getByToken(req.params.token);
+        if (!session) return res.status(404).json({ error: 'Capture session not found' });
+        const result = await captures.syncCaptureEvidenceToProperty(session);
+        res.json({
+            ok: true,
+            capture: captures.summarizeCapture(session),
+            sync: result,
+        });
+    } catch (err) {
+        res.status(errStatus(err)).json({ error: err.message });
+    }
+});
+
+/**
  * Send capture link via WhatsApp (seller/agent).
  * Body: { phone, listingTitle?, publicBaseUrl? }
  */

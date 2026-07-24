@@ -14,7 +14,7 @@ function buildCaptureRequestMessage({ listingTitle, location, captureUrl }) {
         captureUrl,
         '',
         'Takes a few minutes. No agent visit needed.',
-        '— Propabridge Ops',
+        '— Propabridge Ops (notification only; not Propa AI)',
     ].join('\n');
 }
 
@@ -32,9 +32,15 @@ function buildMissingInfoMessage({ listingTitle, location, missingLines, capture
         body.push('Edit in your agency dashboard:', agencyEditUrl, '');
     }
     if (captureUrl) {
-        body.push('Or complete live photos here:', captureUrl, '');
+        body.push(
+            'For verified live photos (GPS + checklist — required for verification), open:',
+            captureUrl,
+            '',
+            'WhatsApp gallery photos alone are not enough for verification.',
+            '',
+        );
     }
-    body.push('Reply on WhatsApp if you need help.', '— Propabridge Ops');
+    body.push('Reply on WhatsApp if you need help.', '— Propabridge Ops (notification only; not Propa AI)');
     return body.join('\n');
 }
 
@@ -49,7 +55,7 @@ function buildCaptureReminderMessage({ listingTitle, location, captureUrl }) {
         captureUrl,
         '',
         'One reminder only — thank you.',
-        '— Propabridge Ops',
+        '— Propabridge Ops (notification only; not Propa AI)',
     ].join('\n');
 }
 
@@ -68,7 +74,7 @@ function buildAgencyInviteMessage({ agencyName, listingCount, inviteUrl }) {
         inviteUrl,
         '',
         'Upload photos, fix details, track verification — faster than WhatsApp one-by-one.',
-        '— Propabridge Ops',
+        '— Propabridge Ops (notification only; not Propa AI)',
     ].join('\n');
 }
 
@@ -101,7 +107,7 @@ function buildPriceSuggestionMessage({
         '',
         'No pressure — reply with a new ask if you want us to update it, or tell us if the price is firm (e.g. unit rate, short-let, or special terms).',
         '',
-        '— Propabridge Ops',
+        '— Propabridge Ops (notification only; not Propa AI)',
     ].join('\n');
 }
 

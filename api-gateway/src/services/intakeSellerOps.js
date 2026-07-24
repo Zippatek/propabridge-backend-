@@ -299,7 +299,7 @@ async function enqueuePendingForCapture(pending, { agencyId = null } = {}) {
                 await pool
                     .query(
                         `INSERT INTO property_media (property_id, url, position)
-                         VALUES ($1::uuid, $2, $3)`,
+                         VALUES ($1, $2, $3)`,
                         [listingId, url, i],
                     )
                     .catch(() => {});

@@ -162,6 +162,33 @@ async function getActiveForListing(listingId) {
     return mapCapture(rows[0]);
 }
 
+/**
+ * Reusable capture for invite / missing-info / resend.
+ * Includes complete sessions within maxAgeDays so ops keep the same URL
+ * after the seller finishes (forceNew / Regenerate is the only mint path).
+ */
+async function getReusableForListing(listingId, { maxAgeDays = 14 } = {}) {
+    const days = Math.max(1, Number(maxAgeDays) || 14);
+    const { rows } = await pool.query(
+        `SELECT * FROM authenticated_captures
+         WHERE listing_id = $1
+           AND status IN ('pending', 'in_progress', 'complete')
+           AND created_at >= NOW() - ($2::int * INTERVAL '1 day')
+         ORDER BY
+           CASE status
+             WHEN 'in_progress' THEN 0
+             WHEN 'pending' THEN 1
+             WHEN 'complete' THEN 2
+             ELSE 3
+           END,
+           updated_at DESC NULLS LAST,
+           created_at DESC
+         LIMIT 1`,
+        [String(listingId), days],
+    );
+    return mapCapture(rows[0]);
+}
+
 async function listForListing(listingId) {
     const { rows } = await pool.query(
         `SELECT * FROM authenticated_captures
@@ -184,11 +211,13 @@ async function createSession({
     if (!id) throw Object.assign(new Error('listingId required'), { status: 400 });
 
     if (!forceNew) {
-        const existing = await getActiveForListing(id);
+        // Prefer open sessions; otherwise reuse a recent complete so Missing info
+        // and Request capture share one cap URL (not mint every click).
+        const existing = await getReusableForListing(id, { maxAgeDays: 14 });
         if (existing) return { session: existing, reused: true };
     }
 
-    // Expire prior active sessions for this listing
+    // Expire prior open sessions for this listing (complete stays for audit)
     await pool.query(
         `UPDATE authenticated_captures
          SET status = 'expired', updated_at = NOW()
@@ -350,6 +379,19 @@ async function addShot(
 
     const updated = mapCapture(rows[0]);
     const remaining = updated.requiredShots.filter((k) => !updated.shots.some((s) => s.kind === k));
+
+    // Best-effort: push capture evidence into property media + lat/lng, and
+    // touch linked pending_listings so Listing Intake can show progress.
+    // Never blocks the seller capture response.
+    try {
+        await syncCaptureEvidenceToProperty(updated);
+    } catch (syncErr) {
+        console.warn(
+            '[authenticatedCaptures] syncCaptureEvidenceToProperty failed:',
+            syncErr.message,
+        );
+    }
+
     return {
         session: updated,
         geofenceOk,
@@ -357,6 +399,183 @@ async function addShot(
         complete,
         remaining,
     };
+}
+
+/**
+ * Ops-facing summary for Listing Intake cards.
+ * WA draft photos and L2 capture shots are separate paths — this surfaces L2 only.
+ */
+function summarizeCapture(session) {
+    if (!session) return null;
+    const requiredCount = Array.isArray(session.requiredShots) ? session.requiredShots.length : 0;
+    const requiredSet = new Set(session.requiredShots || []);
+    const honestShots = (session.shots || []).filter(
+        (s) => requiredSet.has(s.kind) && isRealEvidenceUrl(s.url),
+    );
+    const shotCount = honestShots.length;
+    const gpsCount = honestShots.filter(
+        (s) => s.lat != null && s.lng != null && Number.isFinite(Number(s.lat)) && Number.isFinite(Number(s.lng)),
+    ).length;
+    const hasGps = gpsCount > 0;
+    let label;
+    if (session.status === 'complete') {
+        label = hasGps
+            ? `Capture done · ${shotCount} shots`
+            : `Capture done · ${shotCount} shots · no GPS`;
+    } else if (shotCount > 0 || session.status === 'in_progress') {
+        const denom = requiredCount || '?';
+        label = hasGps
+            ? `Capture started · ${shotCount}/${denom}`
+            : `Capture started · ${shotCount}/${denom} · no GPS`;
+    } else if (session.status === 'pending') {
+        label = 'Capture link open';
+    } else if (session.status === 'expired') {
+        label = shotCount > 0 ? `Capture expired · ${shotCount} shots` : 'Capture expired';
+    } else {
+        label = `Capture ${session.status}`;
+    }
+    return {
+        token: session.token,
+        listingId: session.listingId,
+        status: session.status,
+        requiredCount,
+        shotCount,
+        gpsCount,
+        hasGps,
+        completedAt: session.completedAt,
+        updatedAt: session.updatedAt,
+        label,
+    };
+}
+
+/**
+ * Idempotent: write capture shot URLs into property_media, stamp property GPS
+ * when missing, and bump linked pending_listings.updated_at.
+ * Does NOT overwrite pending_listings.photos (those are WA draft thumbnails).
+ */
+async function syncCaptureEvidenceToProperty(session) {
+    if (!session?.listingId) return { synced: false, reason: 'no_listing' };
+    const listingId = String(session.listingId);
+    const urls = (session.shots || [])
+        .filter((s) => isRealEvidenceUrl(s.url))
+        .map((s) => String(s.url));
+
+    let mediaInserted = 0;
+    for (const url of urls) {
+        try {
+            const { rows: existing } = await pool.query(
+                `SELECT 1 FROM property_media
+                 WHERE property_id::text = $1 AND url = $2
+                 LIMIT 1`,
+                [listingId, url],
+            );
+            if (existing.length) continue;
+            const { rows: posRows } = await pool.query(
+                `SELECT COALESCE(MAX(position) + 1, 0)::int AS p
+                 FROM property_media WHERE property_id::text = $1`,
+                [listingId],
+            );
+            await pool.query(
+                `INSERT INTO property_media (property_id, url, position)
+                 VALUES ($1, $2, $3)`,
+                [listingId, url, posRows[0]?.p ?? 0],
+            );
+            mediaInserted += 1;
+        } catch (err) {
+            console.warn(
+                '[authenticatedCaptures] property_media insert skipped:',
+                err.message,
+            );
+        }
+    }
+
+    if (urls[0]) {
+        await pool
+            .query(
+                `UPDATE properties
+                 SET cover_image_url = COALESCE(NULLIF(cover_image_url, ''), $2),
+                     updated_at = NOW()
+                 WHERE id::text = $1
+                   AND (cover_image_url IS NULL OR cover_image_url = '')`,
+                [listingId, urls[0]],
+            )
+            .catch(() => {});
+    }
+
+    const gpsShots = (session.shots || []).filter(
+        (s) =>
+            s.lat != null &&
+            s.lng != null &&
+            Number.isFinite(Number(s.lat)) &&
+            Number.isFinite(Number(s.lng)),
+    );
+    let gpsStamped = false;
+    if (gpsShots.length) {
+        const avgLat =
+            gpsShots.reduce((a, s) => a + Number(s.lat), 0) / gpsShots.length;
+        const avgLng =
+            gpsShots.reduce((a, s) => a + Number(s.lng), 0) / gpsShots.length;
+        const { rowCount } = await pool.query(
+            `UPDATE properties
+             SET latitude = COALESCE(latitude, $2),
+                 longitude = COALESCE(longitude, $3),
+                 updated_at = NOW()
+             WHERE id::text = $1
+               AND (latitude IS NULL OR longitude IS NULL)`,
+            [listingId, avgLat, avgLng],
+        );
+        gpsStamped = (rowCount || 0) > 0;
+    }
+
+    // Surface activity on intake without mutating WA draft photo array.
+    await pool
+        .query(
+            `UPDATE pending_listings
+             SET updated_at = NOW()
+             WHERE enqueued_listing_id = $1`,
+            [listingId],
+        )
+        .catch(() => {});
+
+    return {
+        synced: true,
+        listingId,
+        mediaInserted,
+        gpsStamped,
+        shotCount: urls.length,
+        gpsCount: gpsShots.length,
+    };
+}
+
+/**
+ * Batch-load the best capture summary per listing id (for intake list enrich).
+ * Prefers complete → in_progress → pending over expired.
+ */
+async function summarizeCapturesForListingIds(listingIds) {
+    const ids = [...new Set((listingIds || []).map((id) => String(id || '').trim()).filter(Boolean))];
+    const byListing = new Map();
+    if (!ids.length) return byListing;
+
+    const { rows } = await pool.query(
+        `SELECT DISTINCT ON (listing_id) *
+         FROM authenticated_captures
+         WHERE listing_id = ANY($1::text[])
+         ORDER BY listing_id,
+           CASE status
+             WHEN 'complete' THEN 0
+             WHEN 'in_progress' THEN 1
+             WHEN 'pending' THEN 2
+             ELSE 3
+           END,
+           updated_at DESC NULLS LAST,
+           created_at DESC`,
+        [ids],
+    );
+    for (const row of rows) {
+        const session = mapCapture(row);
+        byListing.set(String(session.listingId), summarizeCapture(session));
+    }
+    return byListing;
 }
 
 async function upsertCertificate(cert) {
@@ -599,9 +818,13 @@ module.exports = {
     isRealEvidenceUrl,
     getByToken,
     getActiveForListing,
+    getReusableForListing,
     listForListing,
     createSession,
     addShot,
+    summarizeCapture,
+    syncCaptureEvidenceToProperty,
+    summarizeCapturesForListingIds,
     upsertCertificate,
     getCertificate,
     getCertificateForListing,

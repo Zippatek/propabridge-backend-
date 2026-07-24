@@ -100,6 +100,25 @@ router.get('/', requireAdmin, async (req, res) => {
             console.warn('[pending-listings] outreach enrich skipped:', enrichErr.message);
         }
 
+        // Enrich with L2 capture progress (property-linked via enqueued_listing_id).
+        // Capture shots live on authenticated_captures — not pending_listings.photos.
+        try {
+            const captures = require('../services/authenticatedCaptures');
+            const listingIds = data
+                .map((row) => row.enqueued_listing_id)
+                .filter(Boolean)
+                .map(String);
+            const byListing = await captures.summarizeCapturesForListingIds(listingIds);
+            data = data.map((row) => {
+                const lid = row.enqueued_listing_id ? String(row.enqueued_listing_id) : null;
+                const capture = lid ? byListing.get(lid) || null : null;
+                return { ...row, capture };
+            });
+        } catch (capErr) {
+            console.warn('[pending-listings] capture enrich skipped:', capErr.message);
+            data = data.map((row) => ({ ...row, capture: row.capture || null }));
+        }
+
         res.json({ success: true, data, total: count });
     } catch (err) {
         res.status(500).json({ error: err.message });
