@@ -123,6 +123,20 @@ app.use('/admin/property-audit', require('./routes/property-audit'));
   app.use('/admin/authenticated-captures', authCapturesAdmin);
   app.use('/authenticated-captures/public', authCapturesPublic);
 }
+app.use('/admin/intake', require('./routes/intake-seller-ops'));
+{
+  // Dashboard bridge expects /admin/pending-listings/:id/enqueue-verification
+  const pendingListings = require('./routes/pending-listings');
+  const enqueueRouter = require('express').Router();
+  const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
+  enqueueRouter.post('/:id/enqueue-verification', (req, res, next) => {
+    if (req.headers['x-admin-token'] !== ADMIN_TOKEN) {
+      return res.status(401).json({ error: 'Unauthorized' });
+    }
+    return pendingListings.enqueueVerificationHandler(req, res, next);
+  });
+  app.use('/admin/pending-listings', enqueueRouter);
+}
 app.use('/agency', require('./routes/agency'));
 
 // —— PRIVATE routes —— (buyer dashboard proxy; require trusted Next.js origin)
@@ -343,6 +357,32 @@ server.listen(PORT, async () => {
       console.error('[Scheduler] Plot hold sweep failed:', e.message);
     }
   }, 2 * 60 * 1000);
+
+  // Capture nudge: one WhatsApp reminder if L2 still has 0 shots after 48h.
+  const NUDGE_INTERVAL_MS = Number(process.env.CAPTURE_NUDGE_INTERVAL_MS || 60 * 60 * 1000);
+  const runNudgeSweep = async () => {
+    try {
+      const { runCaptureNudges } = require('./services/intakeSellerOps');
+      const publicBase =
+        process.env.FIELD_JOBS_PUBLIC_BASE ||
+        process.env.DASHBOARD_PUBLIC_URL ||
+        process.env.NEXT_PUBLIC_APP_URL ||
+        'https://app.propabridge.com';
+      const result = await runCaptureNudges({
+        olderThanHours: Number(process.env.CAPTURE_NUDGE_HOURS || 48),
+        limit: 30,
+        publicBaseUrl: publicBase,
+      });
+      if (result.nudged > 0) {
+        console.log(`[Scheduler] Capture nudges sent: ${result.nudged}/${result.candidates}`);
+      }
+    } catch (e) {
+      console.error('[Scheduler] Capture nudge sweep failed:', e.message);
+    }
+  };
+  setTimeout(runNudgeSweep, 5 * 60 * 1000); // first pass 5m after boot
+  setInterval(runNudgeSweep, NUDGE_INTERVAL_MS);
+  logger.info(`[Scheduler] Capture nudge sweep active (every ${Math.round(NUDGE_INTERVAL_MS / 60000)}m, ${process.env.CAPTURE_NUDGE_HOURS || 48}h delay)`);
 });
 
 // Graceful Shutdown

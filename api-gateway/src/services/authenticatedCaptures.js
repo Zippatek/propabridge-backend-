@@ -9,6 +9,11 @@ const { v4: uuidv4 } = require('uuid');
 const { pool } = require('../config/database');
 const { sendWhatsApp, formatNigerianPhone } = require('./twilio');
 const { resolvePublicBase } = require('./fieldJobs');
+const {
+    buildCaptureRequestMessage,
+    buildCaptureReminderMessage,
+    buildMissingInfoMessage,
+} = require('./sellerWhatsAppCopy');
 
 const GCS_BUCKET = process.env.GCS_BUCKET || 'propabridge-listings-us';
 const MAX_EVIDENCE_DATA_URL_BYTES = 3_500_000;
@@ -75,6 +80,9 @@ function mapCapture(row) {
         createdBy: row.created_by || null,
         createdAt: row.created_at ? new Date(row.created_at).toISOString() : null,
         updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : null,
+        inviteSentAt: row.invite_sent_at ? new Date(row.invite_sent_at).toISOString() : null,
+        nudgeSentAt: row.nudge_sent_at ? new Date(row.nudge_sent_at).toISOString() : null,
+        sellerPhone: row.seller_phone || null,
     };
 }
 
@@ -427,32 +435,28 @@ function publicCaptureUrl(token, baseUrl) {
     return `${base}/verify/capture/${token}`;
 }
 
-function buildCaptureInviteMessage({ listingTitle, listingId, captureUrl }) {
-    const propertyLine = listingTitle
-        ? `Property: ${listingTitle}`
-        : `Listing: ${listingId}`;
-    return [
-        'Propabridge — property verification',
-        '',
-        propertyLine,
-        '',
-        'Please complete the photo checklist so we can verify this listing:',
+function buildCaptureInviteMessage({ listingTitle, listingId, captureUrl, location }) {
+    return buildCaptureRequestMessage({
+        listingTitle: listingTitle || (listingId ? `Listing ${listingId}` : null),
+        location,
         captureUrl,
-        '',
-        'Open the link on your phone at the property, allow location, and take each required shot.',
-        '— Propabridge Ops',
-    ].join('\n');
+    });
 }
 
 /**
  * Send (or resend) authenticated capture link to seller/agent via WhatsApp.
+ * kind: 'invite' | 'nudge' | 'missing_info'
  * Same Twilio path as field-job dispatch. Non-throwing callers should wrap.
  */
 async function notifySellerWhatsApp({
     token,
     phone,
     listingTitle,
+    location,
     publicBaseUrl,
+    kind = 'invite',
+    missingLines,
+    agencyEditUrl,
 } = {}) {
     if (!token) throw Object.assign(new Error('token required'), { status: 400 });
     if (!phone) throw Object.assign(new Error('phone required'), { status: 400 });
@@ -462,11 +466,25 @@ async function notifySellerWhatsApp({
 
     const formatted = formatNigerianPhone(phone) || phone;
     const captureUrl = publicCaptureUrl(token, publicBaseUrl);
-    const message = buildCaptureInviteMessage({
-        listingTitle,
-        listingId: session.listingId,
-        captureUrl,
-    });
+    let message;
+    if (kind === 'nudge') {
+        message = buildCaptureReminderMessage({ listingTitle, location, captureUrl });
+    } else if (kind === 'missing_info') {
+        message = buildMissingInfoMessage({
+            listingTitle,
+            location,
+            missingLines,
+            captureUrl,
+            agencyEditUrl,
+        });
+    } else {
+        message = buildCaptureInviteMessage({
+            listingTitle,
+            listingId: session.listingId,
+            captureUrl,
+            location,
+        });
+    }
 
     try {
         const result = await sendWhatsApp(formatted, message);
@@ -477,6 +495,32 @@ async function notifySellerWhatsApp({
                   ? String(result.sid)
                   : null;
         const isMock = Boolean(result && result.mock) || (sid && String(sid).startsWith('mock_'));
+
+        // Stamp invite / nudge + seller phone for 48h reminder cron (best-effort).
+        try {
+            if (kind === 'nudge') {
+                await pool.query(
+                    `UPDATE authenticated_captures
+                     SET nudge_sent_at = COALESCE(nudge_sent_at, NOW()),
+                         seller_phone = COALESCE(seller_phone, $2),
+                         updated_at = NOW()
+                     WHERE token = $1`,
+                    [token, formatted],
+                );
+            } else {
+                await pool.query(
+                    `UPDATE authenticated_captures
+                     SET invite_sent_at = COALESCE(invite_sent_at, NOW()),
+                         seller_phone = COALESCE($2, seller_phone),
+                         updated_at = NOW()
+                     WHERE token = $1`,
+                    [token, formatted],
+                );
+            }
+        } catch (stampErr) {
+            console.warn('[authenticatedCaptures] stamp send meta failed:', stampErr.message);
+        }
+
         return {
             ok: true,
             mock: Boolean(isMock),
@@ -484,6 +528,7 @@ async function notifySellerWhatsApp({
             captureUrl,
             phone: formatted,
             listingId: session.listingId,
+            kind,
             warning: isMock
                 ? 'WhatsApp mock mode — capture link ready; message was not sent.'
                 : null,
@@ -495,8 +540,29 @@ async function notifySellerWhatsApp({
             captureUrl,
             phone: formatted,
             listingId: session.listingId,
+            kind,
         };
     }
+}
+
+/**
+ * Captures eligible for a one-time 48h nudge: invite sent, still 0 shots, no prior nudge.
+ */
+async function listNudgeCandidates({ olderThanHours = 48, limit = 40 } = {}) {
+    const hours = Math.max(1, Number(olderThanHours) || 48);
+    const { rows } = await pool.query(
+        `SELECT * FROM authenticated_captures
+         WHERE status IN ('pending', 'in_progress')
+           AND invite_sent_at IS NOT NULL
+           AND invite_sent_at <= NOW() - ($1::int * INTERVAL '1 hour')
+           AND nudge_sent_at IS NULL
+           AND COALESCE(jsonb_array_length(shots), 0) = 0
+           AND seller_phone IS NOT NULL
+         ORDER BY invite_sent_at ASC
+         LIMIT $2`,
+        [hours, Math.min(100, Number(limit) || 40)],
+    );
+    return rows.map(mapCapture);
 }
 
 module.exports = {
@@ -511,5 +577,7 @@ module.exports = {
     getCertificate,
     getCertificateForListing,
     publicCaptureUrl,
+    buildCaptureInviteMessage,
     notifySellerWhatsApp,
+    listNudgeCandidates,
 };

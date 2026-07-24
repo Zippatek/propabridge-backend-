@@ -65,12 +65,17 @@ adminRouter.get('/', verifyAdminRole, async (req, res) => {
  */
 adminRouter.post('/:token/send-whatsapp', verifyAdminRole, async (req, res) => {
     try {
-        const { phone, listingTitle, publicBaseUrl } = req.body || {};
+        const { phone, listingTitle, location, publicBaseUrl, kind, missingLines, agencyEditUrl } =
+            req.body || {};
         const result = await captures.notifySellerWhatsApp({
             token: req.params.token,
             phone,
             listingTitle,
+            location,
             publicBaseUrl,
+            kind: kind || 'invite',
+            missingLines,
+            agencyEditUrl,
         });
         if (!result.ok) {
             return res.status(502).json(result);

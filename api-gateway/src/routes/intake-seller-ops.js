@@ -1,0 +1,127 @@
+/**
+ * Admin routes for seller-led intake ops (capture / missing info / bulk / nudges / agency).
+ * Mounted at /admin/intake
+ */
+
+const express = require('express');
+const router = express.Router();
+const ops = require('../services/intakeSellerOps');
+
+const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
+const CRON_SECRET = process.env.CRON_SECRET || process.env.ADK_INTERNAL_SECRET || '';
+
+function verifyAdmin(req, res, next) {
+    const tok = req.headers['x-admin-token'];
+    if (tok && tok === ADMIN_TOKEN) return next();
+    res.status(403).json({ error: 'Forbidden. Admin role required.' });
+}
+
+function verifyAdminOrCron(req, res, next) {
+    const tok = req.headers['x-admin-token'] || req.headers['x-cron-secret'];
+    if (tok && tok === ADMIN_TOKEN) return next();
+    if (CRON_SECRET && tok === CRON_SECRET) return next();
+    res.status(403).json({ error: 'Forbidden' });
+}
+
+function errStatus(err, fallback = 500) {
+    return err && err.status ? err.status : fallback;
+}
+
+/** POST /admin/intake/request-capture  { pendingId, publicBaseUrl?, forceNew? } */
+router.post('/request-capture', verifyAdmin, async (req, res) => {
+    try {
+        const { pendingId, publicBaseUrl, forceNew } = req.body || {};
+        if (!pendingId) return res.status(400).json({ error: 'pendingId required' });
+        const result = await ops.requestCapture({
+            pendingId,
+            publicBaseUrl,
+            forceNew: !!forceNew,
+            promoteAgency: true,
+        });
+        res.json(result);
+    } catch (err) {
+        res.status(errStatus(err)).json({ error: err.message });
+    }
+});
+
+/** POST /admin/intake/request-missing-info  { pendingId, missing?: string[], publicBaseUrl? } */
+router.post('/request-missing-info', verifyAdmin, async (req, res) => {
+    try {
+        const { pendingId, missing, publicBaseUrl, includeCaptureLink } = req.body || {};
+        if (!pendingId) return res.status(400).json({ error: 'pendingId required' });
+        const result = await ops.requestMissingInfo({
+            pendingId,
+            missing,
+            publicBaseUrl,
+            includeCaptureLink: includeCaptureLink !== false,
+        });
+        const status = result.ok ? 200 : 502;
+        res.status(status).json(result);
+    } catch (err) {
+        res.status(errStatus(err)).json({ error: err.message });
+    }
+});
+
+/**
+ * POST /admin/intake/bulk-request-capture
+ * { pendingIds?: string[], allPendingWithPhones?: boolean, publicBaseUrl?, limit? }
+ * Rate-limited ~10 WhatsApp/min.
+ */
+router.post('/bulk-request-capture', verifyAdmin, async (req, res) => {
+    try {
+        const { pendingIds, allPendingWithPhones, publicBaseUrl, limit } = req.body || {};
+        const result = await ops.bulkRequestCapture({
+            pendingIds,
+            allPendingWithPhones: !!allPendingWithPhones,
+            publicBaseUrl,
+            limit,
+        });
+        res.json(result);
+    } catch (err) {
+        res.status(errStatus(err)).json({ error: err.message });
+    }
+});
+
+/** POST /admin/intake/run-capture-nudges — also callable by cron */
+router.post('/run-capture-nudges', verifyAdminOrCron, async (req, res) => {
+    try {
+        const { olderThanHours, limit, publicBaseUrl } = req.body || {};
+        const result = await ops.runCaptureNudges({
+            olderThanHours,
+            limit,
+            publicBaseUrl,
+        });
+        res.json(result);
+    } catch (err) {
+        res.status(errStatus(err)).json({ error: err.message });
+    }
+});
+
+/** POST /admin/intake/maybe-agency  { phone, name?, publicBaseUrl? } — force threshold check */
+router.post('/maybe-agency', verifyAdmin, async (req, res) => {
+    try {
+        const { phone, name, publicBaseUrl, force } = req.body || {};
+        if (!phone) return res.status(400).json({ error: 'phone required' });
+        const volume = await ops.countSellerVolume(phone);
+        if (!force && volume.total < ops.AGENCY_THRESHOLD && volume.pendingOrApproved < ops.AGENCY_THRESHOLD) {
+            return res.json({
+                skipped: true,
+                reason: 'below_threshold',
+                volume,
+                threshold: ops.AGENCY_THRESHOLD,
+            });
+        }
+        const result = await ops.findOrCreateAgencyForSeller({
+            phone,
+            name,
+            publicBaseUrl,
+            sendInviteWhatsApp: true,
+            listingCount: Math.max(volume.total, volume.pendingOrApproved),
+        });
+        res.json({ skipped: false, volume, threshold: ops.AGENCY_THRESHOLD, ...result });
+    } catch (err) {
+        res.status(errStatus(err)).json({ error: err.message });
+    }
+});
+
+module.exports = router;

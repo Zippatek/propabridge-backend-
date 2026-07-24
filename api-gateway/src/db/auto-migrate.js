@@ -1056,6 +1056,27 @@ async function ensureAuthenticatedCapturesInfra() {
             CREATE INDEX IF NOT EXISTS idx_vos_certs_issued_at
                 ON verification_os_certificates (issued_at DESC);
         `);
+        // Seller-ops columns (048) — invite/nudge tracking + intake enqueue bridge
+        await client.query(`
+            ALTER TABLE authenticated_captures
+                ADD COLUMN IF NOT EXISTS invite_sent_at TIMESTAMPTZ,
+                ADD COLUMN IF NOT EXISTS nudge_sent_at TIMESTAMPTZ,
+                ADD COLUMN IF NOT EXISTS seller_phone VARCHAR;
+        `);
+        await client.query(`
+            CREATE INDEX IF NOT EXISTS idx_auth_captures_nudge
+                ON authenticated_captures (status, invite_sent_at)
+                WHERE nudge_sent_at IS NULL AND status IN ('pending', 'in_progress');
+        `).catch(() => {});
+        await client.query(`
+            ALTER TABLE pending_listings
+                ADD COLUMN IF NOT EXISTS enqueued_listing_id TEXT,
+                ADD COLUMN IF NOT EXISTS agency_id UUID;
+        `).catch(() => {});
+        await client.query(`
+            ALTER TABLE agencies
+                ADD COLUMN IF NOT EXISTS wa_invite_sent_at TIMESTAMPTZ;
+        `).catch(() => {});
         await client.query('COMMIT');
     } catch (e) {
         await client.query('ROLLBACK').catch(() => {});

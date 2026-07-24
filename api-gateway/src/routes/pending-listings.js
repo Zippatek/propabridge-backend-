@@ -259,4 +259,35 @@ router.delete('/:id', requireAdmin, async (req, res) => {
     }
 });
 
+/**
+ * Soft-enqueue into verification queue without approving.
+ * Also mounted at /admin/pending-listings/:id/enqueue-verification
+ */
+async function enqueueVerificationHandler(req, res) {
+    try {
+        const ops = require('../services/intakeSellerOps');
+        const pending = await pool.query(`SELECT * FROM pending_listings WHERE id::text = $1`, [
+            req.params.id,
+        ]);
+        if (!pending.rows[0]) return res.status(404).json({ error: 'Not found' });
+        const { listingId, reused } = await ops.enqueuePendingForCapture(pending.rows[0]);
+        // Optional agency promote when volume warrants it
+        let agency = null;
+        try {
+            agency = await ops.maybePromoteAgency(
+                { ...pending.rows[0], enqueued_listing_id: listingId },
+                req.body?.publicBaseUrl,
+            );
+        } catch (e) {
+            agency = { error: e.message };
+        }
+        res.json({ success: true, listing_id: listingId, id: listingId, reused, agency });
+    } catch (err) {
+        res.status(err.status || 500).json({ error: err.message });
+    }
+}
+
+router.post('/:id/enqueue-verification', requireAdmin, enqueueVerificationHandler);
+
 module.exports = router;
+module.exports.enqueueVerificationHandler = enqueueVerificationHandler;
