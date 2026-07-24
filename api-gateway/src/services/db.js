@@ -548,6 +548,30 @@ function mapPropertyRow(row, media = null) {
         ? (row.property_id || row.details.external_property_id) 
         : `PB-${cityCode}-${String(row.id).padStart(4, '0')}`;
 
+    // Verification OS (VOS) fields — null-safe for pre-VOS inventory.
+    // Absent vos_tier / certificate_id must never break cards; consumers fall
+    // back to legacy verification_status or neutral “not yet capture-verified”.
+    const vosTier = row.vos_tier || null;
+    const certificateId = row.certificate_id || null;
+    const trustFromCert = row.vos_trust_score != null && row.vos_trust_score !== ''
+        ? Number(row.vos_trust_score)
+        : null;
+    const trustFromLv = row.trust_score != null && row.trust_score !== ''
+        ? Number(row.trust_score)
+        : null;
+    const trustScore = (trustFromCert != null && !Number.isNaN(trustFromCert))
+        ? trustFromCert
+        : (trustFromLv != null && !Number.isNaN(trustFromLv) ? trustFromLv : null);
+    const trustBand = row.trust_score_band || null;
+    const dashboardBase = String(
+        process.env.DASHBOARD_PUBLIC_URL
+        || process.env.NEXTAUTH_URL
+        || 'https://app.propabridge.com',
+    ).replace(/\/+$/, '');
+    const certificateUrl = certificateId
+        ? `${dashboardBase}/verify/certificate/${encodeURIComponent(String(certificateId))}`
+        : null;
+
     // Spread the raw row first so every DB column (year_built, title_issued_date,
     // construction_status, address, neighborhood, polygon_geojson, …) is returned.
     // The admin dashboard reads these fields directly when populating the EditDrawer.
@@ -583,6 +607,14 @@ function mapPropertyRow(row, media = null) {
             images,
         }),
         video_url: row.video_url || null,
+        // Explicit nulls — never invent L2+/certs for legacy rows
+        vos_tier: vosTier,
+        verification_tier: vosTier,
+        vos_badge: row.vos_badge || null,
+        trust_score: trustScore,
+        trust_score_band: trustBand,
+        certificate_id: certificateId,
+        certificate_url: certificateUrl,
     };
 }
 
@@ -676,12 +708,29 @@ async function getProperties(filters = {}) {
     values.push(limitVal);
     const limitPlaceholder = `$${idx++}`;
 
+    // LEFT JOINs are intentional: pre-VOS listings have no verification /
+    // certificate rows — columns come back null and mapPropertyRow stays safe.
     const query = `
         SELECT properties.*,
             lv.trust_score AS trust_score,
-            lv.trust_score_band AS trust_score_band
+            lv.trust_score_band AS trust_score_band,
+            vos.certificate_id,
+            vos.vos_tier,
+            vos.vos_badge,
+            vos.vos_trust_score
         FROM properties
         LEFT JOIN listing_verifications lv ON lv.listing_id = properties.property_id
+        LEFT JOIN LATERAL (
+            SELECT c.id AS certificate_id,
+                   c.tier AS vos_tier,
+                   c.badge AS vos_badge,
+                   c.trust_score AS vos_trust_score
+            FROM verification_os_certificates c
+            WHERE c.listing_id = properties.property_id
+               OR c.listing_id = properties.id::text
+            ORDER BY c.issued_at DESC NULLS LAST
+            LIMIT 1
+        ) vos ON true
         ${whereClause}
         ORDER BY properties.featured DESC, COALESCE(properties.sort_order, 0) DESC, properties.updated_at DESC
         LIMIT ${limitPlaceholder}
@@ -697,9 +746,24 @@ async function getProperty(propertyId) {
     const result = await pool.query(
         `SELECT p.*,
             lv.trust_score AS trust_score,
-            lv.trust_score_band AS trust_score_band
+            lv.trust_score_band AS trust_score_band,
+            vos.certificate_id,
+            vos.vos_tier,
+            vos.vos_badge,
+            vos.vos_trust_score
         FROM properties p
         LEFT JOIN listing_verifications lv ON lv.listing_id = p.property_id
+        LEFT JOIN LATERAL (
+            SELECT c.id AS certificate_id,
+                   c.tier AS vos_tier,
+                   c.badge AS vos_badge,
+                   c.trust_score AS vos_trust_score
+            FROM verification_os_certificates c
+            WHERE c.listing_id = p.property_id
+               OR c.listing_id = p.id::text
+            ORDER BY c.issued_at DESC NULLS LAST
+            LIMIT 1
+        ) vos ON true
         WHERE p.details->>'external_property_id' = $1 OR p.id::text = $1 OR p.slug = $1 OR p.property_id = $1`,
         [propertyId]
     );

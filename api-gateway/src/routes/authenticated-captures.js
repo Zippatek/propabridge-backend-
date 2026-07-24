@@ -91,6 +91,28 @@ adminRouter.get('/certificates', verifyAdminRole, async (req, res) => {
     }
 });
 
+/** Public read of an issued VOS certificate (buyer / share link). */
+publicRouter.get('/certificates/:id', async (req, res) => {
+    try {
+        const cert = await captures.getCertificate(req.params.id);
+        if (!cert) return res.status(404).json({ error: 'Not found' });
+        res.json({
+            id: cert.id,
+            listing_id: cert.listingId,
+            tier: cert.tier,
+            badge: cert.badge,
+            trust_score: cert.trustScore,
+            coverage: cert.coverage,
+            findings_summary: cert.findingsSummary,
+            issued_at: cert.issuedAt,
+            issuer: cert.issuer,
+            decision_source: cert.decisionSource,
+        });
+    } catch (err) {
+        res.status(errStatus(err)).json({ error: err.message });
+    }
+});
+
 publicRouter.get('/:token', async (req, res) => {
     try {
         const session = await captures.getByToken(req.params.token);

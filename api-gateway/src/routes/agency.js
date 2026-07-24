@@ -430,7 +430,32 @@ const AGENCY_LISTING_SELECT = `
        JOIN listing_verifications lv ON lv.id = vf.verification_id
       WHERE lv.listing_id::text = l.id::text AND vf.state = 'open' AND vf.severity = 'block') AS open_blocks,
     (SELECT COUNT(*) FROM property_audits pa
-      WHERE pa.property_id = l.id::text AND pa.status = 'OPEN') AS open_audits`;
+      WHERE pa.property_id = l.id::text AND pa.status = 'OPEN') AS open_audits,
+    (SELECT lv.trust_score FROM listing_verifications lv
+      WHERE lv.listing_id = COALESCE(l.property_id, l.id::text)
+         OR lv.listing_id = l.id::text
+      ORDER BY lv.updated_at DESC NULLS LAST
+      LIMIT 1) AS trust_score,
+    (SELECT lv.trust_score_band FROM listing_verifications lv
+      WHERE lv.listing_id = COALESCE(l.property_id, l.id::text)
+         OR lv.listing_id = l.id::text
+      ORDER BY lv.updated_at DESC NULLS LAST
+      LIMIT 1) AS trust_score_band,
+    (SELECT c.tier FROM verification_os_certificates c
+      WHERE c.listing_id = COALESCE(l.property_id, l.id::text)
+         OR c.listing_id = l.id::text
+      ORDER BY c.issued_at DESC NULLS LAST
+      LIMIT 1) AS vos_tier,
+    (SELECT c.id FROM verification_os_certificates c
+      WHERE c.listing_id = COALESCE(l.property_id, l.id::text)
+         OR c.listing_id = l.id::text
+      ORDER BY c.issued_at DESC NULLS LAST
+      LIMIT 1) AS certificate_id,
+    (SELECT ac.token FROM authenticated_captures ac
+      WHERE (ac.listing_id = COALESCE(l.property_id, l.id::text) OR ac.listing_id = l.id::text)
+        AND ac.status IN ('pending', 'in_progress')
+      ORDER BY ac.created_at DESC
+      LIMIT 1) AS capture_token`;
 
 async function agencyListingRow(clientOrPool, id, agencyId) {
     const { rows } = await clientOrPool.query(
@@ -1027,15 +1052,21 @@ router.patch('/listings/:id', verifyAgencyToken, async (req, res) => {
 router.get('/listings/:id/verification', verifyAgencyToken, async (req, res) => {
     try {
         const { rows: lrows } = await pool.query(
-            `SELECT id, title, verification_status FROM properties
+            `SELECT id, title, verification_status, property_id FROM properties
              WHERE id::text = $1 AND agency_id = $2`,
             [req.params.id, req.agency.agency_id]
         );
         if (lrows.length === 0) return res.status(404).json({ error: 'Listing not found' });
 
+        const listing = lrows[0];
+        const listingKeys = [listing.property_id, listing.id].filter(Boolean).map(String);
+
         const { rows: vrows } = await pool.query(
-            `SELECT * FROM listing_verifications WHERE listing_id::text = $1`,
-            [req.params.id]
+            `SELECT * FROM listing_verifications
+             WHERE listing_id::text = ANY($1::text[])
+             ORDER BY updated_at DESC NULLS LAST
+             LIMIT 1`,
+            [listingKeys]
         );
         const verification = vrows[0] || null;
 
@@ -1051,7 +1082,60 @@ router.get('/listings/:id/verification', verifyAgencyToken, async (req, res) => 
             findings = frows;
         }
 
-        res.json({ listing: lrows[0], verification, findings });
+        let certificate = null;
+        try {
+            const { rows: certRows } = await pool.query(
+                `SELECT id, listing_id, tier, badge, trust_score, issued_at
+                 FROM verification_os_certificates
+                 WHERE listing_id::text = ANY($1::text[])
+                 ORDER BY issued_at DESC NULLS LAST
+                 LIMIT 1`,
+                [listingKeys]
+            );
+            certificate = certRows[0] || null;
+        } catch (_) {
+            certificate = null;
+        }
+
+        let capture = null;
+        try {
+            const { rows: capRows } = await pool.query(
+                `SELECT token, status, created_at
+                 FROM authenticated_captures
+                 WHERE listing_id::text = ANY($1::text[])
+                   AND status IN ('pending', 'in_progress')
+                 ORDER BY created_at DESC
+                 LIMIT 1`,
+                [listingKeys]
+            );
+            capture = capRows[0] || null;
+        } catch (_) {
+            capture = null;
+        }
+
+        const dashboardBase = String(
+            process.env.DASHBOARD_PUBLIC_URL
+            || process.env.NEXTAUTH_URL
+            || 'https://app.propabridge.com',
+        ).replace(/\/+$/, '');
+
+        res.json({
+            listing,
+            verification,
+            findings,
+            vos_tier: certificate?.tier || null,
+            trust_score: verification?.trust_score ?? certificate?.trust_score ?? null,
+            trust_score_band: verification?.trust_score_band || null,
+            certificate_id: certificate?.id || null,
+            certificate_url: certificate?.id
+                ? `${dashboardBase}/verify/certificate/${encodeURIComponent(certificate.id)}`
+                : null,
+            capture_token: capture?.token || null,
+            capture_url: capture?.token
+                ? `${dashboardBase}/verify/capture/${encodeURIComponent(capture.token)}`
+                : null,
+            capture_status: capture?.status || null,
+        });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
