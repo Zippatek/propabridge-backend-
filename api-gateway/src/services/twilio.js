@@ -96,11 +96,48 @@ function isSendablePhone(phone) {
     if (!phone) return false;
     let clean = String(phone).toLowerCase().trim();
     if (!clean || ['none', 'null', '0', 'n/a'].includes(clean)) return false;
-    if (clean.startsWith('web:') || clean.startsWith('sess_') || clean.startsWith('wa_')) return false;
+    if (
+        clean.startsWith('web:') ||
+        clean.startsWith('sess_') ||
+        clean.startsWith('wa_') ||
+        clean.startsWith('radar:')
+    ) {
+        return false;
+    }
     let digits = clean.replace(/\D/g, '');
     if (digits.length < 10 || digits.length > 15) return false;
     if (new Set(digits).size <= 1) return false; // all same digits
     return true;
+}
+
+function opsAlertPhones() {
+    const raw =
+        process.env.OPS_WHATSAPP_NUMBER ||
+        process.env.ADMIN_ALERT_PHONE ||
+        process.env.ADMIN_PHONE ||
+        '';
+    return String(raw)
+        .split(',')
+        .map((p) => p.trim())
+        .filter(Boolean);
+}
+
+function opsWhatsAppFrom() {
+    return (
+        process.env.OPS_TWILIO_WHATSAPP_FROM ||
+        process.env.OPS_WHATSAPP_FROM ||
+        ''
+    ).trim() || null;
+}
+
+function isRealE164Phone(phone) {
+    return isSendablePhone(phone);
+}
+
+function formatAlertPhoneDisplay(phone, sourceUrl) {
+    if (isRealE164Phone(phone)) return phone;
+    if (sourceUrl) return 'not in post — open source URL';
+    return null;
 }
 
 // ─── Auto-Chunking for Long Messages ─────────────────────────────────────────
@@ -167,7 +204,14 @@ function mockResult(channel, to, message) {
 }
 
 // ─── Send WhatsApp message ────────────────────────────────────────────────────
-async function sendWhatsApp(phone, message) {
+/**
+ * @param {string} phone
+ * @param {string} message
+ * @param {{ fromNumber?: string|null, opsChannel?: boolean }} [opts]
+ *   opsChannel: use OPS_TWILIO_WHATSAPP_FROM when set so Ops notifies don't share
+ *   the Propa AI consumer chat From (separate WhatsApp thread when configured).
+ */
+async function sendWhatsApp(phone, message, opts = {}) {
     if (!isSendablePhone(phone)) {
         console.warn('⚠️ sendWhatsApp: rejecting non-phone target', phone);
         return null;
@@ -181,6 +225,14 @@ async function sendWhatsApp(phone, message) {
         return mockResult('WhatsApp', to, message);
     }
 
+    const fromOverride =
+        (opts && opts.fromNumber) ||
+        (opts && opts.opsChannel ? opsWhatsAppFrom() : null);
+    const from =
+        fromOverride ||
+        process.env.TWILIO_WHATSAPP_FROM ||
+        'whatsapp:+2348055551300';
+
     let chunks = chunkForWhatsApp(message);
     let lastSid = null;
 
@@ -188,7 +240,7 @@ async function sendWhatsApp(phone, message) {
         for (let i = 0; i < chunks.length; i++) {
             let msg = await twilioClient.messages.create({
                 body: chunks[i],
-                from: process.env.TWILIO_WHATSAPP_FROM || 'whatsapp:+2348055551300',
+                from,
                 to: `whatsapp:${to}`,
             });
             lastSid = msg.sid;
@@ -461,18 +513,24 @@ What did you think? Reply:
 — Propabridge 🏠
 `.trim(),
 
-    hotLeadAlert: (lead) => `
+    hotLeadAlert: (lead) => {
+        const phoneDisplay = formatAlertPhoneDisplay(
+            lead.phone,
+            lead.source_url || lead.sourceUrl,
+        );
+        const phoneLine = phoneDisplay ? `*Phone:* ${phoneDisplay}` : null;
+        return `
 🔥 *HOT LEAD ALERT*
 *Name:* ${sanitizeParam(lead.name) || 'Unknown'}
-*Phone:* ${lead.phone || 'Unknown'}
-*Budget:* ${lead.budget || 'Not specified'}
-*Location:* ${lead.location_preference || 'Not specified'}
+${phoneLine ? phoneLine + '\n' : ''}*Budget:* ${lead.budget || 'Not specified'}
+*Location:* ${lead.location_preference || lead.location || 'Not specified'}
 *Intent:* ${lead.intent || 'Unknown'}
 *Score:* ${lead.score}/100
 
-Session: ${lead.session_id}
+Session: ${lead.session_id || '—'}
 Time: ${new Date().toLocaleString('en-NG')}
-`.trim(),
+`.trim();
+    },
 
 };
 
@@ -483,4 +541,9 @@ module.exports = {
     templates,
     getWhatsAppStatus,
     allowWhatsAppMock,
+    opsAlertPhones,
+    opsWhatsAppFrom,
+    isSendablePhone,
+    isRealE164Phone,
+    formatAlertPhoneDisplay,
 };

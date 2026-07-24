@@ -35,6 +35,12 @@ function requireInternal(req, res, next) {
 router.post('/', requireInternal, async (req, res) => {
     try {
         const body = req.body || {};
+        // Ignore Twilio delivery status callbacks — they are not inbound user replies.
+        const status = body.MessageStatus || body.SmsStatus || body.messageStatus;
+        if (status && !(body.Body || body.body || body.bodyPreview)) {
+            return res.json({ success: true, ignored: 'status_callback', status });
+        }
+
         const rawPhone =
             body.phone ||
             body.From ||

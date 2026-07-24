@@ -19,7 +19,7 @@ const {
     checkAppointmentConflict,
     resolveAgencyForProperty,
 } = require('../db');
-const { sendWhatsApp, sendSMS, templates } = require('../twilio');
+const { sendWhatsApp, sendSMS, templates, opsAlertPhones, isRealE164Phone } = require('../twilio');
 const { createViewingEvent, getAvailableSlots } = require('../calendar');
 const { calculateLeadScore } = require('./scoring');
 
@@ -177,8 +177,17 @@ async function dispatchActions({ actions, dataExtracted, session, sessionId, pro
                             await updateLead(leadData.id, { whatsapp_sent: true });
                             results.whatsappSent = true;
 
-                            if (leadData.score >= 70 && process.env.ADMIN_PHONE) {
-                                await sendSMS(process.env.ADMIN_PHONE, templates.hotLeadAlert(leadData));
+                            const alertPhones = opsAlertPhones();
+                            const hotWorthy =
+                                leadData.score >= 70 &&
+                                isRealE164Phone(leadData.phone) &&
+                                Boolean(leadData.location_preference || leadData.location) &&
+                                Boolean(leadData.budget);
+                            if (hotWorthy && alertPhones.length) {
+                                // SMS to ops — avoids polluting the Propa WhatsApp consumer thread.
+                                for (const adminPhone of alertPhones) {
+                                    await sendSMS(adminPhone, templates.hotLeadAlert(leadData));
+                                }
                             }
                         } catch (e) {
                             console.error('[Agent] WhatsApp send error (non-critical):', e.message);

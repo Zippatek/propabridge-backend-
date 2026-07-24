@@ -178,7 +178,7 @@ async function findOrCreateAgencyForSeller({
             listingCount,
             inviteUrl,
         });
-        const wa = await sendWhatsApp(formatted, message);
+        const wa = await sendWhatsApp(formatted, message, { opsChannel: true });
         const sid =
             typeof wa === 'string' ? wa : wa && wa.sid ? String(wa.sid) : null;
         const isMock = Boolean(wa && wa.mock) || (sid && String(sid).startsWith('mock_'));
@@ -495,7 +495,7 @@ async function requestMissingInfo({
     await acquireWhatsAppSlot();
     const formatted = formatNigerianPhone(pending.submitter_phone) || pending.submitter_phone;
     try {
-        const wa = await sendWhatsApp(formatted, message);
+        const wa = await sendWhatsApp(formatted, message, { opsChannel: true });
         const sid =
             typeof wa === 'string' ? wa : wa && wa.sid ? String(wa.sid) : null;
         const isMock = Boolean(wa && wa.mock) || (sid && String(sid).startsWith('mock_'));
@@ -629,13 +629,13 @@ async function suggestMarketPrice({ pendingId } = {}) {
             '',
             `Your current ask is ${formatNairaCompact(asking)}. Our team will review it before publish — reply if the price is firm or if it is a unit rate / short-let.`,
             '',
-            '— Propabridge Ops',
+            '— Propabridge Ops (notification only; not Propa AI)',
         ].join('\n');
 
     await acquireWhatsAppSlot();
     const formatted = formatNigerianPhone(pending.submitter_phone) || pending.submitter_phone;
     try {
-        const wa = await sendWhatsApp(formatted, message);
+        const wa = await sendWhatsApp(formatted, message, { opsChannel: true });
         const sid =
             typeof wa === 'string' ? wa : wa && wa.sid ? String(wa.sid) : null;
         const isMock = Boolean(wa && wa.mock) || (sid && String(sid).startsWith('mock_'));
@@ -772,14 +772,14 @@ async function suggestMarketPriceForListing({ listingId } = {}) {
             '',
             `Your current ask is ${formatNairaCompact(asking)}. Our team will review it before publish — reply if the price is firm.`,
             '',
-            '— Propabridge Ops',
+            '— Propabridge Ops (notification only; not Propa AI)',
         ].join('\n');
 
     await acquireWhatsAppSlot();
     const formatted = formatNigerianPhone(phone) || phone;
     const pendingIdForListing = await outreach.resolvePendingIdForListing(String(p.id));
     try {
-        const wa = await sendWhatsApp(formatted, message);
+        const wa = await sendWhatsApp(formatted, message, { opsChannel: true });
         const sid =
             typeof wa === 'string' ? wa : wa && wa.sid ? String(wa.sid) : null;
         const isMock = Boolean(wa && wa.mock) || (sid && String(sid).startsWith('mock_'));
