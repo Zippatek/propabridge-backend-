@@ -7,6 +7,8 @@ const crypto = require('crypto');
 const { Storage } = require('@google-cloud/storage');
 const { v4: uuidv4 } = require('uuid');
 const { pool } = require('../config/database');
+const { sendWhatsApp, formatNigerianPhone } = require('./twilio');
+const { resolvePublicBase } = require('./fieldJobs');
 
 const GCS_BUCKET = process.env.GCS_BUCKET || 'propabridge-listings-us';
 const MAX_EVIDENCE_DATA_URL_BYTES = 3_500_000;
@@ -419,6 +421,84 @@ async function getCertificateForListing(listingId) {
     return mapCert(rows[0]);
 }
 
+function publicCaptureUrl(token, baseUrl) {
+    const base = resolvePublicBase(baseUrl);
+    if (!base) return `/verify/capture/${token}`;
+    return `${base}/verify/capture/${token}`;
+}
+
+function buildCaptureInviteMessage({ listingTitle, listingId, captureUrl }) {
+    const propertyLine = listingTitle
+        ? `Property: ${listingTitle}`
+        : `Listing: ${listingId}`;
+    return [
+        'Propabridge — property verification',
+        '',
+        propertyLine,
+        '',
+        'Please complete the photo checklist so we can verify this listing:',
+        captureUrl,
+        '',
+        'Open the link on your phone at the property, allow location, and take each required shot.',
+        '— Propabridge Ops',
+    ].join('\n');
+}
+
+/**
+ * Send (or resend) authenticated capture link to seller/agent via WhatsApp.
+ * Same Twilio path as field-job dispatch. Non-throwing callers should wrap.
+ */
+async function notifySellerWhatsApp({
+    token,
+    phone,
+    listingTitle,
+    publicBaseUrl,
+} = {}) {
+    if (!token) throw Object.assign(new Error('token required'), { status: 400 });
+    if (!phone) throw Object.assign(new Error('phone required'), { status: 400 });
+
+    const session = await getByToken(token);
+    if (!session) throw Object.assign(new Error('Capture session not found'), { status: 404 });
+
+    const formatted = formatNigerianPhone(phone) || phone;
+    const captureUrl = publicCaptureUrl(token, publicBaseUrl);
+    const message = buildCaptureInviteMessage({
+        listingTitle,
+        listingId: session.listingId,
+        captureUrl,
+    });
+
+    try {
+        const result = await sendWhatsApp(formatted, message);
+        const sid =
+            typeof result === 'string'
+                ? result
+                : result && result.sid
+                  ? String(result.sid)
+                  : null;
+        const isMock = Boolean(result && result.mock) || (sid && String(sid).startsWith('mock_'));
+        return {
+            ok: true,
+            mock: Boolean(isMock),
+            messageId: sid,
+            captureUrl,
+            phone: formatted,
+            listingId: session.listingId,
+            warning: isMock
+                ? 'WhatsApp mock mode — capture link ready; message was not sent.'
+                : null,
+        };
+    } catch (err) {
+        return {
+            ok: false,
+            error: err.message || 'WhatsApp send failed',
+            captureUrl,
+            phone: formatted,
+            listingId: session.listingId,
+        };
+    }
+}
+
 module.exports = {
     DEFAULT_SHOTS,
     isRealEvidenceUrl,
@@ -430,4 +510,6 @@ module.exports = {
     upsertCertificate,
     getCertificate,
     getCertificateForListing,
+    publicCaptureUrl,
+    notifySellerWhatsApp,
 };

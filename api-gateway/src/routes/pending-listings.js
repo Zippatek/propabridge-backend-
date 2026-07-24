@@ -142,7 +142,9 @@ router.get('/:id', requireAdmin, async (req, res) => {
 
 // ── APPROVE / REJECT ──────────────────────────────────────────────────────────
 router.patch('/:id', requireAdmin, async (req, res) => {
-    const { status, review_note, reviewed_by } = req.body || {};
+    // create_property: false when Verification OS intake-bridge owns listing creation
+    // (avoids duplicate published+verified rows alongside VOS enqueue).
+    const { status, review_note, reviewed_by, create_property = true } = req.body || {};
     if (!['approved', 'rejected'].includes(status)) {
         return res.status(400).json({ error: 'status must be approved or rejected' });
     }
@@ -158,7 +160,8 @@ router.patch('/:id', requireAdmin, async (req, res) => {
         if (!rows.length) return res.status(404).json({ error: 'Not found' });
         const pending = rows[0];
 
-        if (status === 'approved' && pending) {
+        let createdPropertyId = null;
+        if (status === 'approved' && pending && create_property !== false) {
             try {
                 const title = `${pending.bedrooms ? pending.bedrooms + ' Bed ' : ''}${pending.property_type || 'Property'} for ${pending.intent === 'sell' ? 'Sale' : 'Rent'}`;
                 const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-') + '-' + Date.now().toString(36);
@@ -184,6 +187,7 @@ router.patch('/:id', requireAdmin, async (req, res) => {
                 else if (rawPropType.includes('penthouse')) normalizedPropertyType = 'penthouse';
                 else if (rawPropType.includes('house') || rawPropType.includes('detached') || rawPropType.includes('terrace')) normalizedPropertyType = 'house';
 
+                // Trust Fabric: enter verification queue — never skip to live+verified on intake approve.
                 const { rows: propRows } = await pool.query(
                     `INSERT INTO properties (
                         title, slug, description, price, property_type, intent, listing_type,
@@ -193,7 +197,7 @@ router.patch('/:id', requireAdmin, async (req, res) => {
                     ) VALUES (
                         $1, $2, $3, $4, $5, $6, $7,
                         $8, $9, $10, $11, $12, $13,
-                        'published', 'verified', $14,
+                        'pending', 'submitted', $14,
                         $15, NOW(), NOW()
                     ) ON CONFLICT DO NOTHING RETURNING id`,
                     [
@@ -215,15 +219,17 @@ router.patch('/:id', requireAdmin, async (req, res) => {
                     ]
                 );
                 
-                if (propRows.length > 0 && Array.isArray(pending.photos) && pending.photos.length > 0) {
-                    const newPropertyId = propRows[0].id;
-                    for (let i = 0; i < pending.photos.length; i++) {
-                        const photoUrl = pending.photos[i];
-                        await pool.query(
-                            `INSERT INTO property_media (property_id, url, position, type, created_at)
-                             VALUES ($1, $2, $3, 'image', NOW())`,
-                            [newPropertyId, photoUrl, i]
-                        );
+                if (propRows.length > 0) {
+                    createdPropertyId = propRows[0].id;
+                    if (Array.isArray(pending.photos) && pending.photos.length > 0) {
+                        for (let i = 0; i < pending.photos.length; i++) {
+                            const photoUrl = pending.photos[i];
+                            await pool.query(
+                                `INSERT INTO property_media (property_id, url, position, type, created_at)
+                                 VALUES ($1, $2, $3, 'image', NOW())`,
+                                [createdPropertyId, photoUrl, i]
+                            );
+                        }
                     }
                 }
             } catch (insertErr) {
@@ -233,7 +239,7 @@ router.patch('/:id', requireAdmin, async (req, res) => {
             }
         }
 
-        res.json({ success: true, data: pending });
+        res.json({ success: true, data: pending, created_property_id: createdPropertyId });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }

@@ -59,6 +59,28 @@ adminRouter.get('/', verifyAdminRole, async (req, res) => {
     }
 });
 
+/**
+ * Send capture link via WhatsApp (seller/agent).
+ * Body: { phone, listingTitle?, publicBaseUrl? }
+ */
+adminRouter.post('/:token/send-whatsapp', verifyAdminRole, async (req, res) => {
+    try {
+        const { phone, listingTitle, publicBaseUrl } = req.body || {};
+        const result = await captures.notifySellerWhatsApp({
+            token: req.params.token,
+            phone,
+            listingTitle,
+            publicBaseUrl,
+        });
+        if (!result.ok) {
+            return res.status(502).json(result);
+        }
+        res.json(result);
+    } catch (err) {
+        res.status(errStatus(err)).json({ error: err.message });
+    }
+});
+
 adminRouter.post('/certificates', verifyAdminRole, async (req, res) => {
     try {
         const cert = await captures.upsertCertificate(req.body || {});
