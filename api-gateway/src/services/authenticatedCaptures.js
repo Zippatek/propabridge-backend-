@@ -204,7 +204,15 @@ async function createSession({
     const { rows } = await pool.query(
         `INSERT INTO authenticated_captures (
             token, listing_id, status, required_shots, shots, geofence, created_by
-         ) VALUES ($1, $2, 'pending', $3::jsonb, '[]'::jsonb, $4::jsonb, $5)
+         ) VALUES (
+            $1::text,
+            $2::text,
+            'pending',
+            $3::jsonb,
+            '[]'::jsonb,
+            $4::jsonb,
+            $5::text
+         )
          RETURNING *`,
         [
             token,
@@ -313,15 +321,21 @@ async function addShot(
     const complete = allKinds && allHonest;
     const nextStatus = complete ? 'complete' : 'in_progress';
 
+    // Use distinct params + explicit casts: reusing $3 for both status assignment
+    // and a text compare made Postgres deduce inconsistent types for $3
+    // ("inconsistent types deduced for parameter $3") under prepared statements.
     const { rows } = await pool.query(
         `UPDATE authenticated_captures
          SET shots = $2::jsonb,
-             status = $3,
-             completed_at = CASE WHEN $3 = 'complete' THEN COALESCE(completed_at, NOW()) ELSE completed_at END,
+             status = $3::text,
+             completed_at = CASE
+                 WHEN $4::boolean THEN COALESCE(completed_at, NOW())
+                 ELSE completed_at
+             END,
              updated_at = NOW()
-         WHERE token = $1
+         WHERE token = $1::text
          RETURNING *`,
-        [token, JSON.stringify(nextShots), nextStatus],
+        [token, JSON.stringify(nextShots), nextStatus, complete],
     );
 
     const updated = mapCapture(rows[0]);
@@ -343,7 +357,20 @@ async function upsertCertificate(cert) {
         `INSERT INTO verification_os_certificates (
             id, listing_id, tier, badge, trust_score, coverage, findings_summary,
             evidence_hashes, issued_at, issuer, decision_source, content_hash
-         ) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7::jsonb,$8::jsonb,$9,$10,$11,$12)
+         ) VALUES (
+            $1::text,
+            $2::text,
+            $3::text,
+            $4::text,
+            $5::float8,
+            $6::jsonb,
+            $7::jsonb,
+            $8::jsonb,
+            $9::timestamptz,
+            $10::text,
+            $11::text,
+            $12::text
+         )
          ON CONFLICT (id) DO UPDATE SET
             tier = EXCLUDED.tier,
             badge = EXCLUDED.badge,
@@ -360,7 +387,7 @@ async function upsertCertificate(cert) {
             String(cert.listingId),
             cert.tier,
             cert.badge,
-            cert.trustScore != null ? cert.trustScore : null,
+            cert.trustScore != null ? Number(cert.trustScore) : null,
             JSON.stringify(cert.coverage || {}),
             JSON.stringify(cert.findingsSummary || []),
             JSON.stringify(cert.evidenceHashes || []),
