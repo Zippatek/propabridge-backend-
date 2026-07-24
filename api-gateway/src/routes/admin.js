@@ -606,7 +606,33 @@ router.get('/verifications', verifyAdminRole, async (req, res) => {
                 lv.trust_score,
                 lv.trust_score_band,
                 COUNT(vf.id) FILTER (WHERE vf.state = 'open' AND vf.severity = 'block') AS open_blocks,
-                COUNT(vf.id) FILTER (WHERE vf.state = 'open' AND vf.severity = 'flag')  AS open_flags
+                COUNT(vf.id) FILTER (WHERE vf.state = 'open' AND vf.severity = 'flag')  AS open_flags,
+                (
+                  SELECT json_build_object(
+                    'code', pf.code,
+                    'severity', pf.severity,
+                    'message', pf.message,
+                    'payload', pf.payload
+                  )
+                  FROM verification_findings pf
+                  WHERE pf.verification_id::text = lv.id::text
+                    AND pf.state = 'open'
+                    AND pf.code IN (
+                      'PRICE_ABOVE_MARKET',
+                      'PRICE_BELOW_MARKET',
+                      'PRICE_INSUFFICIENT_COMPS',
+                      'price_per_sqm_outlier'
+                    )
+                  ORDER BY
+                    CASE pf.code
+                      WHEN 'PRICE_ABOVE_MARKET' THEN 1
+                      WHEN 'PRICE_BELOW_MARKET' THEN 2
+                      WHEN 'price_per_sqm_outlier' THEN 3
+                      ELSE 4
+                    END,
+                    pf.created_at DESC
+                  LIMIT 1
+                ) AS price_signal
              FROM properties l
              LEFT JOIN agencies a ON a.id::text = l.agency_id::text
              LEFT JOIN listing_verifications lv

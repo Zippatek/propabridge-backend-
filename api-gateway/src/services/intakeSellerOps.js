@@ -12,9 +12,15 @@ const { pool } = require('../config/database');
 const { formatNigerianPhone, sendWhatsApp } = require('./twilio');
 const captures = require('./authenticatedCaptures');
 const { acquireWhatsAppSlot } = require('./waRateLimit');
-const { buildAgencyInviteMessage, buildMissingInfoMessage } = require('./sellerWhatsAppCopy');
+const { buildAgencyInviteMessage, buildMissingInfoMessage, buildPriceSuggestionMessage } = require('./sellerWhatsAppCopy');
 const { resolvePublicBase } = require('./fieldJobs');
 const { normalizePropertyType } = require('../utils/normalizePropertyType');
+const {
+    evaluateAskingPrice,
+    formatNairaCompact,
+    formatNairaRange,
+    parsePriceNg,
+} = require('./priceIntelligence');
 
 const AGENCY_THRESHOLD = Number(process.env.INTAKE_AGENCY_THRESHOLD || 3);
 
@@ -490,6 +496,236 @@ function inferMissingFields(pending) {
 }
 
 /**
+ * Admin-triggered soft market-price WhatsApp. Never auto-sent.
+ * Computes comps from live inventory; if insufficient, still sends a gentle
+ * "we may need to review price" note with whatever range we have.
+ */
+async function suggestMarketPrice({ pendingId } = {}) {
+    const pending = await getPending(pendingId);
+    if (!pending) throw Object.assign(new Error('Pending listing not found'), { status: 404 });
+    if (!pending.submitter_phone) {
+        throw Object.assign(new Error('No submitter_phone on intake'), { status: 400 });
+    }
+
+    const asking = parsePriceNg(pending.price);
+    if (!asking) {
+        throw Object.assign(new Error('No asking price on intake — request missing info first'), { status: 400 });
+    }
+
+    // City is often embedded in location ("Gwarinpa, Abuja") — best-effort parse.
+    const loc = String(pending.location || '').trim();
+    let city = null;
+    let neighborhood = loc || null;
+    if (loc.includes(',')) {
+        const parts = loc.split(',').map((s) => s.trim()).filter(Boolean);
+        city = parts[parts.length - 1] || null;
+        neighborhood = parts.slice(0, -1).join(', ') || loc;
+    }
+    // Common Nigerian cities as last token fallback
+    if (!city) {
+        const known = ['Abuja', 'Kaduna', 'Minna', 'Lagos', 'Kano', 'Port Harcourt', 'Ibadan'];
+        const hit = known.find((c) => loc.toLowerCase().includes(c.toLowerCase()));
+        city = hit || 'Abuja';
+    }
+
+    const finding = await evaluateAskingPrice(pool, {
+        asking_price_ngn: asking,
+        city,
+        neighborhood,
+        property_type: pending.property_type,
+        bedrooms: pending.bedrooms,
+        intent: pending.intent === 'sell' || pending.intent === 'sale' ? 'for_sale' : pending.intent === 'rent' ? 'for_rent' : pending.intent,
+        listing_id: pending.enqueued_listing_id || null,
+    });
+
+    const payload = finding?.payload || {};
+    const suggestedRangeLabel =
+        payload.suggested_range_label ||
+        (payload.suggested_low_ngn != null && payload.suggested_high_ngn != null
+            ? formatNairaRange(
+                payload.suggested_low_ngn,
+                payload.suggested_high_ngn,
+                payload.listing_type === 'rent' ? 'yr' : null,
+            )
+            : null);
+
+    const listingTitle = `${pending.property_type || 'Property'} — ${pending.location || 'Nigeria'}`;
+    const periodHint = payload.listing_type === 'rent' ? '(yearly rent)' : null;
+
+    // If we have no range at all, still send a soft review note (admin already clicked).
+    const message = suggestedRangeLabel
+        ? buildPriceSuggestionMessage({
+            listingTitle,
+            location: pending.location,
+            askingLabel: formatNairaCompact(asking),
+            suggestedRangeLabel,
+            sampleSize: payload.sample_size,
+            periodHint,
+        })
+        : [
+            'Propabridge — quick price check',
+            '',
+            `For ${listingTitle}, we do not have enough similar live listings yet to suggest a firm range.`,
+            '',
+            `Your current ask is ${formatNairaCompact(asking)}. Our team will review it before publish — reply if the price is firm or if it is a unit rate / short-let.`,
+            '',
+            '— Propabridge Ops',
+        ].join('\n');
+
+    await acquireWhatsAppSlot();
+    const formatted = formatNigerianPhone(pending.submitter_phone) || pending.submitter_phone;
+    try {
+        const wa = await sendWhatsApp(formatted, message);
+        const sid =
+            typeof wa === 'string' ? wa : wa && wa.sid ? String(wa.sid) : null;
+        const isMock = Boolean(wa && wa.mock) || (sid && String(sid).startsWith('mock_'));
+        return {
+            ok: true,
+            pendingId: String(pending.id),
+            finding: finding
+                ? { code: finding.code, severity: finding.severity, message: finding.message, payload: finding.payload }
+                : null,
+            suggestedRangeLabel,
+            asking: formatNairaCompact(asking),
+            whatsapp: { ok: true, mock: isMock, messageId: sid, phone: formatted },
+            preview: message,
+        };
+    } catch (err) {
+        return {
+            ok: false,
+            pendingId: String(pending.id),
+            finding: finding
+                ? { code: finding.code, severity: finding.severity, message: finding.message, payload: finding.payload }
+                : null,
+            suggestedRangeLabel,
+            asking: formatNairaCompact(asking),
+            whatsapp: { ok: false, error: err.message, phone: formatted },
+            preview: message,
+        };
+    }
+}
+
+/**
+ * Suggest market price for an enqueued listing (Verification Queue detail).
+ * Uses property + open PRICE_* finding when present.
+ */
+async function suggestMarketPriceForListing({ listingId } = {}) {
+    const lid = String(listingId || '').trim();
+    if (!lid) throw Object.assign(new Error('listingId required'), { status: 400 });
+
+    const { rows } = await pool.query(
+        `SELECT p.*, a.phone AS agency_phone
+         FROM properties p
+         LEFT JOIN agencies a ON a.id = p.agency_id
+         WHERE p.id::text = $1 OR p.property_id = $1
+         LIMIT 1`,
+        [lid],
+    );
+    const p = rows[0];
+    if (!p) throw Object.assign(new Error('Listing not found'), { status: 404 });
+
+    // Prefer seller phone from linked pending intake, else agency phone.
+    let phone = null;
+    try {
+        const { rows: pend } = await pool.query(
+            `SELECT submitter_phone FROM pending_listings
+             WHERE enqueued_listing_id::text = $1
+                OR enqueued_listing_id::text = $2
+             ORDER BY updated_at DESC NULLS LAST
+             LIMIT 1`,
+            [String(p.id), p.property_id || ''],
+        );
+        if (pend[0]?.submitter_phone) phone = pend[0].submitter_phone;
+    } catch {
+        /* column may be missing on old DBs */
+    }
+    if (!phone) phone = p.agency_phone;
+    if (!phone) {
+        throw Object.assign(new Error('No seller/agency phone to WhatsApp'), { status: 400 });
+    }
+
+    const asking = parsePriceNg(p.price);
+    if (!asking) {
+        throw Object.assign(new Error('Listing has no asking price'), { status: 400 });
+    }
+
+    const finding = await evaluateAskingPrice(pool, {
+        asking_price_ngn: asking,
+        city: p.city,
+        neighborhood: p.neighborhood || p.neighbourhood || p.location,
+        property_type: p.property_type,
+        bedrooms: p.bedrooms,
+        intent: p.intent,
+        listing_type: p.listing_type,
+        listing_id: String(p.id),
+        property_id: p.property_id,
+    });
+
+    const payload = finding?.payload || {};
+    const suggestedRangeLabel =
+        payload.suggested_range_label ||
+        (payload.suggested_low_ngn != null && payload.suggested_high_ngn != null
+            ? formatNairaRange(
+                payload.suggested_low_ngn,
+                payload.suggested_high_ngn,
+                payload.listing_type === 'rent' ? 'yr' : null,
+            )
+            : null);
+
+    const listingTitle = p.title || `${p.property_type || 'Property'} — ${p.city || 'Nigeria'}`;
+    const message = suggestedRangeLabel
+        ? buildPriceSuggestionMessage({
+            listingTitle,
+            location: p.location || p.city,
+            askingLabel: formatNairaCompact(asking),
+            suggestedRangeLabel,
+            sampleSize: payload.sample_size,
+            periodHint: payload.listing_type === 'rent' ? '(yearly rent)' : null,
+        })
+        : [
+            'Propabridge — quick price check',
+            '',
+            `For ${listingTitle}, we do not have enough similar live listings yet to suggest a firm range.`,
+            '',
+            `Your current ask is ${formatNairaCompact(asking)}. Our team will review it before publish — reply if the price is firm.`,
+            '',
+            '— Propabridge Ops',
+        ].join('\n');
+
+    await acquireWhatsAppSlot();
+    const formatted = formatNigerianPhone(phone) || phone;
+    try {
+        const wa = await sendWhatsApp(formatted, message);
+        const sid =
+            typeof wa === 'string' ? wa : wa && wa.sid ? String(wa.sid) : null;
+        const isMock = Boolean(wa && wa.mock) || (sid && String(sid).startsWith('mock_'));
+        return {
+            ok: true,
+            listingId: String(p.id),
+            finding: finding
+                ? { code: finding.code, severity: finding.severity, message: finding.message, payload: finding.payload }
+                : null,
+            suggestedRangeLabel,
+            asking: formatNairaCompact(asking),
+            whatsapp: { ok: true, mock: isMock, messageId: sid, phone: formatted },
+            preview: message,
+        };
+    } catch (err) {
+        return {
+            ok: false,
+            listingId: String(p.id),
+            finding: finding
+                ? { code: finding.code, severity: finding.severity, message: finding.message, payload: finding.payload }
+                : null,
+            suggestedRangeLabel,
+            asking: formatNairaCompact(asking),
+            whatsapp: { ok: false, error: err.message, phone: formatted },
+            preview: message,
+        };
+    }
+}
+
+/**
  * Bulk request capture. Rate-limited via waRateLimit (default 10/min).
  */
 async function bulkRequestCapture({
@@ -606,6 +842,8 @@ module.exports = {
     enqueuePendingForCapture,
     requestCapture,
     requestMissingInfo,
+    suggestMarketPrice,
+    suggestMarketPriceForListing,
     bulkRequestCapture,
     runCaptureNudges,
     inferMissingFields,

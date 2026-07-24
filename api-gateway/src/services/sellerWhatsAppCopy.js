@@ -72,9 +72,43 @@ function buildAgencyInviteMessage({ agencyName, listingCount, inviteUrl }) {
     ].join('\n');
 }
 
+/**
+ * Non-accusatory market-price suggestion for sellers.
+ * Admin-triggered only — never auto-spam.
+ */
+function buildPriceSuggestionMessage({
+    listingTitle,
+    location,
+    askingLabel,
+    suggestedRangeLabel,
+    sampleSize,
+    periodHint,
+}) {
+    const where = listingTitle || location || 'your listing';
+    const ask = askingLabel || 'your current ask';
+    const range = suggestedRangeLabel || 'a tighter band for that area';
+    const sampleBit =
+        sampleSize != null && Number(sampleSize) > 0
+            ? ` (based on ${sampleSize} similar listing${Number(sampleSize) === 1 ? '' : 's'} on Propabridge)`
+            : '';
+    const period = periodHint ? ` ${periodHint}` : '';
+    return [
+        'Propabridge — quick price check',
+        '',
+        `For ${where}, buyers in this area are usually looking around ${range}${period}${sampleBit}.`,
+        '',
+        `Your current ask is ${ask}. If you can adjust closer to that range, the listing tends to get more serious enquiries.`,
+        '',
+        'No pressure — reply with a new ask if you want us to update it, or tell us if the price is firm (e.g. unit rate, short-let, or special terms).',
+        '',
+        '— Propabridge Ops',
+    ].join('\n');
+}
+
 module.exports = {
     buildCaptureRequestMessage,
     buildMissingInfoMessage,
     buildCaptureReminderMessage,
     buildAgencyInviteMessage,
+    buildPriceSuggestionMessage,
 };

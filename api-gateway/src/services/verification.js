@@ -25,6 +25,10 @@
 
 const { normalizePropertyType: canonicalPropertyType } = require('../utils/normalizePropertyType');
 const { normalizeListingType } = require('../utils/normalizeListingType');
+const {
+    evaluateAskingPrice,
+    isPriceFindingCode,
+} = require('./priceIntelligence');
 
 const FIELDS = [
     'submitted_by_agency_id', 'submitted_by_user_id', 'submission_channel', 'intent',
@@ -210,33 +214,63 @@ async function checkNeighborhoodCatalog(client, v) {
     };
 }
 
-async function checkPricePerSqmOutlier(client, v) {
-    const price = Number(v.asking_price_ngn);
-    const built = Number(v.built_up_area_sqm) || Number(v.declared_plot_size_sqm);
-    if (!price || !built || !v.city || !v.property_type || !v.intent) return null;
-    const target = price / built;
-    const { rows } = await client.query(
-        `SELECT asking_price_ngn, COALESCE(built_up_area_sqm, declared_plot_size_sqm) AS sqm
-         FROM listing_verifications
-         WHERE city = $1 AND property_type = $2 AND intent = $3
-           AND asking_price_ngn IS NOT NULL
-           AND COALESCE(built_up_area_sqm, declared_plot_size_sqm) > 0
-           AND id <> $4
-         ORDER BY created_at DESC
-         LIMIT 50`,
-        [v.city, v.property_type, v.intent, v.id]
-    );
-    if (rows.length < 5) return null;  // not enough signal
-    const ratios = rows.map((r) => Number(r.asking_price_ngn) / Number(r.sqm)).sort((a, b) => a - b);
-    const median = ratios[Math.floor(ratios.length / 2)];
-    const delta = (target - median) / median;
-    if (Math.abs(delta) < 0.5) return null;  // within ±50% of median
-    return {
-        code: 'price_per_sqm_outlier',
-        severity: 'flag', section: 4,
-        message: `Price per sqm (₦${Math.round(target).toLocaleString()}) is ${(delta * 100).toFixed(0)}% off the rolling median (₦${Math.round(median).toLocaleString()}) for ${v.property_type} in ${v.city}.`,
-        payload: { target, median, delta_pct: delta * 100, sample_size: rows.length },
-    };
+/**
+ * Soft market-price reasonableness vs live inventory comps
+ * (city / area / type / beds / sale-vs-rent). Soft flag only — never blocks.
+ * Emits PRICE_ABOVE_MARKET | PRICE_BELOW_MARKET | PRICE_INSUFFICIENT_COMPS.
+ */
+async function checkPriceReasonableness(client, v) {
+    let neighborhood = null;
+    let listingType = null;
+    let bedrooms = v.bedrooms;
+    let propertyType = v.property_type;
+    let city = v.city;
+    try {
+        const { rows } = await client.query(
+            `SELECT neighborhood, neighbourhood, location, bedrooms, listing_type,
+                    intent, property_type, city, property_id, id::text AS prop_id
+             FROM properties
+             WHERE id::text = $1 OR property_id = $1
+             LIMIT 1`,
+            [String(v.listing_id)]
+        );
+        if (rows[0]) {
+            const p = rows[0];
+            neighborhood =
+                (p.neighborhood && String(p.neighborhood).trim()) ||
+                (p.neighbourhood && String(p.neighbourhood).trim()) ||
+                (p.location && String(p.location).trim()) ||
+                null;
+            listingType = normalizeListingType(p.listing_type) || null;
+            if (bedrooms == null) bedrooms = p.bedrooms;
+            if (!propertyType) propertyType = p.property_type;
+            if (!city) city = p.city;
+            return evaluateAskingPrice(client, {
+                asking_price_ngn: v.asking_price_ngn,
+                city,
+                neighborhood,
+                property_type: propertyType,
+                bedrooms,
+                intent: v.intent || p.intent,
+                listing_type: listingType,
+                listing_id: p.prop_id || v.listing_id,
+                property_id: p.property_id || null,
+            });
+        }
+    } catch (err) {
+        console.warn('[anomaly] checkPriceReasonableness property join failed:', err.message);
+    }
+
+    return evaluateAskingPrice(client, {
+        asking_price_ngn: v.asking_price_ngn,
+        city,
+        neighborhood,
+        property_type: propertyType,
+        bedrooms,
+        intent: v.intent,
+        listing_type: listingType,
+        listing_id: v.listing_id,
+    });
 }
 
 const ALL_CHECKS = [
@@ -245,7 +279,7 @@ const ALL_CHECKS = [
     checkDuplicatePlot,
     checkNeighborhoodCatalog,
     checkBuiltUpAreaSane,
-    checkPricePerSqmOutlier,
+    checkPriceReasonableness,
 ];
 
 /**
@@ -1360,4 +1394,6 @@ module.exports = {
     runSatelliteVisionCheck,
     ensureVerificationRow,
     computeTrustScore,
+    checkPriceReasonableness,
+    isPriceFindingCode,
 };

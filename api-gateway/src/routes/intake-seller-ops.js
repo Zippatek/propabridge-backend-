@@ -63,6 +63,38 @@ router.post('/request-missing-info', verifyAdmin, async (req, res) => {
 });
 
 /**
+ * POST /admin/intake/suggest-market-price
+ * { pendingId } — admin-triggered soft price suggestion WhatsApp (never auto).
+ */
+router.post('/suggest-market-price', verifyAdmin, async (req, res) => {
+    try {
+        const { pendingId } = req.body || {};
+        if (!pendingId) return res.status(400).json({ error: 'pendingId required' });
+        const result = await ops.suggestMarketPrice({ pendingId });
+        const status = result.ok ? 200 : 502;
+        res.status(status).json(result);
+    } catch (err) {
+        res.status(errStatus(err)).json({ error: err.message });
+    }
+});
+
+/**
+ * POST /admin/intake/suggest-market-price-listing
+ * { listingId } — same copy for enqueued Verification Queue listings.
+ */
+router.post('/suggest-market-price-listing', verifyAdmin, async (req, res) => {
+    try {
+        const { listingId } = req.body || {};
+        if (!listingId) return res.status(400).json({ error: 'listingId required' });
+        const result = await ops.suggestMarketPriceForListing({ listingId });
+        const status = result.ok ? 200 : 502;
+        res.status(status).json(result);
+    } catch (err) {
+        res.status(errStatus(err)).json({ error: err.message });
+    }
+});
+
+/**
  * POST /admin/intake/bulk-request-capture
  * { pendingIds?: string[], allPendingWithPhones?: boolean, publicBaseUrl?, limit? }
  * Rate-limited ~10 WhatsApp/min.
