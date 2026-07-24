@@ -44,16 +44,17 @@ router.post('/request-capture', verifyAdmin, async (req, res) => {
     }
 });
 
-/** POST /admin/intake/request-missing-info  { pendingId, missing?: string[], publicBaseUrl? } */
+/** POST /admin/intake/request-missing-info  { pendingId, missing?: string[], publicBaseUrl?, forceResend? } */
 router.post('/request-missing-info', verifyAdmin, async (req, res) => {
     try {
-        const { pendingId, missing, publicBaseUrl, includeCaptureLink } = req.body || {};
+        const { pendingId, missing, publicBaseUrl, includeCaptureLink, forceResend } = req.body || {};
         if (!pendingId) return res.status(400).json({ error: 'pendingId required' });
         const result = await ops.requestMissingInfo({
             pendingId,
             missing,
             publicBaseUrl,
             includeCaptureLink: includeCaptureLink !== false,
+            forceResend: Boolean(forceResend),
         });
         const status = result.ok ? 200 : 502;
         res.status(status).json(result);

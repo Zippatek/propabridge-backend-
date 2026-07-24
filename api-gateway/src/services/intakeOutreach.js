@@ -120,19 +120,27 @@ async function resolvePendingIdForListing(listingId) {
 }
 
 /**
- * True if a successful capture_request was sent for this pending id within RECENT_HOURS.
+ * True if a successful outreach of `kind` was sent for this pending id recently.
+ * Prefer `minutes` for short windows; `hours` is converted to minutes when minutes omitted.
  */
-async function wasRecentlyContacted(pendingListingId, { kind = 'capture_request', hours = RECENT_HOURS } = {}) {
+async function wasRecentlyContacted(
+    pendingListingId,
+    { kind = 'capture_request', hours = RECENT_HOURS, minutes = null } = {},
+) {
     if (!pendingListingId) return false;
+    const windowMinutes =
+        minutes != null
+            ? Math.max(1, Number(minutes) || 1)
+            : Math.max(1, Math.round((Number(hours) || RECENT_HOURS) * 60));
     try {
         const { rows } = await pool.query(
             `SELECT 1 FROM intake_outreach_events
              WHERE pending_listing_id = $1::uuid
                AND kind = $2
                AND status IN ('sent', 'mock')
-               AND sent_at >= NOW() - ($3::int * INTERVAL '1 hour')
+               AND sent_at >= NOW() - ($3::int * INTERVAL '1 minute')
              LIMIT 1`,
-            [String(pendingListingId), mapNotifyKind(kind), Math.max(1, Number(hours) || RECENT_HOURS)],
+            [String(pendingListingId), mapNotifyKind(kind), windowMinutes],
         );
         return rows.length > 0;
     } catch {

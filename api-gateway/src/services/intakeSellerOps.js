@@ -428,11 +428,33 @@ async function requestMissingInfo({
     missing = [],
     publicBaseUrl,
     includeCaptureLink = true,
+    forceResend = false,
 } = {}) {
     const pending = await getPending(pendingId);
     if (!pending) throw Object.assign(new Error('Pending listing not found'), { status: 404 });
     if (!pending.submitter_phone) {
         throw Object.assign(new Error('No submitter_phone on intake'), { status: 400 });
+    }
+
+    const debounceMinutes = Math.max(
+        1,
+        Number(process.env.MISSING_INFO_DEBOUNCE_MINUTES) || 45,
+    );
+    if (
+        !forceResend &&
+        (await outreach.wasRecentlyContacted(String(pending.id), {
+            kind: 'missing_info',
+            minutes: debounceMinutes,
+        }))
+    ) {
+        return {
+            ok: true,
+            skipped: true,
+            reason: 'missing_info_debounced',
+            pendingId: String(pending.id),
+            debounceMinutes,
+            whatsapp: { ok: true, skipped: true, reason: 'missing_info_debounced' },
+        };
     }
 
     const missingLines = Array.isArray(missing) && missing.length
