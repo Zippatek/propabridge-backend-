@@ -13,6 +13,7 @@ const { resolveCoverImageUrl, toPublicMediaUrl, gcsPublicUrl } = require('../ser
 const { parseSearchQuery } = require('../services/gemini');
 const vertex = require('../services/vertex');
 const { normalizeListingType } = require('../utils/normalizeListingType');
+const { normalizePropertyType } = require('../utils/normalizePropertyType');
 const { normalizeImage } = require('../services/media/normalizeImage');
 const { assertCDN } = require('../services/media/validateImages');
 const { validateImages } = require('../services/media/validateImages');
@@ -496,7 +497,7 @@ router.post('/', async (req, res) => {
                     description || null,
                     description || null,
                     price != null ? String(price) : (b.asking_price_ngn != null ? String(b.asking_price_ngn) : null),
-                    property_type,
+                    normalizePropertyType(property_type),
                     normalizeListingType(b.listing_type || b.transaction_type),
                     b.intent || null,
                     str(bedrooms),

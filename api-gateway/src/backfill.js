@@ -1,4 +1,5 @@
 const { pool } = require('./config/database');
+const { normalizePropertyType } = require('./utils/normalizePropertyType');
 
 async function backfill() {
     console.log('Starting backfill of previously approved pending listings...');
@@ -45,7 +46,7 @@ async function backfill() {
                         slug, 
                         pending.description || '', 
                         (pending.price || 0).toString(), 
-                        pending.property_type || 'other', 
+                        normalizePropertyType(pending.property_type), 
                         pending.intent || 'sell', 
                         pending.intent === 'rent' ? 'rent' : 'sale',
                         pending.bedrooms ? pending.bedrooms.toString() : null, 

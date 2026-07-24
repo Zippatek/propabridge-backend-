@@ -14,6 +14,7 @@ const captures = require('./authenticatedCaptures');
 const { acquireWhatsAppSlot } = require('./waRateLimit');
 const { buildAgencyInviteMessage, buildMissingInfoMessage } = require('./sellerWhatsAppCopy');
 const { resolvePublicBase } = require('./fieldJobs');
+const { normalizePropertyType } = require('../utils/normalizePropertyType');
 
 const AGENCY_THRESHOLD = Number(process.env.INTAKE_AGENCY_THRESHOLD || 3);
 
@@ -222,10 +223,12 @@ async function enqueuePendingForCapture(pending, { agencyId = null } = {}) {
         return { listingId: String(pending.enqueued_listing_id), reused: true };
     }
 
+    // Keep raw type in the display title; normalize only for properties.property_type CHECK.
     const title = `${pending.property_type || 'Property'} — ${pending.location || 'Nigeria'}`;
     const listingType = pending.intent === 'sell' ? 'sale' : 'rent';
     const description =
         pending.description || `WhatsApp intake ${pending.id} (capture requested)`;
+    const propertyType = normalizePropertyType(pending.property_type);
 
     const { rows } = await pool.query(
         `INSERT INTO properties (
@@ -243,7 +246,7 @@ async function enqueuePendingForCapture(pending, { agencyId = null } = {}) {
             title,
             description,
             pending.price != null ? String(pending.price) : null,
-            pending.property_type || 'house',
+            propertyType,
             listingType,
             pending.bedrooms != null ? String(pending.bedrooms) : null,
             pending.bathrooms != null ? String(pending.bathrooms) : null,
@@ -477,7 +480,7 @@ function inferMissingFields(pending) {
     const photos = Array.isArray(pending.photos) ? pending.photos : [];
     if (photos.length < 3) missing.push('More photos (at least 3 clear ones)');
     if (!pending.price) missing.push('Asking price');
-    if (!pending.bedrooms && pending.property_type !== 'land') missing.push('Bedroom count');
+    if (!pending.bedrooms && normalizePropertyType(pending.property_type) !== 'land') missing.push('Bedroom count');
     if (!missing.length) {
         missing.push('Title file no.');
         missing.push('Clearer location');

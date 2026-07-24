@@ -11,6 +11,7 @@
 const express = require('express');
 const router = express.Router();
 const { pool } = require('../config/database');
+const { normalizePropertyType } = require('../utils/normalizePropertyType');
 
 const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
 const ADK_SECRET  = process.env.ADK_INTERNAL_SECRET  || process.env.CRON_SECRET || 'propa_cron_secret_v1';
@@ -176,16 +177,8 @@ router.patch('/:id', requireAdmin, async (req, res) => {
                 else if (titleTypeStr.includes('customary')) normalizedTitle = 'customary';
                 else if (titleTypeStr.includes('r_of_o') || titleTypeStr.includes('right of')) normalizedTitle = 'r_of_o';
                 
-                let normalizedPropertyType = 'house';
-                let rawPropType = (pending.property_type || '').toLowerCase();
-                if (rawPropType.includes('apartment') || rawPropType.includes('flat')) normalizedPropertyType = 'apartment';
-                else if (rawPropType.includes('duplex')) normalizedPropertyType = 'duplex';
-                else if (rawPropType.includes('bungalow')) normalizedPropertyType = 'bungalow';
-                else if (rawPropType.includes('land') || rawPropType.includes('plot')) normalizedPropertyType = 'land';
-                else if (rawPropType.includes('commercial') || rawPropType.includes('office') || rawPropType.includes('shop')) normalizedPropertyType = 'commercial';
-                else if (rawPropType.includes('villa')) normalizedPropertyType = 'villa';
-                else if (rawPropType.includes('penthouse')) normalizedPropertyType = 'penthouse';
-                else if (rawPropType.includes('house') || rawPropType.includes('detached') || rawPropType.includes('terrace')) normalizedPropertyType = 'house';
+                // Normalize Propa/WhatsApp raw answers (e.g. terrace) to CHECK-safe slugs.
+                const normalizedPropertyType = normalizePropertyType(pending.property_type);
 
                 // Trust Fabric: enter verification queue — never skip to live+verified on intake approve.
                 const { rows: propRows } = await pool.query(
