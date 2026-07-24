@@ -96,17 +96,26 @@ router.post('/suggest-market-price-listing', verifyAdmin, async (req, res) => {
 
 /**
  * POST /admin/intake/bulk-request-capture
- * { pendingIds?: string[], allPendingWithPhones?: boolean, publicBaseUrl?, limit? }
- * Rate-limited ~10 WhatsApp/min.
+ * { pendingIds?, allPendingWithPhones?, publicBaseUrl?, limit?, skipRecent?, forceResend? }
+ * Rate-limited ~10 WhatsApp/min. Skips capture WA sent in last 24h by default.
  */
 router.post('/bulk-request-capture', verifyAdmin, async (req, res) => {
     try {
-        const { pendingIds, allPendingWithPhones, publicBaseUrl, limit } = req.body || {};
+        const {
+            pendingIds,
+            allPendingWithPhones,
+            publicBaseUrl,
+            limit,
+            skipRecent,
+            forceResend,
+        } = req.body || {};
         const result = await ops.bulkRequestCapture({
             pendingIds,
             allPendingWithPhones: !!allPendingWithPhones,
             publicBaseUrl,
             limit,
+            skipRecent: skipRecent !== false,
+            forceResend: !!forceResend,
         });
         res.json(result);
     } catch (err) {

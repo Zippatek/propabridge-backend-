@@ -106,6 +106,7 @@ app.use('/newsletter', require('./routes/newsletter'));
 app.use('/contact-messages', require('./routes/contact-messages'));
 app.use('/events', require('./routes/events'));
 app.use('/pending-listings', require('./routes/pending-listings'));
+app.use('/internal/wa-inbound-receipt', require('./routes/wa-inbound-receipt'));
 
 // —— ADMIN / AGENCY routes —— (own separate token schemes, unaffected by proxy secret)
 app.use('/admin', require('./routes/admin'));
@@ -244,7 +245,7 @@ server.listen(PORT, async () => {
     console.error('[Startup] Database connection failed:', e.message);
   }
   try {
-    const { runStartupMigrations, ensurePropertiesPropertyIdColumn, ensureAgencyIdentityColumns, ensureDeveloperConsolidation, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns, ensurePropertyTextMetadataAndAuditTables, ensureOpenBuildingsInfra, ensureLandMapInfra, ensurePaymentInfra, ensurePropertyMediaUrlConstraint, ensurePropertyTypeTaxonomy, ensureListingVerificationPropertyType, ensureListingVerificationImagerySource, ensureNeighborhoodVerification, ensureListingPublishLog, ensureFieldJobsInfra, ensureAuthenticatedCapturesInfra } = require('./db/auto-migrate');
+    const { runStartupMigrations, ensurePropertiesPropertyIdColumn, ensureAgencyIdentityColumns, ensureDeveloperConsolidation, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns, ensurePropertyTextMetadataAndAuditTables, ensureOpenBuildingsInfra, ensureLandMapInfra, ensurePaymentInfra, ensurePropertyMediaUrlConstraint, ensurePropertyTypeTaxonomy, ensureListingVerificationPropertyType, ensureListingVerificationImagerySource, ensureNeighborhoodVerification, ensureListingPublishLog, ensureFieldJobsInfra, ensureAuthenticatedCapturesInfra, ensureIntakeOutreachInfra } = require('./db/auto-migrate');
     try {
       const r = await runStartupMigrations();
       if (r.applied > 0) {
@@ -299,6 +300,9 @@ server.listen(PORT, async () => {
     );
     await ensureAuthenticatedCapturesInfra().catch(e =>
       console.error('[Startup] authenticated_captures infra safeguard failed (non-fatal):', e.message)
+    );
+    await ensureIntakeOutreachInfra().catch(e =>
+      console.error('[Startup] intake_outreach infra safeguard failed (non-fatal):', e.message)
     );
   } catch (e) {
     console.error('[Startup] Database safeguard failed:', e.message);

@@ -86,7 +86,21 @@ router.get('/', requireAdmin, async (req, res) => {
              WHERE ($1::text = 'all' OR status = $1)`,
             [status]
         );
-        res.json({ success: true, data: rows, total: count });
+
+        // Enrich with last outreach + reply cues (best-effort; never blocks list)
+        let data = rows;
+        try {
+            const outreach = require('../services/intakeOutreach');
+            const byId = await outreach.summarizeOutreachForPending(rows);
+            data = rows.map((row) => {
+                const summary = byId.get(String(row.id));
+                return summary ? { ...row, outreach: summary } : { ...row, outreach: null };
+            });
+        } catch (enrichErr) {
+            console.warn('[pending-listings] outreach enrich skipped:', enrichErr.message);
+        }
+
+        res.json({ success: true, data, total: count });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }

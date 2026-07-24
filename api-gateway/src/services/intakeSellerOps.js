@@ -21,6 +21,7 @@ const {
     formatNairaRange,
     parsePriceNg,
 } = require('./priceIntelligence');
+const outreach = require('./intakeOutreach');
 
 const AGENCY_THRESHOLD = Number(process.env.INTAKE_AGENCY_THRESHOLD || 3);
 
@@ -185,8 +186,25 @@ async function findOrCreateAgencyForSeller({
             `UPDATE agencies SET wa_invite_sent_at = NOW(), updated_at = NOW() WHERE id::text = $1`,
             [agency.id],
         );
+        await outreach.recordOutreachEvent({
+            agencyId: agency.id,
+            phone: formatted,
+            kind: 'agency_invite',
+            status: isMock ? 'mock' : 'sent',
+            messageSid: sid,
+            messagePreview: message,
+            metadata: { inviteUrl, listingCount },
+        });
         result.whatsapp = { ok: true, mock: isMock, messageId: sid, inviteUrl };
     } catch (err) {
+        await outreach.recordOutreachEvent({
+            agencyId: agency.id,
+            phone: formatted,
+            kind: 'agency_invite',
+            status: 'failed',
+            messagePreview: null,
+            metadata: { inviteUrl, error: err.message || 'Agency invite WhatsApp failed' },
+        });
         result.whatsapp = { ok: false, error: err.message || 'Agency invite WhatsApp failed', inviteUrl };
     }
 
@@ -385,6 +403,7 @@ async function requestCapture({
             location: pending.location,
             publicBaseUrl,
             kind: 'invite',
+            pendingListingId: String(pending.id),
         });
     }
 
@@ -458,6 +477,16 @@ async function requestMissingInfo({
         const sid =
             typeof wa === 'string' ? wa : wa && wa.sid ? String(wa.sid) : null;
         const isMock = Boolean(wa && wa.mock) || (sid && String(sid).startsWith('mock_'));
+        await outreach.recordOutreachEvent({
+            pendingListingId: String(pending.id),
+            listingId: pending.enqueued_listing_id || null,
+            phone: formatted,
+            kind: 'missing_info',
+            status: isMock ? 'mock' : 'sent',
+            messageSid: sid,
+            messagePreview: message,
+            metadata: { missing: missingLines, captureUrl, agencyEditUrl },
+        });
         return {
             ok: true,
             pendingId: String(pending.id),
@@ -467,6 +496,15 @@ async function requestMissingInfo({
             whatsapp: { ok: true, mock: isMock, messageId: sid, phone: formatted },
         };
     } catch (err) {
+        await outreach.recordOutreachEvent({
+            pendingListingId: String(pending.id),
+            listingId: pending.enqueued_listing_id || null,
+            phone: formatted,
+            kind: 'missing_info',
+            status: 'failed',
+            messagePreview: message,
+            metadata: { missing: missingLines, captureUrl, error: err.message },
+        });
         return {
             ok: false,
             pendingId: String(pending.id),
@@ -579,6 +617,20 @@ async function suggestMarketPrice({ pendingId } = {}) {
         const sid =
             typeof wa === 'string' ? wa : wa && wa.sid ? String(wa.sid) : null;
         const isMock = Boolean(wa && wa.mock) || (sid && String(sid).startsWith('mock_'));
+        await outreach.recordOutreachEvent({
+            pendingListingId: String(pending.id),
+            listingId: pending.enqueued_listing_id || null,
+            phone: formatted,
+            kind: 'price_suggest',
+            status: isMock ? 'mock' : 'sent',
+            messageSid: sid,
+            messagePreview: message,
+            metadata: {
+                findingCode: finding?.code || null,
+                suggestedRangeLabel,
+                asking: formatNairaCompact(asking),
+            },
+        });
         return {
             ok: true,
             pendingId: String(pending.id),
@@ -591,6 +643,15 @@ async function suggestMarketPrice({ pendingId } = {}) {
             preview: message,
         };
     } catch (err) {
+        await outreach.recordOutreachEvent({
+            pendingListingId: String(pending.id),
+            listingId: pending.enqueued_listing_id || null,
+            phone: formatted,
+            kind: 'price_suggest',
+            status: 'failed',
+            messagePreview: message,
+            metadata: { error: err.message, findingCode: finding?.code || null },
+        });
         return {
             ok: false,
             pendingId: String(pending.id),
@@ -694,11 +755,27 @@ async function suggestMarketPriceForListing({ listingId } = {}) {
 
     await acquireWhatsAppSlot();
     const formatted = formatNigerianPhone(phone) || phone;
+    const pendingIdForListing = await outreach.resolvePendingIdForListing(String(p.id));
     try {
         const wa = await sendWhatsApp(formatted, message);
         const sid =
             typeof wa === 'string' ? wa : wa && wa.sid ? String(wa.sid) : null;
         const isMock = Boolean(wa && wa.mock) || (sid && String(sid).startsWith('mock_'));
+        await outreach.recordOutreachEvent({
+            pendingListingId: pendingIdForListing,
+            listingId: String(p.id),
+            phone: formatted,
+            kind: 'price_suggest',
+            status: isMock ? 'mock' : 'sent',
+            messageSid: sid,
+            messagePreview: message,
+            metadata: {
+                findingCode: finding?.code || null,
+                suggestedRangeLabel,
+                asking: formatNairaCompact(asking),
+                source: 'listing',
+            },
+        });
         return {
             ok: true,
             listingId: String(p.id),
@@ -711,6 +788,15 @@ async function suggestMarketPriceForListing({ listingId } = {}) {
             preview: message,
         };
     } catch (err) {
+        await outreach.recordOutreachEvent({
+            pendingListingId: pendingIdForListing,
+            listingId: String(p.id),
+            phone: formatted,
+            kind: 'price_suggest',
+            status: 'failed',
+            messagePreview: message,
+            metadata: { error: err.message, findingCode: finding?.code || null, source: 'listing' },
+        });
         return {
             ok: false,
             listingId: String(p.id),
@@ -727,12 +813,16 @@ async function suggestMarketPriceForListing({ listingId } = {}) {
 
 /**
  * Bulk request capture. Rate-limited via waRateLimit (default 10/min).
+ * By default skips pending rows already capture-WhatsApped in the last 24h
+ * (pass skipRecent=false or forceResend=true to override).
  */
 async function bulkRequestCapture({
     pendingIds = null,
     allPendingWithPhones = false,
     publicBaseUrl,
     limit = 100,
+    skipRecent = true,
+    forceResend = false,
 } = {}) {
     let ids = Array.isArray(pendingIds) ? pendingIds.map(String) : [];
     if (allPendingWithPhones || !ids.length) {
@@ -750,8 +840,24 @@ async function bulkRequestCapture({
         }
     }
 
-    const results = [];
+    const shouldSkipRecent = skipRecent !== false && !forceResend;
+    const skipped = [];
+    const toSend = [];
     for (const id of ids) {
+        if (shouldSkipRecent && (await outreach.wasRecentlyContacted(id, { kind: 'capture_request' }))) {
+            skipped.push({
+                pendingId: id,
+                ok: true,
+                skipped: true,
+                reason: 'capture_request_within_24h',
+            });
+            continue;
+        }
+        toSend.push(id);
+    }
+
+    const results = [...skipped];
+    for (const id of toSend) {
         try {
             const r = await requestCapture({ pendingId: id, publicBaseUrl, promoteAgency: true });
             results.push({
@@ -773,6 +879,8 @@ async function bulkRequestCapture({
         attempted: ids.length,
         sent: results.filter((r) => r.ok && r.whatsappOk).length,
         failed: results.filter((r) => !r.ok || r.whatsappOk === false).length,
+        skipped: skipped.length,
+        skipRecent: shouldSkipRecent,
         results,
     };
 }

@@ -457,6 +457,7 @@ async function notifySellerWhatsApp({
     kind = 'invite',
     missingLines,
     agencyEditUrl,
+    pendingListingId = null,
 } = {}) {
     if (!token) throw Object.assign(new Error('token required'), { status: 400 });
     if (!phone) throw Object.assign(new Error('phone required'), { status: 400 });
@@ -484,6 +485,12 @@ async function notifySellerWhatsApp({
             captureUrl,
             location,
         });
+    }
+
+    const outreach = require('./intakeOutreach');
+    let resolvedPendingId = pendingListingId || null;
+    if (!resolvedPendingId && session.listingId) {
+        resolvedPendingId = await outreach.resolvePendingIdForListing(session.listingId);
     }
 
     try {
@@ -521,6 +528,18 @@ async function notifySellerWhatsApp({
             console.warn('[authenticatedCaptures] stamp send meta failed:', stampErr.message);
         }
 
+        await outreach.recordOutreachEvent({
+            pendingListingId: resolvedPendingId,
+            listingId: session.listingId,
+            captureToken: token,
+            phone: formatted,
+            kind: outreach.mapNotifyKind(kind),
+            status: isMock ? 'mock' : 'sent',
+            messageSid: sid,
+            messagePreview: message,
+            metadata: { captureUrl, notifyKind: kind },
+        });
+
         return {
             ok: true,
             mock: Boolean(isMock),
@@ -534,6 +553,16 @@ async function notifySellerWhatsApp({
                 : null,
         };
     } catch (err) {
+        await outreach.recordOutreachEvent({
+            pendingListingId: resolvedPendingId,
+            listingId: session.listingId,
+            captureToken: token,
+            phone: formatted,
+            kind: outreach.mapNotifyKind(kind),
+            status: 'failed',
+            messagePreview: message,
+            metadata: { captureUrl, notifyKind: kind, error: err.message || 'WhatsApp send failed' },
+        });
         return {
             ok: false,
             error: err.message || 'WhatsApp send failed',
