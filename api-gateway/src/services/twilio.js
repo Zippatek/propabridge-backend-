@@ -123,9 +123,12 @@ function opsAlertPhones() {
 }
 
 function opsWhatsAppFrom() {
+    // Prefer explicit ops From; fall back to UK voice sender so admin alerts
+    // can WhatsApp without using the NG Propa consumer From.
     return (
         process.env.OPS_TWILIO_WHATSAPP_FROM ||
         process.env.OPS_WHATSAPP_FROM ||
+        process.env.TWILIO_WHATSAPP_VOICE_FROM ||
         ''
     ).trim() || null;
 }
