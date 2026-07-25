@@ -1137,8 +1137,25 @@ async function runPropertyAutofixJob({
             }
             : {};
 
-    const patchedKeys = Object.keys(proposed);
-    if (patchedKeys.length === 0) {
+    // Guard: never replace a rich description/overview with a shorter autofix stub.
+    // A prior batch wrote short `description` values while leaving `overview` intact —
+    // that wiped buyer-facing copy because the API preferred `description`.
+    if (typeof proposed.description === 'string') {
+        const existingDesc = typeof row.description === 'string' ? row.description.trim() : '';
+        const existingOverview = typeof row.overview === 'string' ? row.overview.trim() : '';
+        const existingBest = existingOverview.length > existingDesc.length ? existingOverview : existingDesc;
+        const nextDesc = proposed.description.trim();
+        if (existingBest.length >= 200 && nextDesc.length < Math.floor(existingBest.length * 0.7)) {
+            skipped.push({
+                field: 'description',
+                reason: `Refusing to shorten rich copy (${existingBest.length} → ${nextDesc.length} chars). Use AI Rewrite with admin confirm instead.`,
+            });
+            delete proposed.description;
+        }
+    }
+
+    const finalKeys = Object.keys(proposed);
+    if (finalKeys.length === 0) {
         return {
             proposed,
             before,
@@ -1155,7 +1172,7 @@ async function runPropertyAutofixJob({
             proposed,
             before,
             applied: false,
-            patchedFields: patchedKeys,
+            patchedFields: finalKeys,
             skipped,
             dryRun: true,
             ...geminiFallbackPayload,
@@ -1166,7 +1183,7 @@ async function runPropertyAutofixJob({
     const sets = [];
     const vals = [];
     let i = 1;
-    for (const k of patchedKeys) {
+    for (const k of finalKeys) {
         const v = proposed[k];
         if (k === 'search_keywords') {
             sets.push(`search_keywords = $${i++}::text[]`);
@@ -1176,8 +1193,30 @@ async function runPropertyAutofixJob({
             vals.push(v);
         }
     }
+    // Keep legacy overview in sync when description is patched (mirrors /listings PATCH).
+    if (proposed.description !== undefined && proposed.overview === undefined) {
+        sets.push(`overview = $${i++}`);
+        vals.push(proposed.description);
+    }
     sets.push('updated_at = NOW()');
     vals.push(pid);
+
+    // Best-effort history snapshot before destructive autofix writes.
+    try {
+        const { rows: snapRows } = await pool.query(
+            `SELECT * FROM properties WHERE id::text = $1`,
+            [pid],
+        );
+        if (snapRows.length > 0) {
+            await pool.query(
+                `INSERT INTO listing_history (listing_id, edit_source, snapshot, changed_fields)
+                 VALUES ($1, 'autofix', $2, $3)`,
+                [pid, JSON.stringify(snapRows[0]), finalKeys],
+            );
+        }
+    } catch (histErr) {
+        console.error('[property-audit autofix] listing_history capture failed (non-fatal):', histErr.message);
+    }
 
     await pool.query(
         `UPDATE properties SET ${sets.join(', ')} WHERE id::text = $${i}`,
@@ -1187,7 +1226,7 @@ async function runPropertyAutofixJob({
     const fixEntry = {
         at: new Date().toISOString(),
         dryRun: false,
-        patchedFields: patchedKeys,
+        patchedFields: finalKeys,
         proposed,
         skipped,
         ...(geminiFallbackMeta ? { rule_fallback: true, gemini_unavailable: true } : {}),
@@ -1202,7 +1241,7 @@ async function runPropertyAutofixJob({
         proposed,
         before,
         applied: true,
-        patchedFields: patchedKeys,
+        patchedFields: finalKeys,
         skipped,
         dryRun: false,
         ...geminiFallbackPayload,

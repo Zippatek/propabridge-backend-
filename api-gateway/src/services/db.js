@@ -577,8 +577,15 @@ function mapPropertyRow(row, media = null) {
     // The admin dashboard reads these fields directly when populating the EditDrawer.
     // Computed/legacy fields below override the raw values where shape differs.
     //
-    // Description preference: prefer the freshly-edited `description` column.
-    // Old listings only have content in `overview`, so fall back to it.
+    // Description preference: use description when present, else overview.
+    // If overview is substantially richer (common after description-only autofix
+    // wipes), prefer overview so buyers never see the truncated stub.
+    const descRaw = typeof row.description === 'string' ? row.description.trim() : '';
+    const overviewRaw = typeof row.overview === 'string' ? row.overview.trim() : '';
+    let descriptionOut = descRaw || overviewRaw || row.description || row.overview;
+    if (descRaw && overviewRaw && overviewRaw.length > descRaw.length + 80) {
+        descriptionOut = overviewRaw;
+    }
     return {
         ...row,
         property_id: property_id,
@@ -594,7 +601,7 @@ function mapPropertyRow(row, media = null) {
         agent: row.agent?.name || "Propabridge",
         verified: row.verification_status === 'verified',
         featured: row.featured || false,
-        description: row.description || row.overview,
+        description: descriptionOut,
         images,
         amenities: row.amenities || [],
         views: row.views || 0,

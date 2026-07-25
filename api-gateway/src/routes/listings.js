@@ -829,6 +829,24 @@ router.patch('/:id', requireAdmin, async (req, res) => {
     values.push(req.params.id);
 
     try {
+        // Snapshot before admin/agent edits so description wipes are recoverable.
+        try {
+            const { rows: snapshotRows } = await pool.query(
+                `SELECT * FROM properties WHERE id::text = $1`,
+                [req.params.id],
+            );
+            if (snapshotRows.length > 0) {
+                const changedFields = Object.keys(b).filter((k) => b[k] !== undefined);
+                await pool.query(
+                    `INSERT INTO listing_history (listing_id, edit_source, snapshot, changed_fields)
+                     VALUES ($1, 'admin_listings_patch', $2, $3)`,
+                    [req.params.id, JSON.stringify(snapshotRows[0]), changedFields],
+                );
+            }
+        } catch (histErr) {
+            console.error('[listings PATCH] listing_history capture failed (non-fatal):', histErr.message);
+        }
+
         const { rows } = await pool.query(
             `UPDATE properties SET ${sets.join(', ')}
              WHERE id::text = $${i}
