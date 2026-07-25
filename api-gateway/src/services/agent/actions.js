@@ -19,7 +19,7 @@ const {
     checkAppointmentConflict,
     resolveAgencyForProperty,
 } = require('../db');
-const { sendWhatsApp, sendSMS, templates, opsAlertPhones, opsWhatsAppFrom, isRealE164Phone } = require('../twilio');
+const { sendWhatsApp, sendOpsAlert, templates, opsAlertPhones, isRealE164Phone } = require('../twilio');
 const { createViewingEvent, getAvailableSlots } = require('../calendar');
 const { calculateLeadScore } = require('./scoring');
 
@@ -184,29 +184,8 @@ async function dispatchActions({ actions, dataExtracted, session, sessionId, pro
                                 Boolean(leadData.location_preference || leadData.location) &&
                                 Boolean(leadData.budget);
                             if (hotWorthy && alertPhones.length) {
-                                // Prefer ops WhatsApp (separate From) — SMS only as fallback.
-                                const opsFrom = opsWhatsAppFrom();
-                                for (const adminPhone of alertPhones) {
-                                    try {
-                                        if (opsFrom) {
-                                            await sendWhatsApp(adminPhone, templates.hotLeadAlert(leadData), {
-                                                opsChannel: true,
-                                            });
-                                        } else {
-                                            await sendSMS(adminPhone, templates.hotLeadAlert(leadData));
-                                        }
-                                    } catch (alertErr) {
-                                        console.warn(
-                                            '[Agent] Ops hot-lead WA failed, SMS fallback:',
-                                            alertErr.message
-                                        );
-                                        try {
-                                            await sendSMS(adminPhone, templates.hotLeadAlert(leadData));
-                                        } catch (smsErr) {
-                                            console.error('[Agent] Ops hot-lead SMS failed:', smsErr.message);
-                                        }
-                                    }
-                                }
+                                // Ops channel (UK/ops WA From + SMS fallback) — not Propa consumer thread.
+                                await sendOpsAlert(templates.hotLeadAlert(leadData));
                             }
                         } catch (e) {
                             console.error('[Agent] WhatsApp send error (non-critical):', e.message);

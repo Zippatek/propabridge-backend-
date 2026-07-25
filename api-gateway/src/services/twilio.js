@@ -110,16 +110,45 @@ function isSendablePhone(phone) {
     return true;
 }
 
+function normalizeOpsPhone(raw) {
+    if (!raw) return null;
+    let digits = String(raw).replace(/whatsapp:/i, '').replace(/\D/g, '');
+    if (!digits) return null;
+    if (digits.startsWith('0') && digits.length === 11) {
+        digits = '234' + digits.slice(1);
+    } else if (digits.length === 10 && '789'.includes(digits[0])) {
+        digits = '234' + digits;
+    }
+    if (digits.length < 10 || digits.length > 15) return null;
+    if (new Set(digits).size <= 1) return null;
+    return `+${digits}`;
+}
+
 function opsAlertPhones() {
-    const raw =
-        process.env.OPS_WHATSAPP_NUMBER ||
-        process.env.ADMIN_ALERT_PHONE ||
-        process.env.ADMIN_PHONE ||
-        '';
-    return String(raw)
-        .split(',')
-        .map((p) => p.trim())
-        .filter(Boolean);
+    // Prefer multi-phone OPS_ALERT_PHONES; then legacy aliases; then ADMIN_PHONE.
+    const groups = [
+        process.env.OPS_ALERT_PHONES,
+        process.env.OPS_WHATSAPP_NUMBER,
+        process.env.ADMIN_ALERT_PHONE,
+        process.env.ADMIN_PHONE,
+    ];
+    for (const raw of groups) {
+        if (!raw) continue;
+        const phones = String(raw)
+            .split(/[,;]/)
+            .map((p) => normalizeOpsPhone(p.trim()))
+            .filter(Boolean);
+        const seen = new Set();
+        const out = [];
+        for (const p of phones) {
+            if (!seen.has(p)) {
+                seen.add(p);
+                out.push(p);
+            }
+        }
+        if (out.length) return out;
+    }
+    return [];
 }
 
 function opsWhatsAppFrom() {
@@ -131,6 +160,38 @@ function opsWhatsAppFrom() {
         process.env.TWILIO_WHATSAPP_VOICE_FROM ||
         ''
     ).trim() || null;
+}
+
+/** Ops alert: WhatsApp via separate From when available, else SMS. */
+async function sendOpsAlert(message) {
+    const phones = opsAlertPhones();
+    if (!phones.length || !(message || '').trim()) return 0;
+    const from = opsWhatsAppFrom();
+    let sent = 0;
+    for (const phone of phones) {
+        let ok = false;
+        if (from) {
+            try {
+                const sid = await sendWhatsApp(phone, message, {
+                    fromNumber: from,
+                    opsChannel: true,
+                });
+                if (sid) ok = true;
+            } catch (e) {
+                console.warn('[ops] WA alert failed for ***' + phone.slice(-4), e.message);
+            }
+        }
+        if (!ok) {
+            try {
+                const sid = await sendSMS(phone, String(message).slice(0, 1500));
+                if (sid) ok = true;
+            } catch (e) {
+                console.warn('[ops] SMS alert failed for ***' + phone.slice(-4), e.message);
+            }
+        }
+        if (ok) sent += 1;
+    }
+    return sent;
 }
 
 function isRealE164Phone(phone) {
@@ -540,6 +601,7 @@ Time: ${new Date().toLocaleString('en-NG')}
 module.exports = {
     sendWhatsApp,
     sendSMS,
+    sendOpsAlert,
     formatNigerianPhone,
     templates,
     getWhatsAppStatus,
