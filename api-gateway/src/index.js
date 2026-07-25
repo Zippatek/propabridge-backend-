@@ -138,6 +138,13 @@ app.use('/admin/intake', require('./routes/intake-seller-ops'));
   });
   app.use('/admin/pending-listings', enqueueRouter);
 }
+// Partner Network + Inner Circle Demand Desk (mount /agency/demand-desk BEFORE /agency)
+app.use('/partners', require('./routes/partners'));
+{
+  const demandDesk = require('./routes/demand-desk');
+  app.use('/demand-desk', demandDesk);
+  app.use('/agency/demand-desk', demandDesk.agencyRouter);
+}
 app.use('/agency', require('./routes/agency'));
 
 // —— PRIVATE routes —— (buyer dashboard proxy; require trusted Next.js origin)
@@ -245,7 +252,7 @@ server.listen(PORT, async () => {
     console.error('[Startup] Database connection failed:', e.message);
   }
   try {
-    const { runStartupMigrations, ensurePropertiesPropertyIdColumn, ensureAgencyIdentityColumns, ensureDeveloperConsolidation, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns, ensurePropertyTextMetadataAndAuditTables, ensureOpenBuildingsInfra, ensureLandMapInfra, ensurePaymentInfra, ensurePropertyMediaUrlConstraint, ensurePropertyTypeTaxonomy, ensureListingVerificationPropertyType, ensureListingVerificationImagerySource, ensureNeighborhoodVerification, ensureListingPublishLog, ensureFieldJobsInfra, ensureAuthenticatedCapturesInfra, ensureIntakeOutreachInfra } = require('./db/auto-migrate');
+    const { runStartupMigrations, ensurePropertiesPropertyIdColumn, ensureAgencyIdentityColumns, ensureDeveloperConsolidation, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns, ensurePropertyTextMetadataAndAuditTables, ensureOpenBuildingsInfra, ensureLandMapInfra, ensurePaymentInfra, ensurePropertyMediaUrlConstraint, ensurePropertyTypeTaxonomy, ensureListingVerificationPropertyType, ensureListingVerificationImagerySource, ensureNeighborhoodVerification, ensureListingPublishLog, ensureFieldJobsInfra, ensureAuthenticatedCapturesInfra, ensureIntakeOutreachInfra, ensurePartnerDemandOs } = require('./db/auto-migrate');
     try {
       const r = await runStartupMigrations();
       if (r.applied > 0) {
@@ -303,6 +310,9 @@ server.listen(PORT, async () => {
     );
     await ensureIntakeOutreachInfra().catch(e =>
       console.error('[Startup] intake_outreach infra safeguard failed (non-fatal):', e.message)
+    );
+    await ensurePartnerDemandOs().catch(e =>
+      console.error('[Startup] partner/demand OS safeguard failed (non-fatal):', e.message)
     );
   } catch (e) {
     console.error('[Startup] Database safeguard failed:', e.message);

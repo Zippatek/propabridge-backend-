@@ -1,0 +1,587 @@
+/**
+ * Propabridge Partner Network (growth IN)
+ *
+ * Public: resolve code, bind attribution click/WA
+ * Partner portal: login, overview, funnel, earnings
+ * Admin: CRUD partners, approve/pay rewards, credit partner
+ *
+ * Feature flag: PARTNER_PORTAL_ENABLED (default ON when unset)
+ */
+
+const router = require('express').Router();
+const bcrypt = require('bcryptjs');
+const rateLimit = require('express-rate-limit');
+const { pool } = require('../config/database');
+const {
+    createSession,
+    revokeSession,
+    verifyPartnerToken,
+} = require('../services/partner-auth');
+const {
+    normalizeCode,
+    normalizePhone,
+    findPartnerByCode,
+    bindAttribution,
+    getActiveLock,
+    recordEvent,
+    creditPartnerReward,
+    REWARD_AMOUNTS,
+    LOCK_DAYS,
+} = require('../services/partner-attribution');
+
+const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
+const WEB_URL = (process.env.WEB_URL || process.env.NEXT_PUBLIC_WEB_URL || 'https://propabridge.com').replace(/\/$/, '');
+
+function partnerPortalEnabled() {
+    const v = process.env.PARTNER_PORTAL_ENABLED;
+    if (v === 'false' || v === '0') return false;
+    return true;
+}
+
+function requirePartnerPortal(req, res, next) {
+    if (!partnerPortalEnabled()) {
+        return res.status(503).json({ error: 'Partner Portal is temporarily disabled', flag: 'PARTNER_PORTAL_ENABLED' });
+    }
+    next();
+}
+
+const verifyAdmin = (req, res, next) => {
+    if (req.headers['x-admin-token'] !== ADMIN_TOKEN) {
+        return res.status(403).json({ error: 'Admin token required' });
+    }
+    next();
+};
+
+const loginLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 30,
+    standardHeaders: true,
+    legacyHeaders: false,
+    validate: { xForwardedForHeader: false, trustProxy: false },
+});
+
+function generateCode(name) {
+    const base = String(name || 'PARTNER')
+        .toUpperCase()
+        .replace(/[^A-Z0-9]/g, '')
+        .slice(0, 8) || 'PARTNER';
+    const suffix = Math.random().toString(36).slice(2, 6).toUpperCase();
+    return `${base}${suffix}`.slice(0, 16);
+}
+
+// ── Public: resolve partner code (for /r/[code]) ───────────────────────────
+router.get('/public/resolve/:code', requirePartnerPortal, async (req, res) => {
+    try {
+        const partner = await findPartnerByCode(req.params.code);
+        if (!partner) return res.status(404).json({ error: 'Unknown partner code' });
+        res.json({
+            code: partner.code,
+            name: partner.name,
+            tier: partner.tier,
+            referral_url: `${WEB_URL}/r/${partner.code}`,
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// ── Public: attribution bind (click / wa_start from web or ADK) ─────────────
+router.post('/public/attribute', requirePartnerPortal, async (req, res) => {
+    try {
+        const {
+            code,
+            phone,
+            visitor_key,
+            event_type = 'click',
+            entity_id,
+            metadata,
+        } = req.body || {};
+
+        if (!code) return res.status(400).json({ error: 'code is required' });
+        const allowed = ['click', 'wa_start', 'signup'];
+        const et = allowed.includes(event_type) ? event_type : 'click';
+
+        const result = await bindAttribution({
+            partnerCode: code,
+            phone,
+            visitorKey: visitor_key,
+            eventType: et,
+            entityId: entity_id || null,
+            metadata: metadata || {},
+        });
+
+        if (result.reason === 'partner_not_found') {
+            return res.status(404).json({ error: 'Unknown partner code', ...result });
+        }
+
+        res.json({
+            ok: true,
+            bound: result.bound,
+            reason: result.reason || null,
+            partner_code: result.partner?.code || null,
+            lock_expires_at: result.lock?.expires_at || null,
+            event_id: result.event?.id || null,
+            lock_days: LOCK_DAYS,
+        });
+    } catch (err) {
+        console.error('[partners] attribute', err.message);
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// ── Public / internal: lookup lock (ADK silent bind helper) ─────────────────
+router.get('/public/lock', requirePartnerPortal, async (req, res) => {
+    try {
+        const lock = await getActiveLock({
+            phone: req.query.phone,
+            visitorKey: req.query.visitor_key,
+        });
+        if (!lock) return res.json({ locked: false });
+        res.json({
+            locked: true,
+            partner_id: lock.partner_id,
+            partner_code: lock.partner_code,
+            partner_name: lock.partner_name,
+            expires_at: lock.expires_at,
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// ── Partner auth ───────────────────────────────────────────────────────────
+router.post('/auth/login', requirePartnerPortal, loginLimiter, async (req, res) => {
+    try {
+        const { email, phone, password, code } = req.body || {};
+        if (!password) return res.status(400).json({ error: 'password is required' });
+
+        let rows;
+        if (email) {
+            ({ rows } = await pool.query(
+                `SELECT * FROM partners WHERE LOWER(email) = LOWER($1) LIMIT 1`,
+                [String(email).trim()],
+            ));
+        } else if (code) {
+            ({ rows } = await pool.query(
+                `SELECT * FROM partners WHERE LOWER(code) = LOWER($1) LIMIT 1`,
+                [normalizeCode(code)],
+            ));
+        } else if (phone) {
+            const p = normalizePhone(phone);
+            ({ rows } = await pool.query(
+                `SELECT * FROM partners WHERE phone = $1 OR phone = $2 LIMIT 1`,
+                [p, String(phone).trim()],
+            ));
+        } else {
+            return res.status(400).json({ error: 'email, phone, or code is required' });
+        }
+
+        const partner = rows[0];
+        if (!partner || !partner.password_hash) {
+            return res.status(401).json({ error: 'Invalid credentials' });
+        }
+        if (partner.status !== 'active') {
+            return res.status(403).json({ error: 'Partner account is not active' });
+        }
+
+        const ok = await bcrypt.compare(String(password), partner.password_hash);
+        if (!ok) return res.status(401).json({ error: 'Invalid credentials' });
+
+        const session = await createSession(partner.id, req.get('user-agent'));
+        res.json({
+            token: session.token,
+            expires_at: session.expiresAt,
+            partner: {
+                id: partner.id,
+                name: partner.name,
+                code: partner.code,
+                email: partner.email,
+                phone: partner.phone,
+                tier: partner.tier,
+            },
+        });
+    } catch (err) {
+        console.error('[partners] login', err.message);
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.post('/auth/logout', requirePartnerPortal, verifyPartnerToken, async (req, res) => {
+    try {
+        await revokeSession(req.headers['x-partner-token']);
+        res.json({ ok: true });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.get('/me', requirePartnerPortal, verifyPartnerToken, async (req, res) => {
+    try {
+        const { rows } = await pool.query(
+            `SELECT id, code, name, phone, email, tier, status, created_at
+             FROM partners WHERE id = $1`,
+            [req.partner.id],
+        );
+        res.json({
+            partner: rows[0],
+            referral_url: `${WEB_URL}/r/${rows[0].code}`,
+            reward_amounts: REWARD_AMOUNTS,
+            lock_days: LOCK_DAYS,
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.get('/overview', requirePartnerPortal, verifyPartnerToken, async (req, res) => {
+    try {
+        const partnerId = req.partner.id;
+        const { rows: funnel } = await pool.query(
+            `SELECT event_type, COUNT(*)::int AS count
+             FROM attribution_events
+             WHERE partner_id = $1
+             GROUP BY event_type`,
+            [partnerId],
+        );
+        const byType = Object.fromEntries(funnel.map((r) => [r.event_type, r.count]));
+
+        const { rows: rewards } = await pool.query(
+            `SELECT
+                COUNT(*) FILTER (WHERE status = 'pending')::int AS pending_count,
+                COALESCE(SUM(amount_ngn) FILTER (WHERE status = 'pending'), 0)::int AS pending_ngn,
+                COUNT(*) FILTER (WHERE status = 'approved')::int AS approved_count,
+                COALESCE(SUM(amount_ngn) FILTER (WHERE status = 'approved'), 0)::int AS approved_ngn,
+                COUNT(*) FILTER (WHERE status = 'paid')::int AS paid_count,
+                COALESCE(SUM(amount_ngn) FILTER (WHERE status = 'paid'), 0)::int AS paid_ngn
+             FROM partner_rewards
+             WHERE partner_id = $1`,
+            [partnerId],
+        );
+
+        const { rows: locks } = await pool.query(
+            `SELECT COUNT(*)::int AS active_locks
+             FROM attribution_locks
+             WHERE partner_id = $1 AND expires_at > NOW()`,
+            [partnerId],
+        );
+
+        res.json({
+            funnel: {
+                click: byType.click || 0,
+                wa_start: byType.wa_start || 0,
+                signup: byType.signup || 0,
+                inspection: byType.inspection || 0,
+                close: byType.close || 0,
+                listing_live: byType.listing_live || 0,
+            },
+            rewards: rewards[0],
+            active_locks: locks[0]?.active_locks || 0,
+            referral_url: `${WEB_URL}/r/${req.partner.code}`,
+            code: req.partner.code,
+        });
+    } catch (err) {
+        console.error('[partners] overview', err.message);
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.get('/funnel', requirePartnerPortal, verifyPartnerToken, async (req, res) => {
+    try {
+        const limit = Math.min(Number(req.query.limit) || 100, 500);
+        const { rows } = await pool.query(
+            `SELECT id, visitor_key, phone, event_type, entity_id, metadata, created_at
+             FROM attribution_events
+             WHERE partner_id = $1
+             ORDER BY created_at DESC
+             LIMIT $2`,
+            [req.partner.id, limit],
+        );
+        // Mask phone for partner self-view (last 4)
+        const items = rows.map((r) => ({
+            ...r,
+            phone: r.phone ? `***${String(r.phone).slice(-4)}` : null,
+        }));
+        res.json({ items });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.get('/earnings', requirePartnerPortal, verifyPartnerToken, async (req, res) => {
+    try {
+        const { rows } = await pool.query(
+            `SELECT id, event_type, amount_ngn, status, notes, payout_reference,
+                    paid_at, created_at, updated_at
+             FROM partner_rewards
+             WHERE partner_id = $1
+             ORDER BY created_at DESC
+             LIMIT 200`,
+            [req.partner.id],
+        );
+        res.json({ items: rows, amounts: REWARD_AMOUNTS });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// ── Admin partners CRUD ────────────────────────────────────────────────────
+router.get('/admin', requirePartnerPortal, verifyAdmin, async (req, res) => {
+    try {
+        const { rows } = await pool.query(
+            `SELECT p.id, p.code, p.name, p.phone, p.email, p.tier, p.status, p.notes,
+                    p.paystack_recipient_code, p.created_at,
+                    (SELECT COUNT(*)::int FROM attribution_events e WHERE e.partner_id = p.id) AS events_count,
+                    (SELECT COALESCE(SUM(amount_ngn),0)::int FROM partner_rewards r
+                     WHERE r.partner_id = p.id AND r.status = 'pending') AS pending_ngn,
+                    (SELECT COALESCE(SUM(amount_ngn),0)::int FROM partner_rewards r
+                     WHERE r.partner_id = p.id AND r.status = 'paid') AS paid_ngn
+             FROM partners p
+             ORDER BY p.created_at DESC
+             LIMIT 200`,
+        );
+        res.json({ items: rows, reward_amounts: REWARD_AMOUNTS, web_url: WEB_URL });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.post('/admin', requirePartnerPortal, verifyAdmin, async (req, res) => {
+    try {
+        const {
+            name,
+            phone,
+            email,
+            tier = 't1',
+            code,
+            password,
+            notes,
+            status = 'active',
+        } = req.body || {};
+
+        if (!name) return res.status(400).json({ error: 'name is required' });
+
+        let partnerCode = normalizeCode(code) || generateCode(name);
+        // Ensure uniqueness
+        for (let i = 0; i < 5; i++) {
+            const existing = await findPartnerByCode(partnerCode);
+            if (!existing) break;
+            partnerCode = generateCode(name);
+        }
+
+        const phoneNorm = normalizePhone(phone);
+        let passwordHash = null;
+        const plainPassword = password || `Pb${Math.random().toString(36).slice(2, 10)}!`;
+        passwordHash = await bcrypt.hash(plainPassword, 10);
+
+        const { rows } = await pool.query(
+            `INSERT INTO partners (code, name, phone, email, password_hash, tier, status, notes)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+             RETURNING id, code, name, phone, email, tier, status, notes, created_at`,
+            [
+                partnerCode,
+                String(name).trim(),
+                phoneNorm,
+                email ? String(email).trim().toLowerCase() : null,
+                passwordHash,
+                ['t1', 't2', 't3', 't4'].includes(tier) ? tier : 't1',
+                ['active', 'paused', 'suspended', 'invited'].includes(status) ? status : 'active',
+                notes || null,
+            ],
+        );
+
+        res.status(201).json({
+            partner: rows[0],
+            temporary_password: password ? undefined : plainPassword,
+            referral_url: `${WEB_URL}/r/${rows[0].code}`,
+        });
+    } catch (err) {
+        if (err.code === '23505') {
+            return res.status(409).json({ error: 'Partner code or email already exists' });
+        }
+        console.error('[partners] create', err.message);
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.patch('/admin/:id', requirePartnerPortal, verifyAdmin, async (req, res) => {
+    try {
+        const fields = [];
+        const vals = [];
+        let i = 1;
+        const allowed = [
+            'name', 'phone', 'email', 'tier', 'status', 'notes',
+            'paystack_recipient_code', 'paystack_account_name',
+            'paystack_account_number', 'paystack_bank_code',
+        ];
+        for (const key of allowed) {
+            if (req.body[key] !== undefined) {
+                let v = req.body[key];
+                if (key === 'phone') v = normalizePhone(v);
+                if (key === 'email' && v) v = String(v).trim().toLowerCase();
+                fields.push(`${key} = $${i++}`);
+                vals.push(v);
+            }
+        }
+        if (req.body.password) {
+            fields.push(`password_hash = $${i++}`);
+            vals.push(await bcrypt.hash(String(req.body.password), 10));
+        }
+        if (req.body.code) {
+            const c = normalizeCode(req.body.code);
+            if (!c) return res.status(400).json({ error: 'Invalid code' });
+            fields.push(`code = $${i++}`);
+            vals.push(c);
+        }
+        if (!fields.length) return res.status(400).json({ error: 'No fields to update' });
+        fields.push('updated_at = NOW()');
+        vals.push(req.params.id);
+
+        const { rows } = await pool.query(
+            `UPDATE partners SET ${fields.join(', ')} WHERE id = $${i}
+             RETURNING id, code, name, phone, email, tier, status, notes,
+                       paystack_recipient_code, created_at, updated_at`,
+            vals,
+        );
+        if (!rows[0]) return res.status(404).json({ error: 'Partner not found' });
+        res.json({ partner: rows[0], referral_url: `${WEB_URL}/r/${rows[0].code}` });
+    } catch (err) {
+        if (err.code === '23505') {
+            return res.status(409).json({ error: 'Code or email conflict' });
+        }
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.get('/admin/rewards', requirePartnerPortal, verifyAdmin, async (req, res) => {
+    try {
+        const status = req.query.status || 'pending';
+        const { rows } = await pool.query(
+            `SELECT r.*, p.code AS partner_code, p.name AS partner_name
+             FROM partner_rewards r
+             JOIN partners p ON p.id = r.partner_id
+             WHERE ($1 = 'all' OR r.status = $1)
+             ORDER BY r.created_at DESC
+             LIMIT 200`,
+            [status],
+        );
+        res.json({ items: rows, amounts: REWARD_AMOUNTS });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.patch('/admin/rewards/:id', requirePartnerPortal, verifyAdmin, async (req, res) => {
+    try {
+        const { status, notes, payout_reference, approved_by } = req.body || {};
+        if (status && !['pending', 'approved', 'paid', 'rejected'].includes(status)) {
+            return res.status(400).json({ error: 'Invalid status' });
+        }
+
+        const fields = [];
+        const vals = [];
+        let i = 1;
+        if (status) {
+            fields.push(`status = $${i++}`);
+            vals.push(status);
+            if (status === 'paid') {
+                fields.push('paid_at = NOW()');
+            }
+        }
+        if (notes !== undefined) {
+            fields.push(`notes = $${i++}`);
+            vals.push(notes);
+        }
+        if (payout_reference !== undefined) {
+            fields.push(`payout_reference = $${i++}`);
+            vals.push(payout_reference);
+        }
+        if (approved_by !== undefined) {
+            fields.push(`approved_by = $${i++}`);
+            vals.push(approved_by);
+        }
+        if (!fields.length) return res.status(400).json({ error: 'No fields' });
+        fields.push('updated_at = NOW()');
+        vals.push(req.params.id);
+
+        const { rows } = await pool.query(
+            `UPDATE partner_rewards SET ${fields.join(', ')} WHERE id = $${i} RETURNING *`,
+            vals,
+        );
+        if (!rows[0]) return res.status(404).json({ error: 'Reward not found' });
+        res.json({ reward: rows[0] });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+/**
+ * Admin: credit partner if attribution exists for phone / visitor.
+ * Used from inspections / deals / waitlist "Credit partner" buttons.
+ */
+router.post('/admin/credit', requirePartnerPortal, verifyAdmin, async (req, res) => {
+    try {
+        const {
+            phone,
+            visitor_key,
+            event_type = 'inspection',
+            entity_id,
+            notes,
+            amount_ngn,
+        } = req.body || {};
+
+        if (!phone && !visitor_key) {
+            return res.status(400).json({ error: 'phone or visitor_key required' });
+        }
+        if (!['inspection', 'close', 'listing_live'].includes(event_type)) {
+            return res.status(400).json({ error: 'event_type must be inspection|close|listing_live' });
+        }
+
+        const result = await creditPartnerReward({
+            phone,
+            visitorKey: visitor_key,
+            eventType: event_type,
+            entityId: entity_id,
+            notes,
+            amountNgn: amount_ngn,
+            autoCreate: true,
+        });
+
+        if (!result.created && result.reason === 'no_attribution') {
+            return res.status(404).json({ error: 'No partner attribution for this phone/visitor', ...result });
+        }
+        res.json(result);
+    } catch (err) {
+        console.error('[partners] credit', err.message);
+        res.status(500).json({ error: err.message });
+    }
+});
+
+/**
+ * Internal hook: auto-create pending reward on inspection booked.
+ * Called from scheduler/agency if easy — safe no-op when no attribution.
+ */
+router.post('/internal/hook-inspection', requirePartnerPortal, async (req, res) => {
+    // Allow admin token OR proxy secret for internal callers
+    const adminOk = req.headers['x-admin-token'] === ADMIN_TOKEN;
+    const proxySecret = process.env.PROXY_SECRET;
+    const proxyOk = proxySecret && req.headers['x-proxy-secret'] === proxySecret;
+    if (!adminOk && !proxyOk) {
+        return res.status(403).json({ error: 'Forbidden' });
+    }
+
+    try {
+        const result = await creditPartnerReward({
+            phone: req.body?.phone,
+            visitorKey: req.body?.visitor_key,
+            eventType: 'inspection',
+            entityId: req.body?.appointment_id || req.body?.entity_id,
+            notes: req.body?.notes || 'Auto: inspection booked',
+            autoCreate: true,
+        });
+        res.json({ ok: true, ...result });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+module.exports = router;

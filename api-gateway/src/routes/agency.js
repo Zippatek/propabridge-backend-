@@ -1539,6 +1539,30 @@ router.post('/inspections', verifyAgencyToken, async (req, res) => {
             }
         }
 
+        // Partner CPA: auto-create pending reward if buyer phone has first-touch attribution.
+        // Non-fatal — never blocks inspection booking. Separate from agency fulfillment pay.
+        if (leadPhone && process.env.PARTNER_PORTAL_ENABLED !== 'false') {
+            try {
+                const { creditPartnerReward } = require('../services/partner-attribution');
+                const credit = await creditPartnerReward({
+                    phone: leadPhone,
+                    eventType: 'inspection',
+                    entityId: saved.id,
+                    notes: 'Auto: inspection booked via agency portal',
+                    autoCreate: true,
+                });
+                if (credit.created) {
+                    notification.partner_reward = {
+                        created: true,
+                        reward_id: credit.reward?.id,
+                        partner_code: credit.partner_code,
+                    };
+                }
+            } catch (credErr) {
+                console.warn('[agency/inspections] partner credit skipped:', credErr.message);
+            }
+        }
+
         res.status(201).json({
             ...saved,
             notification,
@@ -1791,6 +1815,7 @@ router.get('/admin/agencies', verifyAdminRole, async (req, res) => {
         const { rows } = await pool.query(
             `SELECT a.id, a.name, a.username, a.email, a.phone, a.address, a.status, a.commission_rate,
                     a.created_at,
+                    COALESCE(a.inner_circle, FALSE) AS inner_circle,
                     COALESCE(lc.listings_count, 0) AS listings_count,
                     COALESCE(cc.closings_count, 0) AS closings_count
              FROM agencies a
@@ -1865,7 +1890,7 @@ router.post('/admin/leads/:id/assign-agency', verifyAdminRole, async (req, res) 
 
 
 router.patch('/admin/agencies/:id', verifyAdminRole, async (req, res) => {
-    const allowed = ['name', 'status', 'commission_rate', 'notes', 'phone', 'address', 'email'];
+    const allowed = ['name', 'status', 'commission_rate', 'notes', 'phone', 'address', 'email', 'inner_circle'];
     const sets = [];
     const values = [];
     let idx = 1;
@@ -1873,6 +1898,11 @@ router.patch('/admin/agencies/:id', verifyAdminRole, async (req, res) => {
         if (req.body[key] !== undefined) {
             if (key === 'status' && !['active', 'paused', 'suspended', 'invited', 'unclaimed'].includes(req.body[key])) {
                 return res.status(400).json({ error: `Invalid status: ${req.body[key]}` });
+            }
+            if (key === 'inner_circle') {
+                sets.push(`inner_circle = $${idx++}`);
+                values.push(Boolean(req.body[key]));
+                continue;
             }
             if (key === 'commission_rate') {
                 const rate = Number(req.body[key]);

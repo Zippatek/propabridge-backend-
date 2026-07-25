@@ -1156,6 +1156,32 @@ async function ensureIntakeOutreachInfra() {
     }
 }
 
+/**
+ * Partner Network + Demand Desk drift healer (additive only).
+ * Full schema lives in 050_partner_demand_os.sql; this covers the hot columns
+ * if an earlier migration abort skipped 050.
+ */
+async function ensurePartnerDemandOs() {
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        await client.query(`
+            ALTER TABLE IF EXISTS agencies
+                ADD COLUMN IF NOT EXISTS inner_circle BOOLEAN NOT NULL DEFAULT FALSE;
+        `);
+        await client.query(`
+            ALTER TABLE IF EXISTS agencies
+                ADD COLUMN IF NOT EXISTS service_areas JSONB NOT NULL DEFAULT '[]'::jsonb;
+        `);
+        await client.query('COMMIT');
+    } catch (e) {
+        await client.query('ROLLBACK').catch(() => {});
+        console.error('[Startup] partner/demand OS safeguard skipped (non-fatal):', e.message);
+    } finally {
+        client.release();
+    }
+}
+
 module.exports = {
     runStartupMigrations,
     ensurePropertyTypeTaxonomy,
@@ -1177,4 +1203,5 @@ module.exports = {
     ensureFieldJobsInfra,
     ensureAuthenticatedCapturesInfra,
     ensureIntakeOutreachInfra,
+    ensurePartnerDemandOs,
 };

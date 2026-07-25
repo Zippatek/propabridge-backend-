@@ -1,0 +1,258 @@
+/**
+ * First-touch partner attribution (90-day lock by phone or visitor cookie).
+ * Separate from agency Demand Desk fulfillment — no double-pay confusion.
+ */
+
+const { pool } = require('../config/database');
+const { formatNigerianPhone } = require('./twilio');
+
+const LOCK_DAYS = Number(process.env.PARTNER_ATTRIBUTION_LOCK_DAYS || 90);
+
+const REWARD_AMOUNTS = {
+    inspection: Number(process.env.PARTNER_REWARD_INSPECTION_NGN || 5000),
+    close: Number(process.env.PARTNER_REWARD_CLOSE_NGN || 50000),
+    listing_live: Number(process.env.PARTNER_REWARD_LISTING_LIVE_NGN || 10000),
+    click: 0,
+    wa_start: 0,
+    signup: 0,
+};
+
+function normalizePhone(phone) {
+    if (!phone) return null;
+    try {
+        return formatNigerianPhone(String(phone).trim()) || null;
+    } catch {
+        return null;
+    }
+}
+
+function normalizeCode(code) {
+    if (!code) return null;
+    const c = String(code).trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+    if (c.length < 3 || c.length > 32) return null;
+    return c;
+}
+
+async function findPartnerByCode(code) {
+    const c = normalizeCode(code);
+    if (!c) return null;
+    const { rows } = await pool.query(
+        `SELECT id, code, name, phone, email, tier, status
+         FROM partners
+         WHERE LOWER(code) = LOWER($1) AND status = 'active'
+         LIMIT 1`,
+        [c],
+    );
+    return rows[0] || null;
+}
+
+/**
+ * Resolve active first-touch lock for phone and/or visitor key.
+ */
+async function getActiveLock({ phone, visitorKey } = {}) {
+    const phoneNorm = normalizePhone(phone);
+    const keys = [];
+    if (phoneNorm) keys.push(`phone:${phoneNorm}`);
+    if (visitorKey) keys.push(`visitor:${String(visitorKey).trim()}`);
+    if (!keys.length) return null;
+
+    const { rows } = await pool.query(
+        `SELECT l.*, p.code AS partner_code, p.name AS partner_name
+         FROM attribution_locks l
+         JOIN partners p ON p.id = l.partner_id
+         WHERE l.lock_key = ANY($1::text[])
+           AND l.expires_at > NOW()
+           AND p.status = 'active'
+         ORDER BY l.locked_at ASC
+         LIMIT 1`,
+        [keys],
+    );
+    return rows[0] || null;
+}
+
+/**
+ * Bind visitor/phone to partner if no prior lock. Returns { bound, lock, partner }.
+ */
+async function bindAttribution({ partnerCode, phone, visitorKey, eventType = 'click', entityId = null, metadata = {} } = {}) {
+    const partner = await findPartnerByCode(partnerCode);
+    if (!partner) {
+        return { bound: false, reason: 'partner_not_found' };
+    }
+
+    const phoneNorm = normalizePhone(phone);
+    const existing = await getActiveLock({ phone: phoneNorm, visitorKey });
+    if (existing) {
+        // Still record event under locked partner (not rebinding)
+        const event = await recordEvent({
+            partnerId: existing.partner_id,
+            phone: phoneNorm,
+            visitorKey,
+            eventType,
+            entityId,
+            metadata: { ...metadata, locked_to: existing.partner_code, attempted_code: partner.code },
+        });
+        return {
+            bound: false,
+            reason: 'already_locked',
+            lock: existing,
+            partner: { id: existing.partner_id, code: existing.partner_code, name: existing.partner_name },
+            event,
+        };
+    }
+
+    const expiresAt = new Date(Date.now() + LOCK_DAYS * 24 * 60 * 60 * 1000);
+    const inserts = [];
+
+    if (phoneNorm) {
+        inserts.push(
+            pool.query(
+                `INSERT INTO attribution_locks (partner_id, lock_key, lock_type, phone, visitor_key, expires_at)
+                 VALUES ($1, $2, 'phone', $3, $4, $5)
+                 ON CONFLICT (lock_key) DO NOTHING
+                 RETURNING *`,
+                [partner.id, `phone:${phoneNorm}`, phoneNorm, visitorKey || null, expiresAt],
+            ),
+        );
+    }
+    if (visitorKey) {
+        inserts.push(
+            pool.query(
+                `INSERT INTO attribution_locks (partner_id, lock_key, lock_type, phone, visitor_key, expires_at)
+                 VALUES ($1, $2, 'visitor', $3, $4, $5)
+                 ON CONFLICT (lock_key) DO NOTHING
+                 RETURNING *`,
+                [partner.id, `visitor:${String(visitorKey).trim()}`, phoneNorm, String(visitorKey).trim(), expiresAt],
+            ),
+        );
+    }
+
+    if (!inserts.length) {
+        return { bound: false, reason: 'no_lock_key', partner };
+    }
+
+    const results = await Promise.all(inserts);
+    const lock = results.map((r) => r.rows[0]).find(Boolean) || null;
+
+    // Race: another request may have locked first
+    const after = await getActiveLock({ phone: phoneNorm, visitorKey });
+    const effectivePartnerId = after?.partner_id || partner.id;
+
+    const event = await recordEvent({
+        partnerId: effectivePartnerId,
+        phone: phoneNorm,
+        visitorKey,
+        eventType,
+        entityId,
+        metadata: { ...metadata, first_touch: !existing, code: partner.code },
+    });
+
+    return {
+        bound: Boolean(lock) || Boolean(after),
+        partner,
+        lock: after || lock,
+        event,
+    };
+}
+
+async function recordEvent({ partnerId, phone, visitorKey, eventType, entityId = null, metadata = {} }) {
+    const phoneNorm = normalizePhone(phone);
+    const { rows } = await pool.query(
+        `INSERT INTO attribution_events (partner_id, visitor_key, phone, event_type, entity_id, metadata)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb)
+         RETURNING *`,
+        [
+            partnerId,
+            visitorKey || null,
+            phoneNorm,
+            eventType,
+            entityId,
+            JSON.stringify(metadata || {}),
+        ],
+    );
+    return rows[0];
+}
+
+/**
+ * Create a pending reward for a billable milestone if attribution exists.
+ * Idempotent per (partner, event_type, entity_id) when entity_id provided.
+ */
+async function creditPartnerReward({
+    phone,
+    visitorKey,
+    eventType,
+    entityId = null,
+    notes = null,
+    amountNgn = null,
+    autoCreate = true,
+} = {}) {
+    if (!['inspection', 'close', 'listing_live'].includes(eventType)) {
+        return { created: false, reason: 'non_billable_event' };
+    }
+
+    const lock = await getActiveLock({ phone, visitorKey });
+    if (!lock) {
+        return { created: false, reason: 'no_attribution' };
+    }
+
+    const amount = amountNgn != null ? Number(amountNgn) : (REWARD_AMOUNTS[eventType] || 0);
+    if (amount <= 0) {
+        return { created: false, reason: 'zero_amount', partner_id: lock.partner_id };
+    }
+
+    if (entityId) {
+        const { rows: existing } = await pool.query(
+            `SELECT r.*
+             FROM partner_rewards r
+             JOIN attribution_events e ON e.id = r.attribution_id
+             WHERE r.partner_id = $1
+               AND r.event_type = $2
+               AND e.entity_id = $3
+               AND r.status != 'rejected'
+             LIMIT 1`,
+            [lock.partner_id, eventType, String(entityId)],
+        );
+        if (existing[0]) {
+            return { created: false, reason: 'already_credited', reward: existing[0] };
+        }
+    }
+
+    const event = await recordEvent({
+        partnerId: lock.partner_id,
+        phone: lock.phone || normalizePhone(phone),
+        visitorKey: visitorKey || lock.visitor_key,
+        eventType,
+        entityId,
+        metadata: { reward_candidate: true },
+    });
+
+    if (!autoCreate) {
+        return { created: false, reason: 'auto_create_off', event, partner_id: lock.partner_id };
+    }
+
+    const { rows } = await pool.query(
+        `INSERT INTO partner_rewards (partner_id, event_type, amount_ngn, status, attribution_id, notes)
+         VALUES ($1, $2, $3, 'pending', $4, $5)
+         RETURNING *`,
+        [lock.partner_id, eventType, amount, event.id, notes],
+    );
+
+    return {
+        created: true,
+        reward: rows[0],
+        event,
+        partner_id: lock.partner_id,
+        partner_code: lock.partner_code,
+    };
+}
+
+module.exports = {
+    LOCK_DAYS,
+    REWARD_AMOUNTS,
+    normalizePhone,
+    normalizeCode,
+    findPartnerByCode,
+    getActiveLock,
+    bindAttribution,
+    recordEvent,
+    creditPartnerReward,
+};
