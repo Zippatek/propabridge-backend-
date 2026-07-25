@@ -162,11 +162,15 @@ function opsWhatsAppFrom() {
     ).trim() || null;
 }
 
-/** Ops alert: WhatsApp via separate From when available, else SMS. */
+/** Ops alert: WhatsApp via separate From when available, plus SMS backup.
+ *  Freeform WA can accept then fail async (63016) for numbers without an
+ *  open session — SMS ensures customer-care still gets the ping.
+ */
 async function sendOpsAlert(message) {
     const phones = opsAlertPhones();
     if (!phones.length || !(message || '').trim()) return 0;
     const from = opsWhatsAppFrom();
+    const smsBody = String(message).slice(0, 1500);
     let sent = 0;
     for (const phone of phones) {
         let ok = false;
@@ -181,13 +185,11 @@ async function sendOpsAlert(message) {
                 console.warn('[ops] WA alert failed for ***' + phone.slice(-4), e.message);
             }
         }
-        if (!ok) {
-            try {
-                const sid = await sendSMS(phone, String(message).slice(0, 1500));
-                if (sid) ok = true;
-            } catch (e) {
-                console.warn('[ops] SMS alert failed for ***' + phone.slice(-4), e.message);
-            }
+        try {
+            const sid = await sendSMS(phone, smsBody);
+            if (sid) ok = true;
+        } catch (e) {
+            console.warn('[ops] SMS alert failed for ***' + phone.slice(-4), e.message);
         }
         if (ok) sent += 1;
     }
