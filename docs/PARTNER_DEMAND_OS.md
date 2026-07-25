@@ -62,6 +62,21 @@ Migration: `050_partner_demand_os.sql` (applied on Cloud Run boot).
 
 ---
 
+## Deployed (2026-07-25)
+
+| Service | Git SHA | Cloud Run revision |
+|---|---|---|
+| api-gateway | `4b42dc6` | `propabridge-api-gateway-00215-q9g` |
+| dashboard | `94401053` | `propabridge-dashboard-00288-c8p` |
+| web | `eeebb0e` | `propabridge-web-00170-7xc` |
+| adk | `d6e475a` | `propabridge-adk-00598-pgl` |
+
+Migration `050_partner_demand_os.sql` applied on gateway boot.
+
+Health: gateway `/health` UP · ADK 200 · web 200 · `/partner/login` 200.
+
+---
+
 ## V2 gaps (honest)
 
 - Auto Paystack transfer (MVP: mark paid + payout reference)
