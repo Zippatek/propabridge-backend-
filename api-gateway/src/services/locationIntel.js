@@ -481,11 +481,17 @@ async function enrichBatch(pool, opts = {}) {
         values.push(`%${city.toLowerCase()}%`);
     }
     if (!force) {
-        // Prefer rows missing intel or stale (>30d)
+        // Prefer rows missing intel or stale (>30d).
+        // Use safe timestamp parse — invalid updated_at must not abort the query.
         conditions.push(
             `(location_intel IS NULL
-              OR location_intel->>'updated_at' IS NULL
-              OR (location_intel->>'updated_at')::timestamptz < NOW() - INTERVAL '${FRESH_DAYS} days')`,
+              OR COALESCE(location_intel->>'updated_at', '') = ''
+              OR CASE
+                   WHEN (location_intel->>'updated_at') ~ '^\\d{4}-'
+                   THEN (location_intel->>'updated_at')::timestamptz
+                        < NOW() - make_interval(days => ${FRESH_DAYS})
+                   ELSE TRUE
+                 END)`,
         );
     }
 
