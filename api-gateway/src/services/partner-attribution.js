@@ -26,11 +26,71 @@ function normalizePhone(phone) {
     }
 }
 
+/**
+ * Friendly partner slug: lowercase alphanumeric + hyphen, 3–24 chars.
+ * Matching is case-insensitive; we store lowercase.
+ */
 function normalizeCode(code) {
     if (!code) return null;
-    const c = String(code).trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
-    if (c.length < 3 || c.length > 32) return null;
+    let c = String(code)
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9-]/g, '')
+        .replace(/-+/g, '-')
+        .replace(/^-|-$/g, '');
+    if (c.length < 3 || c.length > 24) return null;
     return c;
+}
+
+/** Human slug from display name — e.g. "Mohammed DK" → "mohammed-dk" */
+function slugFromName(name) {
+    let base = String(name || 'partner')
+        .toLowerCase()
+        .normalize('NFKD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/-+/g, '-')
+        .replace(/^-|-$/g, '')
+        .slice(0, 24);
+    if (base.length < 3) {
+        base = (`${base}partner`).replace(/-+/g, '-').slice(0, 24);
+    }
+    return base;
+}
+
+/**
+ * Prefer custom code, else name slug; uniqueness via mohammed, mohammed2, …
+ */
+async function allocatePartnerCode(name, preferred) {
+    const base = normalizeCode(preferred) || slugFromName(name);
+    for (let i = 0; i < 100; i++) {
+        let candidate;
+        if (i === 0) {
+            candidate = base;
+        } else {
+            const suffix = String(i + 1);
+            candidate = `${base.slice(0, 24 - suffix.length)}${suffix}`;
+        }
+        candidate = normalizeCode(candidate);
+        if (!candidate) continue;
+        const existing = await findPartnerByCodeAnyStatus(candidate);
+        if (!existing) return candidate;
+    }
+    // Extremely unlikely fallback
+    return normalizeCode(`p${Date.now().toString(36)}`) || `p${Date.now().toString(36).slice(-8)}`;
+}
+
+async function findPartnerByCodeAnyStatus(code) {
+    const c = normalizeCode(code);
+    if (!c) return null;
+    const { rows } = await pool.query(
+        `SELECT id, code, name, phone, email, tier, status
+         FROM partners
+         WHERE LOWER(code) = LOWER($1)
+         LIMIT 1`,
+        [c],
+    );
+    return rows[0] || null;
 }
 
 async function findPartnerByCode(code) {
@@ -250,7 +310,10 @@ module.exports = {
     REWARD_AMOUNTS,
     normalizePhone,
     normalizeCode,
+    slugFromName,
+    allocatePartnerCode,
     findPartnerByCode,
+    findPartnerByCodeAnyStatus,
     getActiveLock,
     bindAttribution,
     recordEvent,

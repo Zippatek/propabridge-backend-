@@ -68,7 +68,7 @@ CREATE TABLE IF NOT EXISTS partners (
     tier                    TEXT NOT NULL DEFAULT 't1'
                                 CHECK (tier IN ('t1', 't2', 't3', 't4')),
     status                  TEXT NOT NULL DEFAULT 'active'
-                                CHECK (status IN ('active', 'paused', 'suspended', 'invited')),
+                                CHECK (status IN ('active', 'paused', 'suspended', 'invited', 'pending')),
     paystack_recipient_code TEXT,
     paystack_account_name   TEXT,
     paystack_account_number TEXT,

@@ -21,16 +21,21 @@ const {
     normalizeCode,
     normalizePhone,
     findPartnerByCode,
+    allocatePartnerCode,
     bindAttribution,
     getActiveLock,
-    recordEvent,
     creditPartnerReward,
     REWARD_AMOUNTS,
     LOCK_DAYS,
 } = require('../services/partner-attribution');
 
 const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
-const WEB_URL = (process.env.WEB_URL || process.env.NEXT_PUBLIC_WEB_URL || 'https://propabridge.com').replace(/\/$/, '');
+// Public marketing site only — never app.propabridge.com
+const WEB_URL = (
+    process.env.WEB_URL ||
+    process.env.NEXT_PUBLIC_WEB_URL ||
+    'https://propabridge.com'
+).replace(/\/$/, '').replace(/^https?:\/\/app\.propabridge\.com$/i, 'https://propabridge.com');
 
 function partnerPortalEnabled() {
     const v = process.env.PARTNER_PORTAL_ENABLED;
@@ -60,13 +65,12 @@ const loginLimiter = rateLimit({
     validate: { xForwardedForHeader: false, trustProxy: false },
 });
 
-function generateCode(name) {
-    const base = String(name || 'PARTNER')
-        .toUpperCase()
-        .replace(/[^A-Z0-9]/g, '')
-        .slice(0, 8) || 'PARTNER';
-    const suffix = Math.random().toString(36).slice(2, 6).toUpperCase();
-    return `${base}${suffix}`.slice(0, 16);
+function referralUrl(code) {
+    return `${WEB_URL}/r/${String(code || '').toLowerCase()}`;
+}
+
+function tempPassword() {
+    return `Pb${Math.random().toString(36).slice(2, 10)}!`;
 }
 
 // ── Public: resolve partner code (for /r/[code]) ───────────────────────────
@@ -78,9 +82,86 @@ router.get('/public/resolve/:code', requirePartnerPortal, async (req, res) => {
             code: partner.code,
             name: partner.name,
             tier: partner.tier,
-            referral_url: `${WEB_URL}/r/${partner.code}`,
+            referral_url: referralUrl(partner.code),
         });
     } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+/**
+ * Public apply — creates partners row with status=pending (no portal login yet).
+ * Anti-fraud: no instant CPA; admin must approve.
+ */
+router.post('/public/apply', requirePartnerPortal, loginLimiter, async (req, res) => {
+    try {
+        const {
+            name,
+            phone,
+            whatsapp,
+            email,
+            promotion_plan,
+            code,
+        } = req.body || {};
+
+        if (!name || String(name).trim().length < 2) {
+            return res.status(400).json({ error: 'name is required' });
+        }
+        if (!phone) {
+            return res.status(400).json({ error: 'phone is required' });
+        }
+        if (!promotion_plan || String(promotion_plan).trim().length < 10) {
+            return res.status(400).json({ error: 'Tell us how you will promote (at least a short note)' });
+        }
+        if (code) {
+            const c = normalizeCode(code);
+            if (!c) {
+                return res.status(400).json({
+                    error: 'Invalid preferred code — use lowercase letters, numbers, hyphens (3–24 chars)',
+                });
+            }
+        }
+
+        const partnerCode = await allocatePartnerCode(name, code);
+        const phoneNorm = normalizePhone(phone) || String(phone).trim();
+        const waNorm = normalizePhone(whatsapp) || phoneNorm;
+        const notes = [
+            'Public application',
+            `WhatsApp: ${waNorm}`,
+            `Promotion: ${String(promotion_plan).trim()}`,
+        ].join('\n');
+
+        const { rows } = await pool.query(
+            `INSERT INTO partners (code, name, phone, email, password_hash, tier, status, notes)
+             VALUES ($1, $2, $3, $4, NULL, 't1', 'pending', $5)
+             RETURNING id, code, name, phone, email, tier, status, notes, created_at`,
+            [
+                partnerCode,
+                String(name).trim(),
+                phoneNorm,
+                email ? String(email).trim().toLowerCase() : null,
+                notes,
+            ],
+        );
+
+        res.status(201).json({
+            ok: true,
+            message: 'Application received. We will review and contact you on WhatsApp.',
+            partner: {
+                id: rows[0].id,
+                code: rows[0].code,
+                name: rows[0].name,
+                status: rows[0].status,
+            },
+            reserved_code: rows[0].code,
+            // Link reserved but inactive until approval
+            referral_url_preview: referralUrl(rows[0].code),
+        });
+    } catch (err) {
+        if (err.code === '23505') {
+            return res.status(409).json({ error: 'That code or email is already taken — try another slug' });
+        }
+        console.error('[partners] apply', err.message);
         res.status(500).json({ error: err.message });
     }
 });
@@ -224,7 +305,7 @@ router.get('/me', requirePartnerPortal, verifyPartnerToken, async (req, res) => 
         );
         res.json({
             partner: rows[0],
-            referral_url: `${WEB_URL}/r/${rows[0].code}`,
+            referral_url: referralUrl(rows[0].code),
             reward_amounts: REWARD_AMOUNTS,
             lock_days: LOCK_DAYS,
         });
@@ -276,7 +357,7 @@ router.get('/overview', requirePartnerPortal, verifyPartnerToken, async (req, re
             },
             rewards: rewards[0],
             active_locks: locks[0]?.active_locks || 0,
-            referral_url: `${WEB_URL}/r/${req.partner.code}`,
+            referral_url: referralUrl(req.partner.code),
             code: req.partner.code,
         });
     } catch (err) {
@@ -359,19 +440,20 @@ router.post('/admin', requirePartnerPortal, verifyAdmin, async (req, res) => {
         } = req.body || {};
 
         if (!name) return res.status(400).json({ error: 'name is required' });
-
-        let partnerCode = normalizeCode(code) || generateCode(name);
-        // Ensure uniqueness
-        for (let i = 0; i < 5; i++) {
-            const existing = await findPartnerByCode(partnerCode);
-            if (!existing) break;
-            partnerCode = generateCode(name);
+        if (code) {
+            const c = normalizeCode(code);
+            if (!c) {
+                return res.status(400).json({
+                    error: 'Invalid code — lowercase letters, numbers, hyphens only (3–24 chars)',
+                });
+            }
         }
 
+        const partnerCode = await allocatePartnerCode(name, code);
         const phoneNorm = normalizePhone(phone);
-        let passwordHash = null;
-        const plainPassword = password || `Pb${Math.random().toString(36).slice(2, 10)}!`;
-        passwordHash = await bcrypt.hash(plainPassword, 10);
+        const plainPassword = password || tempPassword();
+        const passwordHash = await bcrypt.hash(plainPassword, 10);
+        const allowedStatus = ['active', 'paused', 'suspended', 'invited', 'pending'];
 
         const { rows } = await pool.query(
             `INSERT INTO partners (code, name, phone, email, password_hash, tier, status, notes)
@@ -384,7 +466,7 @@ router.post('/admin', requirePartnerPortal, verifyAdmin, async (req, res) => {
                 email ? String(email).trim().toLowerCase() : null,
                 passwordHash,
                 ['t1', 't2', 't3', 't4'].includes(tier) ? tier : 't1',
-                ['active', 'paused', 'suspended', 'invited'].includes(status) ? status : 'active',
+                allowedStatus.includes(status) ? status : 'active',
                 notes || null,
             ],
         );
@@ -392,13 +474,63 @@ router.post('/admin', requirePartnerPortal, verifyAdmin, async (req, res) => {
         res.status(201).json({
             partner: rows[0],
             temporary_password: password ? undefined : plainPassword,
-            referral_url: `${WEB_URL}/r/${rows[0].code}`,
+            referral_url: referralUrl(rows[0].code),
         });
     } catch (err) {
         if (err.code === '23505') {
             return res.status(409).json({ error: 'Partner code or email already exists' });
         }
         console.error('[partners] create', err.message);
+        res.status(500).json({ error: err.message });
+    }
+});
+
+/**
+ * Admin approve pending application → active + temp password for portal/WhatsApp.
+ */
+router.post('/admin/:id/approve', requirePartnerPortal, verifyAdmin, async (req, res) => {
+    try {
+        const { rows: existing } = await pool.query(
+            `SELECT * FROM partners WHERE id = $1`,
+            [req.params.id],
+        );
+        const partner = existing[0];
+        if (!partner) return res.status(404).json({ error: 'Partner not found' });
+        if (partner.status === 'active' && partner.password_hash) {
+            return res.json({
+                partner: {
+                    id: partner.id,
+                    code: partner.code,
+                    name: partner.name,
+                    status: partner.status,
+                    phone: partner.phone,
+                    email: partner.email,
+                },
+                referral_url: referralUrl(partner.code),
+                already_active: true,
+            });
+        }
+
+        const plainPassword = req.body?.password || tempPassword();
+        const passwordHash = await bcrypt.hash(plainPassword, 10);
+        const { rows } = await pool.query(
+            `UPDATE partners
+             SET status = 'active',
+                 password_hash = $1,
+                 updated_at = NOW()
+             WHERE id = $2
+             RETURNING id, code, name, phone, email, tier, status, notes, created_at, updated_at`,
+            [passwordHash, req.params.id],
+        );
+
+        res.json({
+            partner: rows[0],
+            temporary_password: plainPassword,
+            referral_url: referralUrl(rows[0].code),
+            message: 'Partner approved. Share temp password via WhatsApp securely.',
+        });
+    } catch (err) {
+        console.error('[partners] approve', err.message);
         res.status(500).json({ error: err.message });
     }
 });
@@ -428,9 +560,19 @@ router.patch('/admin/:id', requirePartnerPortal, verifyAdmin, async (req, res) =
         }
         if (req.body.code) {
             const c = normalizeCode(req.body.code);
-            if (!c) return res.status(400).json({ error: 'Invalid code' });
+            if (!c) {
+                return res.status(400).json({
+                    error: 'Invalid code — lowercase letters, numbers, hyphens only (3–24 chars)',
+                });
+            }
             fields.push(`code = $${i++}`);
             vals.push(c);
+        }
+        if (req.body.status !== undefined) {
+            const allowed = ['active', 'paused', 'suspended', 'invited', 'pending'];
+            if (!allowed.includes(req.body.status)) {
+                return res.status(400).json({ error: 'Invalid status' });
+            }
         }
         if (!fields.length) return res.status(400).json({ error: 'No fields to update' });
         fields.push('updated_at = NOW()');
@@ -443,7 +585,7 @@ router.patch('/admin/:id', requirePartnerPortal, verifyAdmin, async (req, res) =
             vals,
         );
         if (!rows[0]) return res.status(404).json({ error: 'Partner not found' });
-        res.json({ partner: rows[0], referral_url: `${WEB_URL}/r/${rows[0].code}` });
+        res.json({ partner: rows[0], referral_url: referralUrl(rows[0].code) });
     } catch (err) {
         if (err.code === '23505') {
             return res.status(409).json({ error: 'Code or email conflict' });
