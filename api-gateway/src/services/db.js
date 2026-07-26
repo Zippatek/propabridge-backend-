@@ -614,6 +614,8 @@ function mapPropertyRow(row, media = null) {
             images,
         }),
         video_url: row.video_url || null,
+        // Measured pin insights (Places + Distance Matrix). Null when not enriched.
+        location_intel: row.location_intel || null,
         // Explicit nulls — never invent L2+/certs for legacy rows
         vos_tier: vosTier,
         verification_tier: vosTier,

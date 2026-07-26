@@ -1173,10 +1173,43 @@ async function ensurePartnerDemandOs() {
             ALTER TABLE IF EXISTS agencies
                 ADD COLUMN IF NOT EXISTS service_areas JSONB NOT NULL DEFAULT '[]'::jsonb;
         `);
+        // pending status for public partner applications (idempotent)
+        await client.query(`
+            DO $$ BEGIN
+                ALTER TABLE partners DROP CONSTRAINT IF EXISTS partners_status_check;
+                ALTER TABLE partners ADD CONSTRAINT partners_status_check
+                    CHECK (status IN ('active', 'paused', 'suspended', 'invited', 'pending'));
+            EXCEPTION WHEN undefined_table THEN
+                NULL;
+            END $$;
+        `);
         await client.query('COMMIT');
     } catch (e) {
         await client.query('ROLLBACK').catch(() => {});
         console.error('[Startup] partner/demand OS safeguard skipped (non-fatal):', e.message);
+    } finally {
+        client.release();
+    }
+}
+
+/**
+ * Listing pin location_intel JSONB (migration 052). Additive only —
+ * measured Distance Matrix anchors; never invents drive times.
+ */
+async function ensureLocationIntelColumn() {
+    const client = await pool.connect();
+    try {
+        await client.query(`
+            ALTER TABLE IF EXISTS properties
+                ADD COLUMN IF NOT EXISTS location_intel JSONB;
+        `);
+        await client.query(`
+            CREATE INDEX IF NOT EXISTS idx_properties_location_intel_updated
+                ON properties ((location_intel->>'updated_at'))
+                WHERE location_intel IS NOT NULL;
+        `).catch(() => {});
+    } catch (e) {
+        console.error('[Startup] location_intel column safeguard skipped (non-fatal):', e.message);
     } finally {
         client.release();
     }
@@ -1204,4 +1237,5 @@ module.exports = {
     ensureAuthenticatedCapturesInfra,
     ensureIntakeOutreachInfra,
     ensurePartnerDemandOs,
+    ensureLocationIntelColumn,
 };

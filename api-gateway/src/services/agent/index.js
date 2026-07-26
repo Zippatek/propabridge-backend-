@@ -144,6 +144,8 @@ async function processChat(message, sessionId = null) {
             verified: p.verified,
             category: p.category,
             description: p.description,
+            // Measured pin facts only — Propa must cite these, never invent minutes.
+            location_intel: p.location_intel || null,
         })),
         lead_captured: !!actionResults.leadCaptured,
         whatsapp_sent: !!actionResults.whatsappSent,

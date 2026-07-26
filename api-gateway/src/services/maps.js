@@ -1,6 +1,15 @@
 const axios = require('axios');
 
-const API_KEY = process.env.GOOGLE_MAPS_API_KEY;
+function resolveMapsKey() {
+    return (
+        process.env.GOOGLE_MAPS_KEY ||
+        process.env.GOOGLE_MAPS_API_KEY ||
+        process.env.GOOGLE_CLOUD_API_KEY ||
+        ''
+    ).trim();
+}
+
+const API_KEY = resolveMapsKey();
 
 function getDistanceFromLatLonInKm(lat1, lon1, lat2, lon2) {
     const R = 6371; // Radius of the earth in km

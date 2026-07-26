@@ -323,6 +323,29 @@ async function adminListingsStatusBreakdown() {
     return rows;
 }
 
+// POST /admin/listings/enrich-location-intel
+// Measured Places + Distance Matrix only. Never rewrites description/overview/payment_plan.
+// Body: { city?: string, limit?: number, force?: boolean, delayMs?: number }
+router.post('/listings/enrich-location-intel', verifyAdminRole, async (req, res) => {
+    try {
+        const locationIntel = require('../services/locationIntel');
+        const city = req.body?.city ? String(req.body.city).trim() : undefined;
+        const limit = req.body?.limit != null ? Number(req.body.limit) : undefined;
+        const force = !!req.body?.force;
+        const delayMs = req.body?.delayMs != null ? Number(req.body.delayMs) : undefined;
+        const summary = await locationIntel.enrichBatch(pool, { city, limit, force, delayMs });
+        res.json(summary);
+    } catch (err) {
+        console.error('[admin POST /listings/enrich-location-intel]', err.message);
+        const status = err.code === 'NO_MAPS_KEY' ? 503 : 500;
+        res.status(status).json({
+            ok: false,
+            error: err.message,
+            code: err.code || null,
+        });
+    }
+});
+
 // POST /admin/listings/sync-sheet — rewrite Property listings Google Sheet from DB
 router.post('/listings/sync-sheet', verifyAdminRole, async (req, res) => {
     try {
