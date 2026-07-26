@@ -180,33 +180,75 @@ async function nearbyByType(lat, lng, type, key) {
         }));
 }
 
+function straightLineAnchors(origin, landmarks) {
+    // Measured haversine only — never invent drive minutes.
+    return landmarks.map((l) => {
+        const km = haversineKm(origin.lat, origin.lng, l.lat, l.lng);
+        const distance_text =
+            km < 1 ? `${Math.round(km * 1000)} m` : `${Math.round(km * 10) / 10} km`;
+        return {
+            name: l.name,
+            place_id: l.place_id || null,
+            distance_text,
+            duration_text: null,
+            mode: 'straight_line',
+        };
+    });
+}
+
+/**
+ * Prefer Distance Matrix drive rows. If the key lacks Matrix (REQUEST_DENIED),
+ * fall back to measured straight-line distance and omit duration_text.
+ * Never invents minutes.
+ */
 async function distanceMatrixFill(origin, landmarks, key) {
-    if (!landmarks.length) return [];
+    if (!landmarks.length) return { anchors: [], matrix_status: 'SKIPPED_EMPTY' };
     const destinations = landmarks.map((l) => `${l.lat},${l.lng}`).join('|');
     const url =
         `https://maps.googleapis.com/maps/api/distancematrix/json` +
         `?origins=${origin.lat},${origin.lng}` +
         `&destinations=${destinations}` +
         `&mode=driving&key=${key}`;
-    const { data } = await axios.get(url, { timeout: 20000 });
-    if (data.status && data.status !== 'OK') {
-        throw new Error(`DistanceMatrix ${data.status}${data.error_message ? `: ${data.error_message}` : ''}`);
+    try {
+        const { data } = await axios.get(url, { timeout: 20000 });
+        if (data.status && data.status !== 'OK') {
+            console.warn(
+                `[locationIntel] DistanceMatrix ${data.status}` +
+                    `${data.error_message ? `: ${data.error_message}` : ''} — falling back to straight-line`,
+            );
+            return {
+                anchors: straightLineAnchors(origin, landmarks),
+                matrix_status: data.status,
+            };
+        }
+        const elements = data?.rows?.[0]?.elements || [];
+        const out = [];
+        for (let i = 0; i < landmarks.length; i++) {
+            const l = landmarks[i];
+            const el = elements[i];
+            if (!el || el.status !== 'OK') continue; // omit failed rows — never invent
+            out.push({
+                name: l.name,
+                place_id: l.place_id || null,
+                distance_text: el.distance?.text || null,
+                duration_text: el.duration?.text || null,
+                mode: DEFAULT_MODE,
+            });
+        }
+        if (out.length === 0) {
+            return {
+                anchors: straightLineAnchors(origin, landmarks),
+                matrix_status: 'ELEMENTS_EMPTY',
+            };
+        }
+        return { anchors: out, matrix_status: 'OK' };
+    } catch (err) {
+        console.warn(`[locationIntel] DistanceMatrix request failed: ${err.message} — straight-line fallback`);
+        return {
+            anchors: straightLineAnchors(origin, landmarks),
+            matrix_status: 'REQUEST_ERROR',
+        };
     }
-    const elements = data?.rows?.[0]?.elements || [];
-    const out = [];
-    for (let i = 0; i < landmarks.length; i++) {
-        const l = landmarks[i];
-        const el = elements[i];
-        if (!el || el.status !== 'OK') continue; // omit failed rows — never invent
-        out.push({
-            name: l.name,
-            place_id: l.place_id || null,
-            distance_text: el.distance?.text || null,
-            duration_text: el.duration?.text || null,
-            mode: DEFAULT_MODE,
-        });
-    }
-    return out;
 }
 
 /**
@@ -261,10 +303,7 @@ async function measureAnchors({ lat, lng, addressHints, areaSlug, key }) {
     });
 
     const top = unique.slice(0, MAX_ANCHORS);
-    if (top.length < MIN_ANCHORS && unique.length > top.length) {
-        // already capped; leave as-is
-    }
-    if (top.length === 0) return [];
+    if (top.length === 0) return { anchors: [], matrix_status: 'NO_CANDIDATES' };
     return distanceMatrixFill({ lat, lng }, top, key);
 }
 
@@ -313,13 +352,14 @@ async function buildLocationIntel(row, opts = {}) {
         lng = coords.lng;
     }
 
-    const anchors = await measureAnchors({
+    const measured = await measureAnchors({
         lat,
         lng,
         addressHints,
         areaSlug,
         key,
     });
+    const anchors = measured.anchors || [];
 
     return {
         anchors,
@@ -327,6 +367,7 @@ async function buildLocationIntel(row, opts = {}) {
         updated_at: new Date().toISOString(),
         source: 'maps',
         pin: { lat, lng },
+        matrix_status: measured.matrix_status || null,
     };
 }
 
