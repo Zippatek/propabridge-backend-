@@ -1202,6 +1202,57 @@ async function ensurePartnerDemandOs() {
 }
 
 /**
+ * Heal upcoming appointments missing denormalized lead_phone when the linked
+ * lead (or session) has a phone. ADK book_viewing historically omitted these
+ * columns; admin /scheduler/remind then failed with "no lead_phone".
+ * Idempotent — safe on every boot. Returns { healed }.
+ */
+async function healAppointmentLeadPhones() {
+    const client = await pool.connect();
+    try {
+        // Prefer text-cast join (int vs varchar id drift). Scope to upcoming /
+        // pending / confirmed so we do not rewrite ancient history noisily.
+        const result = await client.query(`
+            WITH candidates AS (
+                SELECT a.id,
+                       l.phone AS lead_phone,
+                       COALESCE(NULLIF(TRIM(a.lead_name), ''), l.name) AS lead_name,
+                       COALESCE(NULLIF(TRIM(a.lead_email), ''), l.email) AS lead_email
+                FROM appointments a
+                JOIN leads l ON l.id::text = a.lead_id::text
+                WHERE (a.lead_phone IS NULL OR TRIM(a.lead_phone) = '')
+                  AND l.phone IS NOT NULL AND TRIM(l.phone) <> ''
+                  AND COALESCE(a.status, 'confirmed') NOT IN ('cancelled', 'completed')
+                  AND (
+                        (a.date IS NOT NULL AND a.date::text >= to_char(CURRENT_DATE, 'YYYY-MM-DD'))
+                     OR (a.scheduled_at IS NOT NULL AND a.scheduled_at >= NOW() - INTERVAL '1 day')
+                  )
+            )
+            UPDATE appointments a
+            SET lead_phone = c.lead_phone,
+                lead_name  = COALESCE(NULLIF(TRIM(a.lead_name), ''), c.lead_name, a.lead_name),
+                lead_email = COALESCE(NULLIF(TRIM(a.lead_email), ''), c.lead_email, a.lead_email),
+                updated_at = NOW()
+            FROM candidates c
+            WHERE a.id = c.id
+            RETURNING a.id
+        `);
+        const healed = result.rowCount || 0;
+        if (healed > 0) {
+            console.log(`[Startup] Healed ${healed} upcoming appointment(s) missing lead_phone`);
+        } else {
+            console.log('[Startup] Appointment lead_phone heal: 0 rows needed');
+        }
+        return { healed };
+    } catch (e) {
+        console.error('[Startup] Appointment lead_phone heal skipped (non-fatal):', e.message);
+        return { healed: 0, error: e.message };
+    } finally {
+        client.release();
+    }
+}
+
+/**
  * Listing pin location_intel JSONB (migration 052). Additive only —
  * measured Distance Matrix anchors; never invents drive times.
  */
@@ -1247,4 +1298,5 @@ module.exports = {
     ensureIntakeOutreachInfra,
     ensurePartnerDemandOs,
     ensureLocationIntelColumn,
+    healAppointmentLeadPhones,
 };

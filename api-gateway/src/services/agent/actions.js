@@ -250,11 +250,17 @@ async function dispatchActions({ actions, dataExtracted, session, sessionId, pro
                         console.error('[Agent] Calendar error (non-critical):', e.message);
                     }
 
-                    // 4. Save appointment to DB
+                    // 4. Save appointment to DB — always stamp phone from extracted/lead data
+                    const bookingPhone = dataExtracted.phone || lead?.phone || null;
+                    if (!bookingPhone) {
+                        results.error = 'Cannot book viewing without a phone number for the lead.';
+                        break;
+                    }
                     const appt = await saveAppointment({
                         lead_id: lead?.id,
                         lead_name: dataExtracted.name || lead?.name || 'Unknown',
-                        lead_phone: dataExtracted.phone || lead?.phone,
+                        lead_phone: bookingPhone,
+                        lead_email: dataExtracted.email || lead?.email || null,
                         property_id: property.property_id,
                         property_title: property.title,
                         property_address: property.location,
@@ -268,7 +274,7 @@ async function dispatchActions({ actions, dataExtracted, session, sessionId, pro
                     results.appointmentId = appt.id;
 
                     // 5. Send WhatsApp confirmation
-                    const phone = dataExtracted.phone || lead?.phone;
+                    const phone = bookingPhone;
                     if (phone) {
                         try {
                             await sendWhatsApp(

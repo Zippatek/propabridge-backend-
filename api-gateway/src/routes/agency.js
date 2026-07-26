@@ -1413,7 +1413,24 @@ router.post('/inspections', verifyAgencyToken, async (req, res) => {
         const propertyId = property_id || listing_id;
         const listingId = listing_id || null;
         const leadName = buyer_name || lead_name;
-        const leadPhone = buyer_phone || lead_phone || '';
+        let leadPhone = String(buyer_phone || lead_phone || '').trim();
+
+        // Stamp phone from an existing lead when the agency form omitted it.
+        if (!leadPhone && leadName) {
+            try {
+                const { rows: leadRows } = await pool.query(
+                    `SELECT phone FROM leads
+                     WHERE agency_id = $1
+                       AND LOWER(TRIM(name)) = LOWER($2)
+                       AND phone IS NOT NULL AND TRIM(phone) <> ''
+                     ORDER BY created_at DESC LIMIT 1`,
+                    [req.agency.agency_id, leadName]
+                );
+                if (leadRows[0]?.phone) leadPhone = String(leadRows[0].phone).trim();
+            } catch (e) {
+                console.warn('[agency/inspections] lead phone stamp failed:', e.message);
+            }
+        }
 
         let dateStr = date;
         let timeStr = time;

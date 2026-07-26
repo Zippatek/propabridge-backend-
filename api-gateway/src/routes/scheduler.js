@@ -5,8 +5,16 @@
 
 const router = require('express').Router();
 const { createViewingEvent, cancelViewingEvent, getAvailableSlots } = require('../services/calendar');
-const { saveAppointment, getAppointmentById, getAppointments, updateAppointment, getProperty, checkAppointmentConflict, saveLead, resolveAgencyForProperty } = require('../services/db');
+const { saveAppointment, getAppointmentById, getAppointments, updateAppointment, getProperty, checkAppointmentConflict, saveLead, resolveAgencyForProperty, resolveAppointmentLeadPhone } = require('../services/db');
 const { sendWhatsApp, templates } = require('../services/twilio');
+
+function maskPhone(phone) {
+    const s = phone == null ? '' : String(phone).trim();
+    if (!s) return '';
+    const digits = s.replace(/\D/g, '');
+    const last4 = digits.slice(-4) || '????';
+    return `***${last4}`;
+}
 
 /**
  * @swagger
@@ -263,12 +271,32 @@ router.post('/remind/:appointment_id', adminRoute(async (req, res) => {
             return res.status(404).json({ error: 'Appointment not found' });
         }
 
-        const phone = appt.lead_phone;
-        if (!phone || !String(phone).trim()) {
+        const resolved = await resolveAppointmentLeadPhone(appt);
+        const phone = resolved?.phone || null;
+        if (!phone) {
             return res.status(400).json({ error: 'Appointment has no lead_phone; cannot send reminder' });
         }
 
-        const safeName = appt.lead_name || 'there';
+        // Backfill denormalized phone when we resolved it from lead/session/contact.
+        if (resolved.source !== 'appointment') {
+            try {
+                const patch = { lead_phone: phone };
+                if ((!appt.lead_name || !String(appt.lead_name).trim()) && resolved.lead_name) {
+                    patch.lead_name = resolved.lead_name;
+                }
+                if ((!appt.lead_email || !String(appt.lead_email).trim()) && resolved.lead_email) {
+                    patch.lead_email = resolved.lead_email;
+                }
+                await updateAppointment(appt.id, patch);
+                console.log(
+                    `[scheduler/remind] backfilled lead_phone from ${resolved.source} for appt=${appt.id} phone=${maskPhone(phone)}`
+                );
+            } catch (e) {
+                console.warn('[scheduler/remind] lead_phone backfill failed:', e.message);
+            }
+        }
+
+        const safeName = appt.lead_name || resolved.lead_name || 'there';
         const propTitle = appt.property_title || 'Property';
         const addr = appt.property_address || '';
         const tm = appt.time || '';
@@ -291,7 +319,12 @@ router.post('/remind/:appointment_id', adminRoute(async (req, res) => {
             console.warn('[scheduler/remind] reminder flag update failed:', e.message);
         }
 
-        return res.json({ success: true, reminder_type: type, sent_to: phone });
+        return res.json({
+            success: true,
+            reminder_type: type,
+            sent_to: maskPhone(phone),
+            phone_source: resolved.source,
+        });
     } catch (err) {
         return res.status(500).json({ error: err.message || 'Unexpected error' });
     }

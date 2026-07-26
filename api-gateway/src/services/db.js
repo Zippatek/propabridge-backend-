@@ -930,6 +930,28 @@ async function saveAppointment(appt) {
         agencyId = await resolveAgencyForProperty(appt.property_id);
     }
 
+    // Always stamp lead_phone from lead/contact when caller omitted it.
+    let leadPhone = appt.lead_phone != null ? String(appt.lead_phone).trim() : '';
+    let leadName = appt.lead_name || null;
+    let leadEmail = appt.lead_email || null;
+    if (!leadPhone && appt.lead_id) {
+        try {
+            const { rows } = await pool.query(
+                `SELECT phone, name, email FROM leads
+                 WHERE id::text = $1 AND phone IS NOT NULL AND TRIM(phone) <> ''
+                 LIMIT 1`,
+                [String(appt.lead_id)]
+            );
+            if (rows[0]?.phone) {
+                leadPhone = String(rows[0].phone).trim();
+                if (!leadName) leadName = rows[0].name || leadName;
+                if (!leadEmail) leadEmail = rows[0].email || leadEmail;
+            }
+        } catch (e) {
+            console.warn('[DB] saveAppointment lead phone stamp failed:', e.message);
+        }
+    }
+
     const result = await pool.query(
         `INSERT INTO appointments (id, agency_id, lead_id, lead_name, lead_phone, lead_email, property_id, listing_id, property_title, property_address, date, time, agent_name, agent_phone, session_id, calendar_event_id, calendar_link, status, created_at)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, 'confirmed', NOW())
@@ -937,7 +959,7 @@ async function saveAppointment(appt) {
         [
             apptId,
             agencyId,
-            appt.lead_id || null, appt.lead_name, appt.lead_phone, appt.lead_email || null,
+            appt.lead_id || null, leadName, leadPhone || null, leadEmail || null,
             appt.property_id, appt.listing_id || appt.property_id || null, appt.property_title, appt.property_address || null,
             appt.date, appt.time, appt.agent_name || 'Propabridge Agent', appt.agent_phone || null,
             appt.session_id || null, appt.calendar_event_id || null, appt.calendar_link || null,
@@ -995,6 +1017,86 @@ async function updateAppointment(id, updates) {
         `UPDATE appointments SET ${setClauses.join(', ')} WHERE id = $${idx}`,
         values
     );
+}
+
+/**
+ * Resolve a usable buyer phone for an appointment when lead_phone is blank.
+ * Sources (first hit wins): appointments.lead_phone → leads.phone (text-cast id join)
+ * → contact_messages.phone (name match) → session_id if it looks like E.164/WhatsApp.
+ * Returns { phone, source } or null.
+ */
+async function resolveAppointmentLeadPhone(appt) {
+    if (!appt) return null;
+    const direct = appt.lead_phone != null ? String(appt.lead_phone).trim() : '';
+    if (direct) return { phone: direct, source: 'appointment' };
+
+    const leadId = appt.lead_id != null ? String(appt.lead_id).trim() : '';
+    if (leadId) {
+        try {
+            // Text-cast join — lead_id / leads.id have drifted between int/varchar historically.
+            const { rows } = await pool.query(
+                `SELECT phone, name, email FROM leads
+                 WHERE id::text = $1 AND phone IS NOT NULL AND TRIM(phone) <> ''
+                 LIMIT 1`,
+                [leadId]
+            );
+            if (rows[0]?.phone) {
+                return {
+                    phone: String(rows[0].phone).trim(),
+                    source: 'lead',
+                    lead_name: rows[0].name || null,
+                    lead_email: rows[0].email || null,
+                };
+            }
+        } catch (e) {
+            console.warn('[DB] resolveAppointmentLeadPhone lead lookup failed:', e.message);
+        }
+    }
+
+    // WhatsApp / ADK sessions often use the phone (or whatsapp:+E164) as session_id.
+    const sid = appt.session_id != null ? String(appt.session_id).trim() : '';
+    if (sid) {
+        const cleaned = sid.replace(/^whatsapp:/i, '').trim();
+        if (/^\+?\d{10,15}$/.test(cleaned)) {
+            return { phone: cleaned.startsWith('+') ? cleaned : `+${cleaned}`, source: 'session_id' };
+        }
+        try {
+            const { rows } = await pool.query(
+                `SELECT phone FROM leads
+                 WHERE session_id::text = $1 AND phone IS NOT NULL AND TRIM(phone) <> ''
+                 ORDER BY created_at DESC LIMIT 1`,
+                [sid]
+            );
+            if (rows[0]?.phone) {
+                return { phone: String(rows[0].phone).trim(), source: 'lead_session' };
+            }
+        } catch (e) {
+            console.warn('[DB] resolveAppointmentLeadPhone session lead lookup failed:', e.message);
+        }
+    }
+
+    const name = appt.lead_name != null ? String(appt.lead_name).trim() : '';
+    if (name && name.toLowerCase() !== 'unknown') {
+        try {
+            const { rows } = await pool.query(
+                `SELECT phone FROM contact_messages
+                 WHERE LOWER(TRIM(name)) = LOWER($1)
+                   AND phone IS NOT NULL AND TRIM(phone) <> ''
+                 ORDER BY created_at DESC LIMIT 1`,
+                [name]
+            );
+            if (rows[0]?.phone) {
+                return { phone: String(rows[0].phone).trim(), source: 'contact_message' };
+            }
+        } catch (e) {
+            // contact_messages may be absent in some envs — non-fatal
+            if (!/relation .* does not exist/i.test(e.message || '')) {
+                console.warn('[DB] resolveAppointmentLeadPhone contact lookup failed:', e.message);
+            }
+        }
+    }
+
+    return null;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1163,6 +1265,7 @@ module.exports = {
     getPropertyMedia, syncPropertyMedia, resolvePropertyMedia,
     // Appointments
     saveAppointment, getAppointmentById, getAppointments, updateAppointment, checkAppointmentConflict,
+    resolveAppointmentLeadPhone,
     // Subscriptions
     saveSubscription,
     // Contact Messages
