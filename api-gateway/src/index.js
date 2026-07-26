@@ -56,13 +56,24 @@ app.use((req, res, next) => {
   next();
 });
 
-// Rate Limiting
+// Rate Limiting — skip health + public partner attribution so Cloud Run
+// SSR (shared egress IPs) cannot silently drop /r/{code} click events.
 const limiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
   max: 100, // limit each IP to 100 requests per windowMs
   validate: { xForwardedForHeader: false, trustProxy: false },
 });
-app.use(limiter);
+app.use((req, res, next) => {
+  const p = req.path || '';
+  if (
+    p === '/health' ||
+    p.startsWith('/health/') ||
+    p.startsWith('/partners/public/')
+  ) {
+    return next();
+  }
+  return limiter(req, res, next);
+});
 
 // Healthcheck endpoint (Bypasses logging)
 app.use('/health', healthRoutes);

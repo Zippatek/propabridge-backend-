@@ -1183,6 +1183,15 @@ async function ensurePartnerDemandOs() {
                 NULL;
             END $$;
         `);
+        // previous_codes so renamed slugs keep resolving (migration 053)
+        await client.query(`
+            ALTER TABLE IF EXISTS partners
+                ADD COLUMN IF NOT EXISTS previous_codes TEXT[] NOT NULL DEFAULT '{}'::text[];
+        `);
+        await client.query(`
+            CREATE INDEX IF NOT EXISTS idx_partners_previous_codes
+                ON partners USING GIN (previous_codes);
+        `);
         await client.query('COMMIT');
     } catch (e) {
         await client.query('ROLLBACK').catch(() => {});

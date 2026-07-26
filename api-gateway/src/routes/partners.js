@@ -22,6 +22,7 @@ const {
     normalizePhone,
     findPartnerByCode,
     allocatePartnerCode,
+    renamePartnerCode,
     bindAttribution,
     getActiveLock,
     creditPartnerReward,
@@ -410,7 +411,7 @@ router.get('/admin', requirePartnerPortal, verifyAdmin, async (req, res) => {
     try {
         const { rows } = await pool.query(
             `SELECT p.id, p.code, p.name, p.phone, p.email, p.tier, p.status, p.notes,
-                    p.paystack_recipient_code, p.created_at,
+                    p.previous_codes, p.paystack_recipient_code, p.created_at,
                     (SELECT COUNT(*)::int FROM attribution_events e WHERE e.partner_id = p.id) AS events_count,
                     (SELECT COALESCE(SUM(amount_ngn),0)::int FROM partner_rewards r
                      WHERE r.partner_id = p.id AND r.status = 'pending') AS pending_ngn,
@@ -558,34 +559,61 @@ router.patch('/admin/:id', requirePartnerPortal, verifyAdmin, async (req, res) =
             fields.push(`password_hash = $${i++}`);
             vals.push(await bcrypt.hash(String(req.body.password), 10));
         }
-        if (req.body.code) {
-            const c = normalizeCode(req.body.code);
-            if (!c) {
-                return res.status(400).json({
-                    error: 'Invalid code — lowercase letters, numbers, hyphens only (3–24 chars)',
-                });
-            }
-            fields.push(`code = $${i++}`);
-            vals.push(c);
-        }
         if (req.body.status !== undefined) {
-            const allowed = ['active', 'paused', 'suspended', 'invited', 'pending'];
-            if (!allowed.includes(req.body.status)) {
+            const allowedStatuses = ['active', 'paused', 'suspended', 'invited', 'pending'];
+            if (!allowedStatuses.includes(req.body.status)) {
                 return res.status(400).json({ error: 'Invalid status' });
             }
         }
-        if (!fields.length) return res.status(400).json({ error: 'No fields to update' });
-        fields.push('updated_at = NOW()');
-        vals.push(req.params.id);
+        if (!fields.length && !req.body.code) {
+            return res.status(400).json({ error: 'No fields to update' });
+        }
 
-        const { rows } = await pool.query(
-            `UPDATE partners SET ${fields.join(', ')} WHERE id = $${i}
-             RETURNING id, code, name, phone, email, tier, status, notes,
-                       paystack_recipient_code, created_at, updated_at`,
-            vals,
-        );
-        if (!rows[0]) return res.status(404).json({ error: 'Partner not found' });
-        res.json({ partner: rows[0], referral_url: referralUrl(rows[0].code) });
+        let partnerRow = null;
+        if (fields.length) {
+            fields.push('updated_at = NOW()');
+            vals.push(req.params.id);
+            const { rows } = await pool.query(
+                `UPDATE partners SET ${fields.join(', ')} WHERE id = $${i}
+                 RETURNING id, code, name, phone, email, tier, status, notes,
+                           previous_codes, paystack_recipient_code, created_at, updated_at`,
+                vals,
+            );
+            if (!rows[0]) return res.status(404).json({ error: 'Partner not found' });
+            partnerRow = rows[0];
+        }
+
+        if (req.body.code) {
+            const renamed = await renamePartnerCode(req.params.id, req.body.code);
+            if (!renamed.ok) {
+                if (renamed.reason === 'invalid_code') {
+                    return res.status(400).json({
+                        error: 'Invalid code — lowercase letters, numbers, hyphens only (3–24 chars)',
+                    });
+                }
+                if (renamed.reason === 'not_found') {
+                    return res.status(404).json({ error: 'Partner not found' });
+                }
+                if (renamed.reason === 'code_taken') {
+                    return res.status(409).json({ error: 'Code or email conflict' });
+                }
+                return res.status(400).json({ error: 'Could not rename code' });
+            }
+            partnerRow = renamed.partner || partnerRow;
+        }
+
+        if (!partnerRow) {
+            const { rows } = await pool.query(
+                `SELECT id, code, name, phone, email, tier, status, notes,
+                        previous_codes, paystack_recipient_code, created_at, updated_at
+                 FROM partners WHERE id = $1 LIMIT 1`,
+                [req.params.id],
+            );
+            if (!rows[0]) return res.status(404).json({ error: 'Partner not found' });
+            partnerRow = rows[0];
+        }
+
+        res.json({ partner: partnerRow, referral_url: referralUrl(partnerRow.code) });
     } catch (err) {
         if (err.code === '23505') {
             return res.status(409).json({ error: 'Code or email conflict' });

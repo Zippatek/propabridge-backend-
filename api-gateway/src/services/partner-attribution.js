@@ -42,16 +42,26 @@ function normalizeCode(code) {
     return c;
 }
 
-/** Human slug from display name — e.g. "Mohammed DK" → "mohammed-dk" */
+/**
+ * Human slug from display name — e.g. "Mohammed DK" → "mohammed-dk".
+ * Collapses consecutive duplicate tokens so "Muhammad Muhammad Tukur"
+ * becomes "muhammad-tukur" (not "muhammad-muhammad-tukur").
+ */
 function slugFromName(name) {
-    let base = String(name || 'partner')
+    const parts = String(name || 'partner')
         .toLowerCase()
         .normalize('NFKD')
         .replace(/[\u0300-\u036f]/g, '')
         .replace(/[^a-z0-9]+/g, '-')
         .replace(/-+/g, '-')
         .replace(/^-|-$/g, '')
-        .slice(0, 24);
+        .split('-')
+        .filter(Boolean);
+    const deduped = [];
+    for (const part of parts) {
+        if (deduped[deduped.length - 1] !== part) deduped.push(part);
+    }
+    let base = deduped.join('-').slice(0, 24).replace(/-$/, '');
     if (base.length < 3) {
         base = (`${base}partner`).replace(/-+/g, '-').slice(0, 24);
     }
@@ -84,9 +94,13 @@ async function findPartnerByCodeAnyStatus(code) {
     const c = normalizeCode(code);
     if (!c) return null;
     const { rows } = await pool.query(
-        `SELECT id, code, name, phone, email, tier, status
+        `SELECT id, code, name, phone, email, tier, status, previous_codes
          FROM partners
          WHERE LOWER(code) = LOWER($1)
+            OR EXISTS (
+                SELECT 1 FROM unnest(COALESCE(previous_codes, '{}'::text[])) AS pc
+                WHERE LOWER(pc) = LOWER($1)
+            )
          LIMIT 1`,
         [c],
     );
@@ -97,13 +111,59 @@ async function findPartnerByCode(code) {
     const c = normalizeCode(code);
     if (!c) return null;
     const { rows } = await pool.query(
-        `SELECT id, code, name, phone, email, tier, status
+        `SELECT id, code, name, phone, email, tier, status, previous_codes
          FROM partners
-         WHERE LOWER(code) = LOWER($1) AND status = 'active'
+         WHERE status = 'active'
+           AND (
+             LOWER(code) = LOWER($1)
+             OR EXISTS (
+                SELECT 1 FROM unnest(COALESCE(previous_codes, '{}'::text[])) AS pc
+                WHERE LOWER(pc) = LOWER($1)
+             )
+           )
          LIMIT 1`,
         [c],
     );
     return rows[0] || null;
+}
+
+/**
+ * Rename partner code, keeping the old slug resolvable via previous_codes.
+ */
+async function renamePartnerCode(partnerId, nextCode) {
+    const c = normalizeCode(nextCode);
+    if (!c) return { ok: false, reason: 'invalid_code' };
+
+    const { rows: currentRows } = await pool.query(
+        `SELECT id, code, previous_codes FROM partners WHERE id = $1 LIMIT 1`,
+        [partnerId],
+    );
+    const current = currentRows[0];
+    if (!current) return { ok: false, reason: 'not_found' };
+    if (normalizeCode(current.code) === c) {
+        return { ok: true, code: current.code, unchanged: true };
+    }
+
+    const clash = await findPartnerByCodeAnyStatus(c);
+    if (clash && clash.id !== partnerId) {
+        return { ok: false, reason: 'code_taken' };
+    }
+
+    const prev = Array.isArray(current.previous_codes) ? current.previous_codes : [];
+    const merged = [...new Set([...prev, current.code].map((x) => String(x).toLowerCase()).filter(Boolean))]
+        .filter((x) => x !== c)
+        .slice(0, 20);
+
+    const { rows } = await pool.query(
+        `UPDATE partners
+         SET code = $1,
+             previous_codes = $2::text[],
+             updated_at = NOW()
+         WHERE id = $3
+         RETURNING id, code, name, phone, email, tier, status, notes, previous_codes, created_at, updated_at`,
+        [c, merged, partnerId],
+    );
+    return { ok: true, partner: rows[0] };
 }
 
 /**
@@ -314,6 +374,7 @@ module.exports = {
     allocatePartnerCode,
     findPartnerByCode,
     findPartnerByCodeAnyStatus,
+    renamePartnerCode,
     getActiveLock,
     bindAttribution,
     recordEvent,
