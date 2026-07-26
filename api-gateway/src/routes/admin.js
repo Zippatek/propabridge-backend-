@@ -2081,4 +2081,67 @@ router.post('/sync-media', verifyAdminRole, async (req, res) => {
     }
 });
 
+// ── Admin notification center (in-dashboard only) ────────────────────────────
+const adminNotifications = require('../services/adminNotifications');
+
+router.get('/notifications', verifyAdminRole, async (req, res) => {
+    try {
+        const sync = String(req.query.sync || '1') !== '0';
+        let syncResult = null;
+        if (sync) {
+            syncResult = await adminNotifications.syncFromSources({
+                lookbackHours: parseInt(String(req.query.lookback_hours || '168'), 10) || 168,
+            });
+        }
+        const data = await adminNotifications.listNotifications({
+            since: req.query.since || null,
+            limit: parseInt(String(req.query.limit || '40'), 10) || 40,
+            unreadOnly: String(req.query.unread || '') === '1',
+        });
+        res.json({ success: true, ...data, sync: syncResult });
+    } catch (err) {
+        console.error('[admin/notifications] GET', err.message);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+router.post('/notifications/mark-read', verifyAdminRole, async (req, res) => {
+    try {
+        const body = req.body || {};
+        const result = await adminNotifications.markRead({
+            ids: Array.isArray(body.ids) ? body.ids : body.id ? [body.id] : [],
+            all: Boolean(body.all),
+        });
+        res.json({ success: true, ...result });
+    } catch (err) {
+        console.error('[admin/notifications] mark-read', err.message);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+router.post('/notifications/dismiss', verifyAdminRole, async (req, res) => {
+    try {
+        const result = await adminNotifications.dismiss({ id: req.body?.id });
+        res.json({ success: true, ...result });
+    } catch (err) {
+        console.error('[admin/notifications] dismiss', err.message);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+router.post('/notifications/ingest', verifyAdminRole, async (req, res) => {
+    try {
+        const candidates = Array.isArray(req.body?.items)
+            ? req.body.items
+            : Array.isArray(req.body)
+              ? req.body
+              : [];
+        const result = await adminNotifications.ingestCandidates(candidates);
+        res.json({ success: true, ...result });
+    } catch (err) {
+        console.error('[admin/notifications] ingest', err.message);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
 module.exports = router;
