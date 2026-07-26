@@ -223,6 +223,38 @@ async function syncFromSources({ lookbackHours = 168, limitPerSource = 40 } = {}
             }
         }
 
+        // 4b) Agency workspace upgrade requests from Account UI
+        if (await tableExists(client, 'account_upgrade_requests')) {
+            try {
+                const { rows } = await client.query(
+                    `SELECT id, company_name, email, phone, status, created_at
+                     FROM account_upgrade_requests
+                     WHERE stage = 'agency'
+                       AND status = 'pending'
+                       AND created_at >= ${sinceExpr}
+                     ORDER BY created_at DESC
+                     LIMIT $2`,
+                    [String(hours), limit],
+                );
+                for (const r of rows) {
+                    await upsertNotification(client, {
+                        kind: 'agency_upgrade_pending',
+                        priority: 'high',
+                        title: 'Agency workspace request',
+                        body: `${r.company_name || 'Agency'}${r.email ? ` · ${r.email}` : ''}`,
+                        href: '/admin/agencies',
+                        source_type: 'account_upgrade_requests',
+                        source_id: String(r.id),
+                        metadata: { email: r.email },
+                        created_at: r.created_at,
+                    });
+                    createdOrUpdated += 1;
+                }
+            } catch (e) {
+                errors.push(`agency_upgrade: ${e.message}`);
+            }
+        }
+
         // 5) New inspections booked
         if (await tableExists(client, 'appointments')) {
             try {

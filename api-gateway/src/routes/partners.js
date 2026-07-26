@@ -126,22 +126,34 @@ router.post('/public/apply', requirePartnerPortal, loginLimiter, async (req, res
         const partnerCode = await allocatePartnerCode(name, code);
         const phoneNorm = normalizePhone(phone) || String(phone).trim();
         const waNorm = normalizePhone(whatsapp) || phoneNorm;
+        const emailLower = email ? String(email).trim().toLowerCase() : null;
         const notes = [
             'Public application',
             `WhatsApp: ${waNorm}`,
             `Promotion: ${String(promotion_plan).trim()}`,
         ].join('\n');
 
+        // Prefill link when applicant email already has a Propabridge user
+        let linkUserId = null;
+        if (emailLower) {
+            const { rows: users } = await pool.query(
+                `SELECT id FROM users WHERE email = $1 LIMIT 1`,
+                [emailLower],
+            );
+            linkUserId = users[0]?.id || null;
+        }
+
         const { rows } = await pool.query(
-            `INSERT INTO partners (code, name, phone, email, password_hash, tier, status, notes)
-             VALUES ($1, $2, $3, $4, NULL, 't1', 'pending', $5)
-             RETURNING id, code, name, phone, email, tier, status, notes, created_at`,
+            `INSERT INTO partners (code, name, phone, email, password_hash, tier, status, notes, user_id)
+             VALUES ($1, $2, $3, $4, NULL, 't1', 'pending', $5, $6)
+             RETURNING id, code, name, phone, email, tier, status, notes, created_at, user_id`,
             [
                 partnerCode,
                 String(name).trim(),
                 phoneNorm,
-                email ? String(email).trim().toLowerCase() : null,
+                emailLower,
                 notes,
+                linkUserId,
             ],
         );
 

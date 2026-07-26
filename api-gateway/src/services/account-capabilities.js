@@ -32,26 +32,34 @@ function publicUser(row) {
 }
 
 /**
- * Attach an active partner row to a user when email or phone matches and
- * the partner is not already linked to someone else.
+ * Attach a partner row (pending | invited | active) to a user when email or
+ * phone matches and the partner is not already linked to someone else.
+ * Idempotent — safe on every login / capabilities refresh (legacy backfill).
  */
 async function linkPartnerByContact(userId, email, phone) {
     const emailLower = email ? String(email).toLowerCase().trim() : null;
     const phoneNorm = phone ? normalizePhone(phone) : null;
     if (!emailLower && !phoneNorm) return null;
 
-    // Already linked?
+    // Already linked (any non-terminal status)?
     const { rows: existing } = await pool.query(
         `SELECT id, code, name, email, phone, tier, status
          FROM partners
-         WHERE user_id = $1 AND status = 'active'
+         WHERE user_id = $1
+           AND status IN ('pending', 'invited', 'active')
+         ORDER BY
+           CASE status WHEN 'active' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,
+           updated_at DESC NULLS LAST
          LIMIT 1`,
         [userId],
     );
     if (existing[0]) return existing[0];
 
     const params = [];
-    const clauses = ["status = 'active'", 'user_id IS NULL'];
+    const clauses = [
+        `status IN ('pending', 'invited', 'active')`,
+        'user_id IS NULL',
+    ];
     if (emailLower) {
         params.push(emailLower);
         clauses.push(`LOWER(email) = $${params.length}`);
@@ -66,7 +74,9 @@ async function linkPartnerByContact(userId, email, phone) {
         `SELECT id, code, name, email, phone, tier, status
          FROM partners
          WHERE ${clauses.join(' AND ')}
-         ORDER BY updated_at DESC NULLS LAST
+         ORDER BY
+           CASE status WHEN 'active' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,
+           updated_at DESC NULLS LAST
          LIMIT 1`,
         params,
     );
@@ -77,7 +87,7 @@ async function linkPartnerByContact(userId, email, phone) {
         `UPDATE partners SET user_id = $1, updated_at = NOW() WHERE id = $2 AND user_id IS NULL`,
         [userId, partner.id],
     );
-    return partner;
+    return { ...partner, user_id: userId };
 }
 
 /**
@@ -140,6 +150,41 @@ async function getLinkedPartner(userId) {
     return rows[0] || null;
 }
 
+/** Any partner row on this user (for stage UI — includes pending). */
+async function getPartnerRowForUser(userId) {
+    const { rows } = await pool.query(
+        `SELECT id, code, name, email, phone, tier, status, created_at
+         FROM partners
+         WHERE user_id = $1
+           AND status IN ('pending', 'invited', 'active', 'paused')
+         ORDER BY
+           CASE status WHEN 'active' THEN 0 WHEN 'pending' THEN 1 WHEN 'invited' THEN 2 ELSE 3 END,
+           updated_at DESC NULLS LAST
+         LIMIT 1`,
+        [userId],
+    );
+    return rows[0] || null;
+}
+
+async function getAgencyUpgradeRequest(userId) {
+    try {
+        const { rows } = await pool.query(
+            `SELECT id, status, company_name, phone, notes, created_at, reviewed_at
+             FROM account_upgrade_requests
+             WHERE user_id = $1 AND stage = 'agency'
+             ORDER BY
+               CASE status WHEN 'pending' THEN 0 WHEN 'approved' THEN 1 ELSE 2 END,
+               created_at DESC
+             LIMIT 1`,
+            [userId],
+        );
+        return rows[0] || null;
+    } catch (err) {
+        if (/account_upgrade_requests/i.test(err.message)) return null;
+        throw err;
+    }
+}
+
 async function getAgencyMemberships(userId) {
     const { rows } = await pool.query(
         `SELECT m.agency_id AS id, m.role, a.name, a.username, a.email, a.status,
@@ -160,20 +205,45 @@ async function getAgencyMemberships(userId) {
     }));
 }
 
+function partnerPublic(row) {
+    if (!row) return null;
+    return {
+        id: row.id,
+        code: row.code,
+        name: row.name,
+        email: row.email,
+        phone: row.phone || null,
+        tier: row.tier,
+        status: row.status,
+    };
+}
+
 /**
- * Auto-link by contact, then return capability snapshot for session.
+ * Auto-link legacy partner/agency rows by email/phone, then return capability
+ * snapshot including staged upgrade status for Account UI.
  */
 async function resolveCapabilities(user) {
     if (!user?.id) {
-        return { buyer: true, partner: null, agencies: [] };
+        return {
+            buyer: true,
+            partner: null,
+            agencies: [],
+            stages: {
+                home: { status: 'active' },
+                partner: { status: 'not_applied' },
+                agency: { status: 'not_applied' },
+            },
+        };
     }
 
-    let partner = null;
+    let partnerRow = null;
+    let activePartner = null;
     try {
-        partner = await linkPartnerByContact(user.id, user.email, user.phone);
-        if (!partner) partner = await getLinkedPartner(user.id);
+        // Idempotent legacy backfill: attach partners.user_id when email/phone match
+        partnerRow = await linkPartnerByContact(user.id, user.email, user.phone);
+        if (!partnerRow) partnerRow = await getPartnerRowForUser(user.id);
+        activePartner = partnerRow?.status === 'active' ? partnerRow : await getLinkedPartner(user.id);
     } catch (err) {
-        // Column may not exist yet during rolling deploy — degrade gracefully
         if (!/user_id|agency_members/i.test(err.message)) {
             console.error('[account-capabilities] partner link', err.message);
         }
@@ -189,19 +259,44 @@ async function resolveCapabilities(user) {
         }
     }
 
+    let agencyRequest = null;
+    try {
+        agencyRequest = await getAgencyUpgradeRequest(user.id);
+    } catch (err) {
+        console.error('[account-capabilities] agency request', err.message);
+    }
+
+    let partnerStage = 'not_applied';
+    if (activePartner || partnerRow?.status === 'active') partnerStage = 'active';
+    else if (partnerRow && ['pending', 'invited'].includes(partnerRow.status)) partnerStage = 'pending';
+
+    let agencyStage = 'not_applied';
+    if (agencies.length > 0) agencyStage = 'active';
+    else if (agencyRequest?.status === 'pending') agencyStage = 'pending';
+    else if (agencyRequest?.status === 'approved') agencyStage = 'pending'; // invite sent, await accept
+
     return {
         buyer: true,
-        partner: partner
-            ? {
-                  id: partner.id,
-                  code: partner.code,
-                  name: partner.name,
-                  email: partner.email,
-                  phone: partner.phone || null,
-                  tier: partner.tier,
-              }
-            : null,
+        partner: activePartner ? partnerPublic(activePartner) : null,
         agencies,
+        stages: {
+            home: { status: 'active' },
+            partner: {
+                status: partnerStage,
+                partner: partnerPublic(partnerRow || activePartner),
+            },
+            agency: {
+                status: agencyStage,
+                request: agencyRequest
+                    ? {
+                          id: agencyRequest.id,
+                          status: agencyRequest.status,
+                          company_name: agencyRequest.company_name,
+                          created_at: agencyRequest.created_at,
+                      }
+                    : null,
+            },
+        },
     };
 }
 
@@ -436,6 +531,135 @@ async function mintAgencySession(userId, agencyId, userAgent) {
     };
 }
 
+/**
+ * Authenticated Partner upgrade apply — same email as buyer account, status=pending.
+ * Idempotent if already pending/active on this user.
+ */
+async function applyPartnerUpgrade(user, body = {}) {
+    const email = user.email ? String(user.email).toLowerCase().trim() : null;
+    if (!email) throw Object.assign(new Error('Account email required'), { status: 400 });
+
+    const existing = await getPartnerRowForUser(user.id);
+    if (existing?.status === 'active') {
+        return { already: true, partner: partnerPublic(existing), stage: 'active' };
+    }
+    if (existing && ['pending', 'invited'].includes(existing.status)) {
+        return { already: true, partner: partnerPublic(existing), stage: 'pending' };
+    }
+
+    // Also block duplicate pending by email (legacy unlinked apply)
+    const { rows: byEmail } = await pool.query(
+        `SELECT id, code, name, email, phone, tier, status, user_id
+         FROM partners
+         WHERE LOWER(email) = $1 AND status IN ('pending', 'invited', 'active')
+         LIMIT 1`,
+        [email],
+    );
+    if (byEmail[0]) {
+        if (byEmail[0].user_id && byEmail[0].user_id !== user.id) {
+            throw Object.assign(
+                new Error('This email is already linked to another Partner application'),
+                { status: 409 },
+            );
+        }
+        await pool.query(
+            `UPDATE partners SET user_id = $1, updated_at = NOW()
+             WHERE id = $2 AND (user_id IS NULL OR user_id = $1)`,
+            [user.id, byEmail[0].id],
+        );
+        const stage = byEmail[0].status === 'active' ? 'active' : 'pending';
+        return { already: true, partner: partnerPublic(byEmail[0]), stage };
+    }
+
+    const phoneRaw = body.phone || user.phone;
+    if (!phoneRaw) throw Object.assign(new Error('phone is required'), { status: 400 });
+    const plan = String(body.promotion_plan || '').trim();
+    if (plan.length < 10) {
+        throw Object.assign(
+            new Error('Tell us how you will promote (at least a short note)'),
+            { status: 400 },
+        );
+    }
+
+    const { allocatePartnerCode, normalizePhone: normPhone } = require('./partner-attribution');
+    const phoneNorm = normPhone(phoneRaw) || String(phoneRaw).trim();
+    const waNorm = normPhone(body.whatsapp) || phoneNorm;
+    const name =
+        String(body.name || '').trim() ||
+        `${user.first_name || ''} ${user.last_name || ''}`.trim() ||
+        email.split('@')[0];
+    const partnerCode = await allocatePartnerCode(name, body.code);
+    const notes = [
+        'Account upgrade apply',
+        `user_id: ${user.id}`,
+        `WhatsApp: ${waNorm}`,
+        `Promotion: ${plan}`,
+    ].join('\n');
+
+    const { rows } = await pool.query(
+        `INSERT INTO partners (code, name, phone, email, password_hash, tier, status, notes, user_id)
+         VALUES ($1, $2, $3, $4, NULL, 't1', 'pending', $5, $6)
+         RETURNING id, code, name, phone, email, tier, status`,
+        [partnerCode, name, phoneNorm, email, notes, user.id],
+    );
+    return { already: false, partner: partnerPublic(rows[0]), stage: 'pending' };
+}
+
+/**
+ * Request Agency workspace stage — admin must approve + invite.
+ */
+async function requestAgencyUpgrade(user, body = {}) {
+    const email = user.email ? String(emailSafe(user.email)) : null;
+    if (!email) throw Object.assign(new Error('Account email required'), { status: 400 });
+
+    const memberships = await getAgencyMemberships(user.id);
+    if (memberships.length > 0) {
+        return { already: true, stage: 'active', agencies: memberships };
+    }
+
+    const existing = await getAgencyUpgradeRequest(user.id);
+    if (existing?.status === 'pending') {
+        return {
+            already: true,
+            stage: 'pending',
+            request: {
+                id: existing.id,
+                status: existing.status,
+                company_name: existing.company_name,
+            },
+        };
+    }
+
+    const companyName = String(body.company_name || body.name || '').trim();
+    if (companyName.length < 2) {
+        throw Object.assign(new Error('company_name is required'), { status: 400 });
+    }
+    const phone = body.phone || user.phone || null;
+    const notes = String(body.notes || body.message || '').trim() || null;
+
+    const { rows } = await pool.query(
+        `INSERT INTO account_upgrade_requests
+            (user_id, stage, status, company_name, phone, email, notes)
+         VALUES ($1, 'agency', 'pending', $2, $3, $4, $5)
+         RETURNING id, status, company_name, phone, email, notes, created_at`,
+        [user.id, companyName, phone, email, notes],
+    );
+    return {
+        already: false,
+        stage: 'pending',
+        request: {
+            id: rows[0].id,
+            status: rows[0].status,
+            company_name: rows[0].company_name,
+            created_at: rows[0].created_at,
+        },
+    };
+}
+
+function emailSafe(email) {
+    return String(email || '').toLowerCase().trim();
+}
+
 /** After admin approves a partner — link matching customer user if present. */
 async function linkPartnerOnApprove(partnerId) {
     const { rows } = await pool.query(`SELECT * FROM partners WHERE id = $1`, [partnerId]);
@@ -485,5 +709,9 @@ module.exports = {
     mintAgencySession,
     getLinkedPartner,
     getAgencyMemberships,
+    getPartnerRowForUser,
+    getAgencyUpgradeRequest,
+    applyPartnerUpgrade,
+    requestAgencyUpgrade,
     publicUser,
 };

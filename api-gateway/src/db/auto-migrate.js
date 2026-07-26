@@ -1313,6 +1313,70 @@ async function ensureUnifiedAccountLinks() {
             CREATE INDEX IF NOT EXISTS idx_agency_members_agency
                 ON agency_members (agency_id) WHERE status = 'active';
         `).catch(() => {});
+
+        // Staged account upgrades (Partner reuse partners.status; Agency uses this table)
+        await client.query(`
+            CREATE TABLE IF NOT EXISTS account_upgrade_requests (
+                id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                user_id       UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                stage         TEXT NOT NULL CHECK (stage IN ('partner', 'agency')),
+                status        TEXT NOT NULL DEFAULT 'pending'
+                                  CHECK (status IN ('pending', 'approved', 'rejected')),
+                company_name  TEXT,
+                phone         TEXT,
+                email         TEXT,
+                notes         TEXT,
+                agency_id     UUID REFERENCES agencies(id) ON DELETE SET NULL,
+                reviewed_at   TIMESTAMPTZ,
+                created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+        `);
+        await client.query(`
+            CREATE INDEX IF NOT EXISTS idx_account_upgrade_user_stage
+                ON account_upgrade_requests (user_id, stage, status);
+        `).catch(() => {});
+        await client.query(`
+            CREATE INDEX IF NOT EXISTS idx_account_upgrade_pending
+                ON account_upgrade_requests (created_at DESC)
+                WHERE status = 'pending';
+        `).catch(() => {});
+
+        // Legacy backfill: link active partners → users by email when free
+        await client.query(`
+            UPDATE partners p
+            SET user_id = u.id, updated_at = NOW()
+            FROM users u
+            WHERE p.user_id IS NULL
+              AND p.email IS NOT NULL
+              AND LOWER(p.email) = LOWER(u.email)
+              AND p.status IN ('pending', 'invited', 'active')
+              AND NOT EXISTS (
+                SELECT 1 FROM partners p2 WHERE p2.user_id = u.id
+              );
+        `).catch((e) => console.warn('[Startup] partner user_id backfill:', e.message));
+
+        // Legacy backfill: agency owners by matching login email
+        await client.query(`
+            INSERT INTO agency_members (user_id, agency_id, role, status)
+            SELECT u.id, a.id, 'owner', 'active'
+            FROM agencies a
+            JOIN users u ON LOWER(u.email) = LOWER(a.email)
+            WHERE a.status = 'active'
+              AND a.email IS NOT NULL
+            ON CONFLICT (user_id, agency_id) DO UPDATE
+              SET status = 'active', updated_at = NOW();
+        `).catch((e) => console.warn('[Startup] agency_members backfill:', e.message));
+
+        await client.query(`
+            UPDATE agencies a
+            SET owner_user_id = m.user_id, updated_at = NOW()
+            FROM agency_members m
+            WHERE m.agency_id = a.id
+              AND m.role = 'owner'
+              AND m.status = 'active'
+              AND a.owner_user_id IS NULL;
+        `).catch(() => {});
     } catch (e) {
         console.error('[Startup] unified account links safeguard skipped (non-fatal):', e.message);
     } finally {

@@ -239,6 +239,56 @@ router.get('/capabilities', buyerRoute(async (req, res) => {
     }
 }));
 
+// ─── POST /auth/upgrade/partner ── apply Partner stage (admin must approve) ──
+router.post('/upgrade/partner', buyerRoute(async (req, res) => {
+    try {
+        const { rows } = await pool.query(
+            `SELECT id, email, phone, first_name, last_name, role, kyc_status
+             FROM users WHERE id = $1 LIMIT 1`,
+            [req.user.id],
+        );
+        if (!rows[0]) return res.status(404).json({ error: 'User not found' });
+        const result = await accountCapabilities.applyPartnerUpgrade(rows[0], req.body || {});
+        const capabilities = await accountCapabilities.resolveCapabilities(rows[0]);
+        res.status(result.already ? 200 : 201).json({
+            success: true,
+            ...result,
+            capabilities,
+            message: result.stage === 'active'
+                ? 'Partner is already active on this account.'
+                : 'Partner application received. Propabridge will review — Partner appears in your switcher after approval.',
+        });
+    } catch (err) {
+        console.error('[Upgrade Partner]', err.message);
+        res.status(err.status || 500).json({ error: err.message || 'Upgrade failed' });
+    }
+}));
+
+// ─── POST /auth/upgrade/agency ── request Agency workspace (admin approve) ──
+router.post('/upgrade/agency', buyerRoute(async (req, res) => {
+    try {
+        const { rows } = await pool.query(
+            `SELECT id, email, phone, first_name, last_name, role, kyc_status
+             FROM users WHERE id = $1 LIMIT 1`,
+            [req.user.id],
+        );
+        if (!rows[0]) return res.status(404).json({ error: 'User not found' });
+        const result = await accountCapabilities.requestAgencyUpgrade(rows[0], req.body || {});
+        const capabilities = await accountCapabilities.resolveCapabilities(rows[0]);
+        res.status(result.already ? 200 : 201).json({
+            success: true,
+            ...result,
+            capabilities,
+            message: result.stage === 'active'
+                ? 'Agency workspace is already on this account.'
+                : 'Agency request received. Ops will review and send an invite to this email.',
+        });
+    } catch (err) {
+        console.error('[Upgrade Agency]', err.message);
+        res.status(err.status || 500).json({ error: err.message || 'Upgrade failed' });
+    }
+}));
+
 // ─── POST /auth/session/partner ── mint partner opaque token from user JWT ──
 router.post('/session/partner', buyerRoute(async (req, res) => {
     try {

@@ -1872,6 +1872,178 @@ router.get('/admin/agencies', verifyAdminRole, async (req, res) => {
     }
 });
 
+/** Account-stage Agency upgrade requests (buyer asked to open Agency workspace). */
+router.get('/admin/upgrade-requests', verifyAdminRole, async (req, res) => {
+    try {
+        const status = String(req.query.status || 'pending').toLowerCase();
+        const { rows } = await pool.query(
+            `SELECT r.id, r.user_id, r.stage, r.status, r.company_name, r.phone, r.email,
+                    r.notes, r.created_at, r.reviewed_at, r.agency_id,
+                    u.first_name, u.last_name
+             FROM account_upgrade_requests r
+             LEFT JOIN users u ON u.id = r.user_id
+             WHERE r.stage = 'agency'
+               AND ($1 = 'all' OR r.status = $1)
+             ORDER BY r.created_at DESC
+             LIMIT 100`,
+            [status],
+        );
+        res.json({
+            items: rows.map((r) => ({
+                id: r.id,
+                user_id: r.user_id,
+                status: r.status,
+                company_name: r.company_name,
+                phone: r.phone,
+                email: r.email,
+                notes: r.notes,
+                created_at: r.created_at,
+                reviewed_at: r.reviewed_at,
+                agency_id: r.agency_id,
+                user_name: `${r.first_name || ''} ${r.last_name || ''}`.trim() || null,
+            })),
+        });
+    } catch (err) {
+        if (/account_upgrade_requests/i.test(err.message)) {
+            return res.json({ items: [] });
+        }
+        res.status(500).json({ error: err.message });
+    }
+});
+
+/**
+ * Approve Agency upgrade request → create invited agency + link user as owner member (invited),
+ * return invite token for ops to share.
+ */
+router.post('/admin/upgrade-requests/:id/approve', verifyAdminRole, async (req, res) => {
+    try {
+        const { rows: reqs } = await pool.query(
+            `SELECT * FROM account_upgrade_requests WHERE id = $1 AND stage = 'agency'`,
+            [req.params.id],
+        );
+        const upgrade = reqs[0];
+        if (!upgrade) return res.status(404).json({ error: 'Upgrade request not found' });
+        if (upgrade.status === 'approved' && upgrade.agency_id) {
+            return res.json({
+                already_approved: true,
+                request_id: upgrade.id,
+                agency_id: upgrade.agency_id,
+            });
+        }
+        if (upgrade.status === 'rejected') {
+            return res.status(400).json({ error: 'Request was rejected' });
+        }
+
+        const email = upgrade.email || (await pool.query(
+            `SELECT email FROM users WHERE id = $1`,
+            [upgrade.user_id],
+        )).rows[0]?.email;
+        if (!email) return res.status(400).json({ error: 'No email on request or user' });
+
+        const crypto = require('crypto');
+        const inviteToken = crypto.randomBytes(24).toString('hex');
+        const inviteExpires = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+        const rate = req.body?.commission_rate != null ? Number(req.body.commission_rate) : 0.05;
+        const name = upgrade.company_name || email.split('@')[0];
+
+        // Reuse existing agency with same email if present
+        let agencyId = null;
+        const { rows: existingAg } = await pool.query(
+            `SELECT id, status FROM agencies WHERE LOWER(email) = LOWER($1) LIMIT 1`,
+            [email],
+        );
+        if (existingAg[0]) {
+            agencyId = existingAg[0].id;
+            await pool.query(
+                `UPDATE agencies
+                 SET status = CASE WHEN status = 'active' THEN status ELSE 'invited' END,
+                     invite_token = COALESCE(invite_token, $1),
+                     invite_expires_at = COALESCE(invite_expires_at, $2),
+                     phone = COALESCE(phone, $3),
+                     owner_user_id = COALESCE(owner_user_id, $4),
+                     updated_at = NOW()
+                 WHERE id = $5`,
+                [inviteToken, inviteExpires, upgrade.phone, upgrade.user_id, agencyId],
+            );
+        } else {
+            const { rows: created } = await pool.query(
+                `INSERT INTO agencies
+                    (name, email, password_hash, commission_rate, phone, onboarded_by, status,
+                     invite_token, invite_expires_at, owner_user_id)
+                 VALUES ($1, LOWER($2), NULL, $3, $4, $5, 'invited', $6, $7, $8)
+                 RETURNING id`,
+                [
+                    name,
+                    email,
+                    rate,
+                    upgrade.phone || null,
+                    'account-upgrade',
+                    inviteToken,
+                    inviteExpires,
+                    upgrade.user_id,
+                ],
+            );
+            agencyId = created[0].id;
+        }
+
+        await pool.query(
+            `INSERT INTO agency_members (user_id, agency_id, role, status)
+             VALUES ($1, $2, 'owner', 'invited')
+             ON CONFLICT (user_id, agency_id) DO UPDATE
+               SET status = CASE
+                 WHEN agency_members.status = 'active' THEN 'active'
+                 ELSE 'invited'
+               END,
+               updated_at = NOW()`,
+            [upgrade.user_id, agencyId],
+        );
+
+        await pool.query(
+            `UPDATE account_upgrade_requests
+             SET status = 'approved', agency_id = $1, reviewed_at = NOW(), updated_at = NOW()
+             WHERE id = $2`,
+            [agencyId, upgrade.id],
+        );
+
+        const { rows: tokRows } = await pool.query(
+            `SELECT invite_token FROM agencies WHERE id = $1`,
+            [agencyId],
+        );
+        const token = tokRows[0]?.invite_token || inviteToken;
+
+        res.json({
+            ok: true,
+            request_id: upgrade.id,
+            agency_id: agencyId,
+            invite_token: token,
+            message: 'Agency invite created. Share the accept-invite link with the agency.',
+        });
+    } catch (err) {
+        console.error('[UpgradeRequest Approve]', err.message);
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.post('/admin/upgrade-requests/:id/reject', verifyAdminRole, async (req, res) => {
+    try {
+        const { rows } = await pool.query(
+            `UPDATE account_upgrade_requests
+             SET status = 'rejected', reviewed_at = NOW(), updated_at = NOW(),
+                 notes = CASE
+                   WHEN $2::text IS NULL OR $2 = '' THEN notes
+                   ELSE COALESCE(notes || E'\n', '') || 'Rejected: ' || $2
+                 END
+             WHERE id = $1 AND stage = 'agency'
+             RETURNING id, status`,
+            [req.params.id, req.body?.reason || ''],
+        );
+        if (!rows[0]) return res.status(404).json({ error: 'Upgrade request not found' });
+        res.json({ ok: true, request: rows[0] });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
 /**
  * POST /admin/leads/:id/assign-agency
  * Body: { agency_id: string }
