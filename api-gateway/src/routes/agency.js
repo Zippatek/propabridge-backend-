@@ -1805,11 +1805,21 @@ router.post('/accept-invite', async (req, res) => {
         );
         const a = updated[0];
 
+        // Unified account: create/link buyer user + agency_members ownership
+        let linkedUserId = null;
+        try {
+            const accountCapabilities = require('../services/account-capabilities');
+            linkedUserId = await accountCapabilities.linkAgencyOnActivate(a.id, passwordHash);
+        } catch (linkErr) {
+            console.warn('[AcceptInvite] unified user link skipped:', linkErr.message);
+        }
+
         // Auto-login: create a session
         const { token: sessionToken } = await createSession(a.id, req.headers['user-agent']);
         res.json({
             ok: true,
             token: sessionToken,
+            linked_user_id: linkedUserId,
             agency: {
                 id: a.id,
                 name: a.name,

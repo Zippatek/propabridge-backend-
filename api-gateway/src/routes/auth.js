@@ -14,6 +14,7 @@ const { v4: uuidv4 } = require('uuid');
 const bcrypt = require('bcryptjs');
 const { sendEmail, hasEmailProvider } = require('../services/mail');
 const multer = require('multer');
+const accountCapabilities = require('../services/account-capabilities');
 
 const avatarUpload = multer({
     storage: multer.memoryStorage(),
@@ -88,6 +89,7 @@ router.post('/register', async (req, res) => {
 });
 
 // ─── POST /auth/login ────────────────────────────────────────────────────────
+// Unified: buyer password OR linked partner/agency password (same email).
 router.post('/login', async (req, res) => {
     try {
         const { email, password } = req.body;
@@ -96,36 +98,35 @@ router.post('/login', async (req, res) => {
             return res.status(400).json({ error: 'email and password are required' });
         }
 
-        const result = await pool.query(
-            `SELECT id, first_name, last_name, email, password_hash, role, kyc_status
-             FROM users WHERE email = $1 LIMIT 1`,
-            [email.toLowerCase()]
+        // Google-only users: give a clear hint before falling through to partner/agency
+        const { rows: googleOnly } = await pool.query(
+            `SELECT id, password_hash, oauth_provider FROM users WHERE email = $1 LIMIT 1`,
+            [String(email).toLowerCase().trim()],
         );
-
-        if (result.rows.length === 0) {
-            return res.status(401).json({ error: 'Invalid email or password' });
+        if (googleOnly[0] && !googleOnly[0].password_hash && googleOnly[0].oauth_provider === 'google') {
+            // Still allow partner/agency password fallback for same email
+            const auth = await accountCapabilities.authenticateUnified(email, password);
+            if (!auth) {
+                return res.status(401).json({ error: 'Please sign in with Google' });
+            }
+            return res.json({
+                success: true,
+                user: auth.user,
+                capabilities: auth.capabilities,
+                auth_source: auth.source,
+            });
         }
 
-        const user = result.rows[0];
-
-        if (!user.password_hash) {
-            return res.status(401).json({ error: 'Please sign in with Google' });
-        }
-
-        const valid = await bcrypt.compare(password, user.password_hash);
-        if (!valid) {
+        const auth = await accountCapabilities.authenticateUnified(email, password);
+        if (!auth) {
             return res.status(401).json({ error: 'Invalid email or password' });
         }
 
         res.json({
             success: true,
-            user: {
-                id: user.id,
-                name: `${user.first_name} ${user.last_name}`.trim(),
-                email: user.email,
-                role: user.role,
-                kyc_status: user.kyc_status,
-            },
+            user: auth.user,
+            capabilities: auth.capabilities,
+            auth_source: auth.source,
         });
     } catch (err) {
         console.error('[Auth Login]', err.message);
@@ -194,6 +195,12 @@ router.post('/google-sync', proxyRoute(async (req, res) => {
             user = result.rows[0];
         }
 
+        const capabilities = await accountCapabilities.resolveCapabilities({
+            id: user.id,
+            email: user.email,
+            phone: null,
+        });
+
         res.json({
             success: true,
             user: {
@@ -202,7 +209,8 @@ router.post('/google-sync', proxyRoute(async (req, res) => {
                 email: user.email,
                 role: user.role,
                 kyc_status: user.kyc_status,
-            }
+            },
+            capabilities,
         });
     } catch (err) {
         console.error('[Google Sync Error]', err.message);
@@ -210,7 +218,70 @@ router.post('/google-sync', proxyRoute(async (req, res) => {
     }
 }));
 
-// ─── GET /auth/profile ────────────────────────────────────────────────────────
+// ─── GET /auth/capabilities ── roles/workspaces for account switcher ─────────
+router.get('/capabilities', buyerRoute(async (req, res) => {
+    try {
+        const { rows } = await pool.query(
+            `SELECT id, email, phone, first_name, last_name, role, kyc_status
+             FROM users WHERE id = $1 LIMIT 1`,
+            [req.user.id],
+        );
+        if (!rows[0]) return res.status(404).json({ error: 'User not found' });
+        const capabilities = await accountCapabilities.resolveCapabilities(rows[0]);
+        res.json({
+            success: true,
+            user: accountCapabilities.publicUser(rows[0]),
+            capabilities,
+        });
+    } catch (err) {
+        console.error('[GET Capabilities]', err.message);
+        res.status(500).json({ error: 'Failed to resolve capabilities' });
+    }
+}));
+
+// ─── POST /auth/session/partner ── mint partner opaque token from user JWT ──
+router.post('/session/partner', buyerRoute(async (req, res) => {
+    try {
+        const minted = await accountCapabilities.mintPartnerSession(
+            req.user.id,
+            req.get('user-agent'),
+        );
+        if (!minted) {
+            return res.status(403).json({
+                error: 'No partner capability on this account. Apply at propabridge.com/partners or wait for admin approval.',
+            });
+        }
+        res.json({ success: true, ...minted });
+    } catch (err) {
+        console.error('[Session Partner]', err.message);
+        res.status(500).json({ error: 'Failed to open partner session' });
+    }
+}));
+
+// ─── POST /auth/session/agency ── mint agency opaque token from membership ──
+router.post('/session/agency', buyerRoute(async (req, res) => {
+    try {
+        const agencyId = req.body?.agency_id || req.body?.agencyId;
+        if (!agencyId) {
+            return res.status(400).json({ error: 'agency_id is required' });
+        }
+        const minted = await accountCapabilities.mintAgencySession(
+            req.user.id,
+            agencyId,
+            req.get('user-agent'),
+        );
+        if (!minted) {
+            return res.status(403).json({
+                error: 'No agency workspace membership for this account.',
+            });
+        }
+        res.json({ success: true, ...minted });
+    } catch (err) {
+        console.error('[Session Agency]', err.message);
+        res.status(500).json({ error: 'Failed to open agency session' });
+    }
+}));
+
 // ─── GET /auth/profile ── PRIVATE (proxy secret + buyer role) ───────────────
 router.get('/profile', buyerRoute(async (req, res) => {
     try {

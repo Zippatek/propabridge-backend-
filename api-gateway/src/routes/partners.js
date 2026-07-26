@@ -520,15 +520,27 @@ router.post('/admin/:id/approve', requirePartnerPortal, verifyAdmin, async (req,
                  password_hash = $1,
                  updated_at = NOW()
              WHERE id = $2
-             RETURNING id, code, name, phone, email, tier, status, notes, created_at, updated_at`,
+             RETURNING id, code, name, phone, email, tier, status, notes, created_at, updated_at, user_id`,
             [passwordHash, req.params.id],
         );
 
+        // Unified account: link to existing customer user with same email (if any)
+        let linkedUserId = rows[0].user_id || null;
+        try {
+            const accountCapabilities = require('../services/account-capabilities');
+            linkedUserId = await accountCapabilities.linkPartnerOnApprove(rows[0].id) || linkedUserId;
+        } catch (linkErr) {
+            console.warn('[partners] approve link-user skipped:', linkErr.message);
+        }
+
         res.json({
-            partner: rows[0],
+            partner: { ...rows[0], user_id: linkedUserId },
             temporary_password: plainPassword,
             referral_url: referralUrl(rows[0].code),
-            message: 'Partner approved. Share temp password via WhatsApp securely.',
+            linked_user_id: linkedUserId,
+            message: linkedUserId
+                ? 'Partner approved and linked to existing Propabridge account (same email). They can Sign in once and switch to Partner.'
+                : 'Partner approved. Share temp password via WhatsApp securely — first Sign in at /login creates their unified account.',
         });
     } catch (err) {
         console.error('[partners] approve', err.message);

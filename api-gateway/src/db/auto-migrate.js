@@ -1275,6 +1275,51 @@ async function ensureLocationIntelColumn() {
     }
 }
 
+/** Unified account: partners.user_id + agency_members (migration 055). */
+async function ensureUnifiedAccountLinks() {
+    const client = await pool.connect();
+    try {
+        await client.query(`
+            ALTER TABLE IF EXISTS partners
+                ADD COLUMN IF NOT EXISTS user_id UUID REFERENCES users(id) ON DELETE SET NULL;
+        `);
+        await client.query(`
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_partners_user_id
+                ON partners (user_id) WHERE user_id IS NOT NULL;
+        `).catch(() => {});
+        await client.query(`
+            ALTER TABLE IF EXISTS agencies
+                ADD COLUMN IF NOT EXISTS owner_user_id UUID REFERENCES users(id) ON DELETE SET NULL;
+        `);
+        await client.query(`
+            CREATE TABLE IF NOT EXISTS agency_members (
+                id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                user_id     UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                agency_id   UUID NOT NULL REFERENCES agencies(id) ON DELETE CASCADE,
+                role        TEXT NOT NULL DEFAULT 'owner'
+                                CHECK (role IN ('owner', 'agent', 'viewer')),
+                status      TEXT NOT NULL DEFAULT 'active'
+                                CHECK (status IN ('active', 'invited', 'revoked')),
+                created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                UNIQUE (user_id, agency_id)
+            );
+        `);
+        await client.query(`
+            CREATE INDEX IF NOT EXISTS idx_agency_members_user
+                ON agency_members (user_id) WHERE status = 'active';
+        `).catch(() => {});
+        await client.query(`
+            CREATE INDEX IF NOT EXISTS idx_agency_members_agency
+                ON agency_members (agency_id) WHERE status = 'active';
+        `).catch(() => {});
+    } catch (e) {
+        console.error('[Startup] unified account links safeguard skipped (non-fatal):', e.message);
+    } finally {
+        client.release();
+    }
+}
+
 module.exports = {
     runStartupMigrations,
     ensurePropertyTypeTaxonomy,
@@ -1298,5 +1343,6 @@ module.exports = {
     ensureIntakeOutreachInfra,
     ensurePartnerDemandOs,
     ensureLocationIntelColumn,
+    ensureUnifiedAccountLinks,
     healAppointmentLeadPhones,
 };
