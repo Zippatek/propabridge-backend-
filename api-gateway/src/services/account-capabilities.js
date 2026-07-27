@@ -91,8 +91,39 @@ async function linkPartnerByContact(userId, email, phone) {
 }
 
 /**
+ * Derive a free agency username from the company name (accept-invite style).
+ * Used when unified login activates a legacy invited agency that never set one.
+ */
+async function ensureAgencyUsername(agencyId, name, existingUsername) {
+    if (existingUsername && /^[a-z0-9][a-z0-9-_]{2,29}$/.test(String(existingUsername).toLowerCase())) {
+        return String(existingUsername).toLowerCase();
+    }
+    let base = String(name || 'agency')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 24);
+    if (base.length < 3) base = `ag-${base || 'ency'}`.slice(0, 24);
+
+    for (let i = 0; i < 20; i += 1) {
+        const candidate = i === 0 ? base : `${base.slice(0, 22)}${i + 1}`.slice(0, 30);
+        const { rows } = await pool.query(
+            `SELECT 1 FROM agencies
+             WHERE LOWER(username) = LOWER($1) AND id <> $2
+             LIMIT 1`,
+            [candidate, agencyId],
+        );
+        if (!rows[0]) return candidate;
+    }
+    return `ag-${String(agencyId).replace(/-/g, '').slice(0, 12)}`;
+}
+
+/**
  * Ensure agency_members rows for agencies whose login email matches the user.
  * Role = owner (agency row historically IS the login account).
+ *
+ * Also activates legacy `invited` agencies on email match — unified Sign in
+ * already proves inbox ownership, so accept-invite must not block the switcher.
  */
 async function linkAgenciesByEmail(userId, email) {
     const emailLower = email ? String(email).toLowerCase().trim() : null;
@@ -101,11 +132,32 @@ async function linkAgenciesByEmail(userId, email) {
     const { rows: agencies } = await pool.query(
         `SELECT id, name, username, email, status, commission_rate
          FROM agencies
-         WHERE LOWER(email) = $1 AND status = 'active'`,
+         WHERE LOWER(email) = $1 AND status IN ('active', 'invited')`,
         [emailLower],
     );
 
     for (const a of agencies) {
+        if (a.status === 'invited') {
+            const username = await ensureAgencyUsername(a.id, a.name, a.username);
+            await pool.query(
+                `UPDATE agencies
+                 SET status = 'active',
+                     username = COALESCE(username, $1),
+                     owner_user_id = COALESCE(owner_user_id, $2),
+                     invite_token = NULL,
+                     invite_expires_at = NULL,
+                     updated_at = NOW()
+                 WHERE id = $3 AND status = 'invited'`,
+                [username, userId, a.id],
+            );
+        } else {
+            await pool.query(
+                `UPDATE agencies SET owner_user_id = COALESCE(owner_user_id, $1), updated_at = NOW()
+                 WHERE id = $2`,
+                [userId, a.id],
+            );
+        }
+
         await pool.query(
             `INSERT INTO agency_members (user_id, agency_id, role, status)
              VALUES ($1, $2, 'owner', 'active')
@@ -113,12 +165,18 @@ async function linkAgenciesByEmail(userId, email) {
                SET status = 'active', updated_at = NOW()`,
             [userId, a.id],
         );
-        await pool.query(
-            `UPDATE agencies SET owner_user_id = COALESCE(owner_user_id, $1), updated_at = NOW()
-             WHERE id = $2`,
-            [userId, a.id],
-        );
     }
+
+    // Also reclaim active agencies already owned by this user (email drift)
+    await pool.query(
+        `INSERT INTO agency_members (user_id, agency_id, role, status)
+         SELECT $1, a.id, 'owner', 'active'
+         FROM agencies a
+         WHERE a.owner_user_id = $1 AND a.status = 'active'
+         ON CONFLICT (user_id, agency_id) DO UPDATE
+           SET status = 'active', updated_at = NOW()`,
+        [userId],
+    ).catch(() => {});
 
     const { rows: members } = await pool.query(
         `SELECT m.agency_id AS id, m.role, a.name, a.username, a.email, a.status,

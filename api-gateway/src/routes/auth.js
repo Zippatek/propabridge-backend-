@@ -195,20 +195,23 @@ router.post('/google-sync', proxyRoute(async (req, res) => {
             user = result.rows[0];
         }
 
-        const capabilities = await accountCapabilities.resolveCapabilities({
-            id: user.id,
-            email: user.email,
-            phone: null,
-        });
+        // Re-read phone so partner/agency contact linking can run on Google login
+        const { rows: full } = await pool.query(
+            `SELECT id, email, phone, first_name, last_name, role, kyc_status
+             FROM users WHERE id = $1 LIMIT 1`,
+            [user.id],
+        );
+        const userRow = full[0] || user;
+        const capabilities = await accountCapabilities.resolveCapabilities(userRow);
 
         res.json({
             success: true,
             user: {
-                id: user.id,
-                name: `${user.first_name || ''} ${user.last_name || ''}`.trim() || 'User',
-                email: user.email,
-                role: user.role,
-                kyc_status: user.kyc_status,
+                id: userRow.id,
+                name: `${userRow.first_name || ''} ${userRow.last_name || ''}`.trim() || 'User',
+                email: userRow.email,
+                role: userRow.role,
+                kyc_status: userRow.kyc_status,
             },
             capabilities,
         });

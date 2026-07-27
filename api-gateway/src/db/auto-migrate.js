@@ -1390,7 +1390,7 @@ async function ensureUnifiedAccountLinks() {
               );
         `).catch((e) => console.warn('[Startup] partner user_id backfill:', e.message));
 
-        // Legacy backfill: agency owners by matching login email
+        // Legacy backfill: agency owners by matching login email (active)
         await client.query(`
             INSERT INTO agency_members (user_id, agency_id, role, status)
             SELECT u.id, a.id, 'owner', 'active'
@@ -1401,6 +1401,36 @@ async function ensureUnifiedAccountLinks() {
             ON CONFLICT (user_id, agency_id) DO UPDATE
               SET status = 'active', updated_at = NOW();
         `).catch((e) => console.warn('[Startup] agency_members backfill:', e.message));
+
+        // Unified Sign in proves email ownership — activate stuck invited agencies
+        // that already have a matching buyer user (accept-invite never completed).
+        await client.query(`
+            UPDATE agencies a
+            SET status = 'active',
+                owner_user_id = COALESCE(a.owner_user_id, u.id),
+                username = COALESCE(
+                    a.username,
+                    LEFT(REGEXP_REPLACE(LOWER(TRIM(a.name)), '[^a-z0-9]+', '-', 'g'), 24)
+                ),
+                invite_token = NULL,
+                invite_expires_at = NULL,
+                updated_at = NOW()
+            FROM users u
+            WHERE a.status = 'invited'
+              AND a.email IS NOT NULL
+              AND LOWER(a.email) = LOWER(u.email);
+        `).catch((e) => console.warn('[Startup] invited agency activate:', e.message));
+
+        await client.query(`
+            INSERT INTO agency_members (user_id, agency_id, role, status)
+            SELECT u.id, a.id, 'owner', 'active'
+            FROM agencies a
+            JOIN users u ON LOWER(u.email) = LOWER(a.email)
+            WHERE a.status = 'active'
+              AND a.email IS NOT NULL
+            ON CONFLICT (user_id, agency_id) DO UPDATE
+              SET status = 'active', updated_at = NOW();
+        `).catch((e) => console.warn('[Startup] agency_members post-activate backfill:', e.message));
 
         await client.query(`
             UPDATE agencies a
