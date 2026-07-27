@@ -40,7 +40,7 @@ steps:
       - '--image=${_AR_HOSTNAME}/${_AR_PROJECT_ID}/${_AR_REPOSITORY}/${REPO_NAME}/${_SERVICE_NAME}:${COMMIT_SHA}'
       - '--labels=managed-by=gcp-cloud-build-deploy-cloud-run,commit-sha=${COMMIT_SHA},gcb-build-id=${BUILD_ID},gcb-trigger-id=${_TRIGGER_ID}'
       - '--region=${_DEPLOY_REGION}'
-      - '--update-secrets=TWILIO_AUTH_TOKEN=TWILIO_AUTH_TOKEN:latest,PAYSTACK_SECRET_KEY=PAYSTACK_SECRET_KEY:latest,PAYSTACK_PUBLIC_KEY=PAYSTACK_PUBLIC_KEY:latest'
+      - '--update-secrets=TWILIO_AUTH_TOKEN=TWILIO_AUTH_TOKEN:latest,PAYSTACK_SECRET_KEY=PAYSTACK_SECRET_KEY:latest,PAYSTACK_PUBLIC_KEY=PAYSTACK_PUBLIC_KEY:latest,JWT_SECRET=JWT_SECRET:latest,PROXY_SECRET=PROXY_SECRET:latest'
       - '--remove-env-vars=TWILIO_AUTH_TOKEN,PAYSTACK_SECRET_KEY,PAYSTACK_PUBLIC_KEY'
       - '--update-env-vars=^|^OPS_ALERT_PHONES=+2348056419040,+2349023614625|OPS_TWILIO_WHATSAPP_FROM=whatsapp:+447465255172|ADMIN_PHONE=+2348056419040'
       - '--quiet'
