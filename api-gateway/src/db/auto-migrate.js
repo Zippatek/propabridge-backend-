@@ -1276,6 +1276,40 @@ async function ensureLocationIntelColumn() {
 }
 
 /** Unified account: partners.user_id + agency_members (migration 055). */
+/**
+ * Ensure users.status exists (active | unsubscribed).
+ * schema.sql defines it, but older prod DBs never received the column —
+ * GET /auth/profile selects it and 500s without this safeguard.
+ */
+async function ensureUsersStatusColumn() {
+    const client = await pool.connect();
+    try {
+        await client.query(`
+            ALTER TABLE IF EXISTS users
+                ADD COLUMN IF NOT EXISTS status VARCHAR DEFAULT 'active';
+        `);
+        await client.query(`
+            DO $$
+            BEGIN
+              IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint WHERE conname = 'users_status_check'
+              ) THEN
+                ALTER TABLE users
+                  ADD CONSTRAINT users_status_check
+                  CHECK (status IN ('active', 'unsubscribed'));
+              END IF;
+            END $$;
+        `).catch(() => {});
+        await client.query(`
+            UPDATE users SET status = 'active' WHERE status IS NULL;
+        `).catch(() => {});
+    } catch (e) {
+        console.error('[Startup] users.status safeguard skipped (non-fatal):', e.message);
+    } finally {
+        client.release();
+    }
+}
+
 async function ensureUnifiedAccountLinks() {
     const client = await pool.connect();
     try {
@@ -1407,6 +1441,7 @@ module.exports = {
     ensureIntakeOutreachInfra,
     ensurePartnerDemandOs,
     ensureLocationIntelColumn,
+    ensureUsersStatusColumn,
     ensureUnifiedAccountLinks,
     healAppointmentLeadPhones,
 };
