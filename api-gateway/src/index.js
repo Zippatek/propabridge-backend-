@@ -2,6 +2,7 @@ const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
+const crypto = require('crypto');
 const xss = require('xss-clean');
 const hpp = require('hpp');
 require('dotenv').config();
@@ -56,15 +57,92 @@ app.use((req, res, next) => {
   next();
 });
 
-// Rate Limiting — skip health + public partner attribution so Cloud Run
-// SSR (shared egress IPs) cannot silently drop /r/{code} click events.
-const limiter = rateLimit({
-  windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 100, // limit each IP to 100 requests per windowMs
+// Rate Limiting
+//
+// Cloud Run dashboard SSR / Route Handlers share one egress IP. Keying every
+// request by IP (old: 100/15min) tanks ALL admin + customer proxy traffic at
+// once (Partners, Verifications, Inquiries, Settings profile/KYC, notifications).
+//
+// Authenticated traffic (valid x-admin-token or x-proxy-secret) is keyed by
+// identity with a much higher ceiling. Public anonymous traffic stays IP-keyed.
+const ADMIN_RATE_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
+const PROXY_RATE_SECRET = process.env.PROXY_SECRET || '';
+
+function safeEqualStr(a, b) {
+  if (!a || !b) return false;
+  const ab = Buffer.from(String(a));
+  const bb = Buffer.from(String(b));
+  if (ab.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ab, bb);
+}
+
+/** Best-effort JWT sub peek for rate-limit keying only (not auth). */
+function peekBearerSub(authHeader) {
+  if (!authHeader || typeof authHeader !== 'string') return null;
+  const m = /^Bearer\s+(\S+)/i.exec(authHeader);
+  if (!m) return null;
+  try {
+    const parts = m[1].split('.');
+    if (parts.length < 2) return null;
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+    return payload.sub || payload.id || payload.userId || null;
+  } catch {
+    return null;
+  }
+}
+
+function isTrustedDashboardRequest(req) {
+  if (safeEqualStr(req.headers['x-admin-token'], ADMIN_RATE_TOKEN)) return true;
+  if (PROXY_RATE_SECRET && safeEqualStr(req.headers['x-proxy-secret'], PROXY_RATE_SECRET)) {
+    return true;
+  }
+  return false;
+}
+
+function hashToken(value) {
+  return crypto.createHash('sha256').update(String(value)).digest('hex').slice(0, 24);
+}
+
+function trustedRateKey(req) {
+  if (safeEqualStr(req.headers['x-admin-token'], ADMIN_RATE_TOKEN)) {
+    return 'trusted:admin';
+  }
+  const sub = peekBearerSub(req.headers.authorization);
+  if (sub) return `trusted:user:${String(sub)}`;
+  // Portal sessions proxied from the dashboard (agency / partner cookies).
+  const agencyTok = req.headers['x-agency-token'];
+  if (agencyTok) return `trusted:agency:${hashToken(agencyTok)}`;
+  const partnerTok = req.headers['x-partner-token'];
+  if (partnerTok) return `trusted:partner:${hashToken(partnerTok)}`;
+  return 'trusted:proxy';
+}
+
+const publicLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 200, // anonymous / unauthenticated callers — still IP-keyed
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many requests, please try again later.' },
   validate: { xForwardedForHeader: false, trustProxy: false },
+  keyGenerator: (req) => req.ip || 'anonymous',
 });
+
+const trustedLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  // Dashboard admin shell + notification poll + page loads easily exceed
+  // hundreds of gateway calls per founder session. Identity-keyed, not IP.
+  max: Number(process.env.TRUSTED_RATE_LIMIT_MAX || 5000),
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many requests, please try again later.' },
+  validate: { xForwardedForHeader: false, trustProxy: false },
+  keyGenerator: (req) => trustedRateKey(req),
+});
+
 app.use((req, res, next) => {
   const p = req.path || '';
+  // Skip health + public partner attribution so Cloud Run SSR (shared egress)
+  // cannot silently drop /r/{code} click events.
   if (
     p === '/health' ||
     p.startsWith('/health/') ||
@@ -72,7 +150,10 @@ app.use((req, res, next) => {
   ) {
     return next();
   }
-  return limiter(req, res, next);
+  if (isTrustedDashboardRequest(req)) {
+    return trustedLimiter(req, res, next);
+  }
+  return publicLimiter(req, res, next);
 });
 
 // Healthcheck endpoint (Bypasses logging)
