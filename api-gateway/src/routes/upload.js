@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 const multer = require('multer');
 const { v4: uuidv4 } = require('uuid');
-const { storage } = require('../config/firebase');
+const { Storage } = require('@google-cloud/storage');
 const { verifyFirebaseToken } = require('../middleware/auth');
 
 // Multer configured to store files in memory
@@ -13,41 +13,64 @@ const upload = multer({
     }
 });
 
-// Route: POST /upload
-// Description: Uploads a document to Firebase Cloud Storage and returns a public/signed URL.
+// Prefer the same GCS credentials path as listing/avatar uploads.
+// Firebase Admin storage is often unavailable in Cloud Run (health: firebase DISCONNECTED).
+const storageConfig = {
+    projectId: process.env.FIREBASE_PROJECT_ID,
+    credentials: {
+        client_email: process.env.FIREBASE_CLIENT_EMAIL,
+        private_key: process.env.FIREBASE_PRIVATE_KEY?.replace(/\\n/g, '\n'),
+    },
+};
+
+const gcs =
+    storageConfig.projectId && storageConfig.credentials.client_email
+        ? new Storage(storageConfig)
+        : new Storage();
+
+const bucketName = process.env.GCS_BUCKET || 'propabridge-listings-us';
+
+/**
+ * POST /upload
+ * Uploads a KYC / identity document to GCS (private) and returns a signed URL.
+ * Auth: Bearer JWT (dashboard proxy) or Firebase id-token (legacy).
+ */
 router.post('/', verifyFirebaseToken, upload.single('file'), async (req, res) => {
     try {
         if (!req.file) {
             return res.status(400).json({ success: false, message: 'No file uploaded.' });
         }
 
-        const bucket = storage.bucket();
-        const { uid } = req.user;
-        const originalName = req.file.originalname;
-        const extension = originalName.split('.').pop();
-        const fileName = `uploads/${uid}/${uuidv4()}.${extension}`;
+        const uid = req.user?.uid || req.user?.id;
+        if (!uid) {
+            return res.status(401).json({ success: false, message: 'Unauthorized' });
+        }
 
-        const file = bucket.file(fileName);
+        const originalName = req.file.originalname || 'document';
+        const extension = (originalName.split('.').pop() || 'bin').toLowerCase().replace(/[^a-z0-9]/g, '') || 'bin';
+        const fileName = `kyc/${uid}/${uuidv4()}.${extension}`;
+        const file = gcs.bucket(bucketName).file(fileName);
 
-        // Upload the file buffer to Cloud Storage
         await file.save(req.file.buffer, {
             metadata: {
-                contentType: req.file.mimetype,
+                contentType: req.file.mimetype || 'application/octet-stream',
+                cacheControl: 'private, max-age=0',
             },
-            public: false // Keeping private by default, we'll generate a signed URL
+            resumable: false,
+            public: false,
         });
 
-        // Generate a signed URL that expires in 7 days
+        // Signed URL for admin review / user confirmation (7 days).
         const [signedUrl] = await file.getSignedUrl({
             action: 'read',
-            expires: Date.now() + 7 * 24 * 60 * 60 * 1000 // 7 days into the future
+            expires: Date.now() + 7 * 24 * 60 * 60 * 1000,
         });
 
         res.status(200).json({
             success: true,
             message: 'File uploaded successfully',
             document_url: signedUrl,
-            file_path: fileName
+            file_path: fileName,
         });
     } catch (error) {
         console.error('File Upload Error:', error.message);
