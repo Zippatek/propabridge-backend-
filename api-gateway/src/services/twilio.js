@@ -84,7 +84,9 @@ function getClient() {
 // ─── Format Nigerian phone numbers ───────────────────────────────────────────
 function formatNigerianPhone(phone) {
     if (!phone) return null;
-    let clean = phone.replace(/[\s\-\(\)]/g, '');
+    // Strip WhatsApp channel prefix before digit normalization
+    // (e.g. "whatsapp:+234801…") — otherwise we produce "+234whatsapp:+234…".
+    let clean = String(phone).replace(/^whatsapp:/i, '').replace(/[\s\-\(\)]/g, '');
     if (clean.startsWith('0') && clean.length === 11) return '+234' + clean.slice(1);
     if (clean.startsWith('234') && !clean.startsWith('+')) return '+' + clean;
     if (clean.startsWith('+')) return clean;

@@ -759,6 +759,27 @@ async function notifySellerWhatsApp({
             metadata: { captureUrl, notifyKind: kind },
         });
 
+        // Persist into Propa conversation history so the AI sees the capture link.
+        let transcript = null;
+        try {
+            const { recordOpsOutboundInAdkSession } = require('./adkBridge');
+            transcript = await recordOpsOutboundInAdkSession({
+                phone: formatted,
+                message,
+                kind: outreach.mapNotifyKind(kind),
+                captureUrl,
+                captureToken: token,
+                pendingListingId: resolvedPendingId,
+                listingId: session.listingId,
+                metadata: { notifyKind: kind, messageId: sid },
+            });
+        } catch (transcriptErr) {
+            console.warn(
+                '[authenticatedCaptures] ADK transcript persist failed:',
+                transcriptErr.message || transcriptErr,
+            );
+        }
+
         return {
             ok: true,
             mock: Boolean(isMock),
@@ -767,6 +788,7 @@ async function notifySellerWhatsApp({
             phone: formatted,
             listingId: session.listingId,
             kind,
+            transcript,
             warning: isMock
                 ? 'WhatsApp mock mode — capture link ready; message was not sent.'
                 : null,

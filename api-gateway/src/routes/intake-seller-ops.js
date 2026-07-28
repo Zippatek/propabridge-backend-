@@ -6,9 +6,12 @@
 const express = require('express');
 const router = express.Router();
 const ops = require('../services/intakeSellerOps');
+const { pool } = require('../config/database');
+const { formatNigerianPhone } = require('../services/twilio');
 
 const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
 const CRON_SECRET = process.env.CRON_SECRET || process.env.ADK_INTERNAL_SECRET || '';
+const ADK_SECRET = process.env.ADK_INTERNAL_SECRET || process.env.CRON_SECRET || 'propa_cron_secret_v1';
 
 function verifyAdmin(req, res, next) {
     const tok = req.headers['x-admin-token'];
@@ -23,12 +26,18 @@ function verifyAdminOrCron(req, res, next) {
     res.status(403).json({ error: 'Forbidden' });
 }
 
+function verifyAdminOrAdk(req, res, next) {
+    const tok = req.headers['x-admin-token'] || req.headers['x-adk-secret'];
+    if (tok && (tok === ADMIN_TOKEN || tok === ADK_SECRET)) return next();
+    res.status(403).json({ error: 'Forbidden' });
+}
+
 function errStatus(err, fallback = 500) {
     return err && err.status ? err.status : fallback;
 }
 
 /** POST /admin/intake/request-capture  { pendingId, publicBaseUrl?, forceNew? } */
-router.post('/request-capture', verifyAdmin, async (req, res) => {
+router.post('/request-capture', verifyAdminOrAdk, async (req, res) => {
     try {
         const { pendingId, publicBaseUrl, forceNew } = req.body || {};
         if (!pendingId) return res.status(400).json({ error: 'pendingId required' });
@@ -41,6 +50,94 @@ router.post('/request-capture', verifyAdmin, async (req, res) => {
         res.json(result);
     } catch (err) {
         res.status(errStatus(err)).json({ error: err.message });
+    }
+});
+
+/**
+ * POST /admin/intake/seller-verify-link
+ * ADK/Propa: resolve recent intake for phone (+ optional pendingId) and return/create capture URL.
+ * Body: { phone?, pendingId?, publicBaseUrl?, sendWhatsApp? }
+ */
+router.post('/seller-verify-link', verifyAdminOrAdk, async (req, res) => {
+    try {
+        const { phone, pendingId, publicBaseUrl, sendWhatsApp } = req.body || {};
+        let pending = null;
+        if (pendingId) {
+            pending = await ops.getPending(pendingId);
+        }
+        if (!pending && phone) {
+            const variants = ops.phoneVariants(phone);
+            const formatted = formatNigerianPhone(String(phone).replace(/^whatsapp:/i, '')) || String(phone);
+            const all = [...new Set([...variants, formatted, String(phone)].filter(Boolean))];
+            const { rows } = await pool.query(
+                `SELECT * FROM pending_listings
+                 WHERE submitter_phone = ANY($1::text[])
+                   AND status IN ('pending', 'approved')
+                 ORDER BY created_at DESC
+                 LIMIT 1`,
+                [all],
+            );
+            pending = rows[0] || null;
+        }
+        if (!pending) {
+            return res.status(404).json({
+                ok: false,
+                error: 'No recent listing submission found for this seller',
+            });
+        }
+
+        // Prefer an existing open capture session for the enqueued listing.
+        let existingUrl = null;
+        let existingToken = null;
+        if (pending.enqueued_listing_id) {
+            try {
+                const captures = require('../services/authenticatedCaptures');
+                const { rows: sess } = await pool.query(
+                    `SELECT token, status FROM authenticated_captures
+                     WHERE listing_id::text = $1
+                       AND status IN ('pending', 'in_progress')
+                     ORDER BY created_at DESC
+                     LIMIT 1`,
+                    [String(pending.enqueued_listing_id)],
+                );
+                if (sess[0]?.token) {
+                    existingToken = sess[0].token;
+                    existingUrl = captures.publicCaptureUrl(sess[0].token, publicBaseUrl);
+                }
+            } catch {
+                /* table/name may differ — fall through to requestCapture */
+            }
+        }
+
+        if (existingUrl) {
+            return res.json({
+                ok: true,
+                pendingId: String(pending.id),
+                listingId: pending.enqueued_listing_id || null,
+                captureUrl: existingUrl,
+                token: existingToken,
+                reused: true,
+                whatsapp: null,
+            });
+        }
+
+        const result = await ops.requestCapture({
+            pendingId: String(pending.id),
+            publicBaseUrl,
+            promoteAgency: true,
+            skipWhatsApp: sendWhatsApp === false,
+        });
+        res.json({
+            ok: true,
+            pendingId: String(pending.id),
+            listingId: result.listingId,
+            captureUrl: result.capture?.captureUrl || null,
+            token: result.capture?.token || null,
+            reused: !!result.capture?.reused,
+            whatsapp: result.whatsapp || null,
+        });
+    } catch (err) {
+        res.status(errStatus(err)).json({ ok: false, error: err.message });
     }
 });
 

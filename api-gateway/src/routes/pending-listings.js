@@ -199,7 +199,9 @@ router.patch('/:id', requireAdmin, async (req, res) => {
             try {
                 const title = `${pending.bedrooms ? pending.bedrooms + ' Bed ' : ''}${pending.property_type || 'Property'} for ${pending.intent === 'sell' ? 'Sale' : 'Rent'}`;
                 const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-') + '-' + Date.now().toString(36);
-                const coverImage = Array.isArray(pending.photos) && pending.photos.length > 0 ? pending.photos[0] : null;
+                const ops = require('../services/intakeSellerOps');
+                const normalizedPhotos = await ops.normalizeIntakePhotos(pending.photos);
+                const coverImage = normalizedPhotos[0] || null;
 
                 let titleTypeStr = (pending.title_type || '').toLowerCase();
                 let normalizedTitle = null;
@@ -247,15 +249,31 @@ router.patch('/:id', requireAdmin, async (req, res) => {
                 
                 if (propRows.length > 0) {
                     createdPropertyId = propRows[0].id;
-                    if (Array.isArray(pending.photos) && pending.photos.length > 0) {
-                        for (let i = 0; i < pending.photos.length; i++) {
-                            const photoUrl = pending.photos[i];
+                    await pool.query(
+                        `UPDATE pending_listings
+                         SET enqueued_listing_id = $2, updated_at = NOW()
+                         WHERE id::text = $1 AND enqueued_listing_id IS NULL`,
+                        [String(pending.id), String(createdPropertyId)],
+                    );
+                    for (let i = 0; i < normalizedPhotos.length; i++) {
+                        try {
                             await pool.query(
                                 `INSERT INTO property_media (property_id, url, position, type, created_at)
                                  VALUES ($1, $2, $3, 'image', NOW())`,
-                                [createdPropertyId, photoUrl, i]
+                                [createdPropertyId, normalizedPhotos[i], i]
                             );
+                        } catch (mediaErr) {
+                            console.error('[pending-listings] property_media insert failed:', mediaErr.message);
                         }
+                    }
+                    // Agency promote / link when phone volume or agency submitter type warrants it
+                    try {
+                        await ops.maybePromoteAgency(
+                            { ...pending, enqueued_listing_id: String(createdPropertyId) },
+                            req.body?.publicBaseUrl,
+                        );
+                    } catch (agencyErr) {
+                        console.warn('[pending-listings] agency promote failed:', agencyErr.message);
                     }
                 }
             } catch (insertErr) {

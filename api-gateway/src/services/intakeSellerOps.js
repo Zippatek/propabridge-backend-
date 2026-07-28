@@ -15,6 +15,8 @@ const { acquireWhatsAppSlot } = require('./waRateLimit');
 const { buildAgencyInviteMessage, buildMissingInfoMessage, buildPriceSuggestionMessage } = require('./sellerWhatsAppCopy');
 const { resolvePublicBase } = require('./fieldJobs');
 const { normalizePropertyType } = require('../utils/normalizePropertyType');
+const { normalizeImage } = require('./media/normalizeImage');
+const { toPublicMediaUrl, isCanonicalMediaUrl } = require('./media/publicMediaUrl');
 const {
     evaluateAskingPrice,
     formatNairaCompact,
@@ -24,15 +26,49 @@ const {
 const outreach = require('./intakeOutreach');
 
 const AGENCY_THRESHOLD = Number(process.env.INTAKE_AGENCY_THRESHOLD || 3);
+const AGENCY_SUBMITTER_TYPES = new Set(['agent', 'esv', 'corporate']);
 
 function phoneVariants(raw) {
-    const formatted = formatNigerianPhone(raw) || String(raw || '').trim();
+    const stripped = String(raw || '').replace(/^whatsapp:/i, '').trim();
+    const formatted = formatNigerianPhone(stripped) || stripped;
     if (!formatted) return [];
     const digits = formatted.replace(/\D/g, '');
     const local = digits.startsWith('234') && digits.length >= 13 ? `0${digits.slice(3)}` : digits;
     const e164 = digits.startsWith('234') ? `+${digits}` : formatted.startsWith('+') ? formatted : `+${digits}`;
-    const set = new Set([formatted, digits, local, e164, `+${digits}`].filter(Boolean));
+    const set = new Set(
+        [formatted, digits, local, e164, `+${digits}`, `whatsapp:${e164}`, stripped].filter(Boolean),
+    );
     return [...set];
+}
+
+/**
+ * Mirror intake photo URLs (often Twilio) into GCS/CDN so property_media CHECK accepts them.
+ */
+async function normalizeIntakePhotos(photos) {
+    const list = Array.isArray(photos) ? photos : [];
+    const out = [];
+    for (const raw of list.slice(0, 12)) {
+        if (!raw || typeof raw !== 'string' || !/^https?:\/\//i.test(raw)) continue;
+        try {
+            const existing = toPublicMediaUrl(raw);
+            if (existing && isCanonicalMediaUrl(existing)) {
+                out.push(existing);
+                continue;
+            }
+            const normalized = await normalizeImage(raw);
+            const pub = normalized ? toPublicMediaUrl(normalized) || normalized : null;
+            if (pub && isCanonicalMediaUrl(pub)) {
+                out.push(pub);
+            } else if (pub) {
+                console.warn('[intakeSellerOps] normalize returned non-canonical URL, skipping:', String(pub).slice(0, 80));
+            } else {
+                console.warn('[intakeSellerOps] normalizeImage returned null for:', raw.slice(0, 120));
+            }
+        } catch (err) {
+            console.error('[intakeSellerOps] photo normalize failed:', err.message || err);
+        }
+    }
+    return out;
 }
 
 async function getPending(pendingId) {
@@ -44,10 +80,12 @@ async function getPending(pendingId) {
 
 /**
  * Count pending/approved intake rows + properties already on an agency with this phone.
+ * Also counts orphan enqueued properties (agency_id NULL) linked via pending rows —
+ * those used to be invisible and blocked the ≥3 agency promote path.
  */
 async function countSellerVolume(phone) {
     const variants = phoneVariants(phone);
-    if (!variants.length) return { pendingOrApproved: 0, properties: 0, total: 0 };
+    if (!variants.length) return { pendingOrApproved: 0, properties: 0, orphans: 0, total: 0 };
 
     const { rows: pendingRows } = await pool.query(
         `SELECT COUNT(*)::int AS c FROM pending_listings
@@ -66,10 +104,22 @@ async function countSellerVolume(phone) {
     );
     const properties = propRows[0]?.c || 0;
 
+    const { rows: orphanRows } = await pool.query(
+        `SELECT COUNT(DISTINCT p.id)::int AS c
+         FROM properties p
+         JOIN pending_listings pl ON pl.enqueued_listing_id IS NOT NULL
+           AND pl.enqueued_listing_id = p.id::text
+         WHERE pl.submitter_phone = ANY($1::text[])
+           AND p.agency_id IS NULL`,
+        [variants],
+    );
+    const orphans = orphanRows[0]?.c || 0;
+
     return {
         pendingOrApproved,
         properties,
-        total: Math.max(pendingOrApproved, properties),
+        orphans,
+        total: Math.max(pendingOrApproved, properties + orphans),
     };
 }
 
@@ -244,6 +294,12 @@ async function attachPendingListingsToAgency(agencyId, phoneVariants) {
  */
 async function enqueuePendingForCapture(pending, { agencyId = null } = {}) {
     if (pending.enqueued_listing_id) {
+        // Still try to heal missing media if intake photos exist and listing has none.
+        try {
+            await syncIntakePhotosOntoListing(String(pending.enqueued_listing_id), pending.photos);
+        } catch (err) {
+            console.warn('[intakeSellerOps] media heal on reuse failed:', err.message || err);
+        }
         return { listingId: String(pending.enqueued_listing_id), reused: true };
     }
 
@@ -253,6 +309,10 @@ async function enqueuePendingForCapture(pending, { agencyId = null } = {}) {
     const description =
         pending.description || `WhatsApp intake ${pending.id} (capture requested)`;
     const propertyType = normalizePropertyType(pending.property_type);
+
+    // Twilio Media URLs must be mirrored to GCS before property_media insert (CHECK constraint).
+    const normalizedPhotos = await normalizeIntakePhotos(pending.photos);
+    const coverImage = normalizedPhotos[0] || null;
 
     const { rows } = await pool.query(
         `INSERT INTO properties (
@@ -276,7 +336,7 @@ async function enqueuePendingForCapture(pending, { agencyId = null } = {}) {
             pending.bathrooms != null ? String(pending.bathrooms) : null,
             pending.location || 'Abuja',
             agencyId || pending.agency_id || null,
-            Array.isArray(pending.photos) && pending.photos[0] ? pending.photos[0] : null,
+            coverImage,
             pending.title_type || null,
         ],
     );
@@ -289,49 +349,163 @@ async function enqueuePendingForCapture(pending, { agencyId = null } = {}) {
         [String(pending.id), listingId],
     );
 
-    // Best-effort media sync from intake photos
-    const photos = Array.isArray(pending.photos) ? pending.photos : [];
-    if (photos.length && typeof photos[0] === 'string') {
-        try {
-            for (let i = 0; i < Math.min(photos.length, 12); i++) {
-                const url = photos[i];
-                if (!url || !/^https?:\/\//i.test(url)) continue;
-                await pool
-                    .query(
-                        `INSERT INTO property_media (property_id, url, position)
-                         VALUES ($1, $2, $3)`,
-                        [listingId, url, i],
-                    )
-                    .catch(() => {});
+    if (normalizedPhotos.length) {
+        for (let i = 0; i < normalizedPhotos.length; i++) {
+            const url = normalizedPhotos[i];
+            try {
+                await pool.query(
+                    `INSERT INTO property_media (property_id, url, position)
+                     VALUES ($1, $2, $3)
+                     ON CONFLICT DO NOTHING`,
+                    [listingId, url, i],
+                );
+            } catch (err) {
+                console.error(
+                    `[intakeSellerOps] property_media insert failed listing=${listingId} pos=${i}:`,
+                    err.message || err,
+                );
             }
-        } catch {
-            /* non-fatal */
         }
+        // Best-effort: also keep properties.images JSONB in sync when column exists.
+        try {
+            await pool.query(
+                `UPDATE properties SET images = $2::jsonb, updated_at = NOW() WHERE id::text = $1`,
+                [listingId, JSON.stringify(normalizedPhotos)],
+            );
+        } catch {
+            /* images column may not exist on older schemas */
+        }
+    } else if (Array.isArray(pending.photos) && pending.photos.length) {
+        console.warn(
+            `[intakeSellerOps] enqueue listing=${listingId} had ${pending.photos.length} intake photos but 0 survived GCS normalize`,
+        );
     }
 
-    return { listingId, reused: false };
+    return { listingId, reused: false, photosSynced: normalizedPhotos.length };
+}
+
+/**
+ * If a reused listing has no media yet, copy normalized intake photos onto it.
+ */
+async function syncIntakePhotosOntoListing(listingId, photos) {
+    if (!listingId || !Array.isArray(photos) || !photos.length) return 0;
+    const { rows } = await pool.query(
+        `SELECT COUNT(*)::int AS c FROM property_media WHERE property_id::text = $1`,
+        [String(listingId)],
+    );
+    if ((rows[0]?.c || 0) > 0) return 0;
+
+    const normalizedPhotos = await normalizeIntakePhotos(photos);
+    if (!normalizedPhotos.length) return 0;
+
+    for (let i = 0; i < normalizedPhotos.length; i++) {
+        try {
+            await pool.query(
+                `INSERT INTO property_media (property_id, url, position)
+                 VALUES ($1, $2, $3)
+                 ON CONFLICT DO NOTHING`,
+                [listingId, normalizedPhotos[i], i],
+            );
+        } catch (err) {
+            console.error('[intakeSellerOps] media heal insert failed:', err.message || err);
+        }
+    }
+    await pool.query(
+        `UPDATE properties
+         SET cover_image_url = COALESCE(cover_image_url, $2), updated_at = NOW()
+         WHERE id::text = $1`,
+        [listingId, normalizedPhotos[0]],
+    );
+    return normalizedPhotos.length;
 }
 
 async function maybePromoteAgency(pending, publicBaseUrl) {
     const phone = pending.submitter_phone;
+    if (!phone) {
+        return { skipped: true, reason: 'no_phone', volume: null, threshold: AGENCY_THRESHOLD };
+    }
+
     const volume = await countSellerVolume(phone);
-    if (volume.total < AGENCY_THRESHOLD && volume.pendingOrApproved < AGENCY_THRESHOLD) {
+    const submitterType = String(pending.submitter_type || '').toLowerCase().trim();
+    const agencyPath = AGENCY_SUBMITTER_TYPES.has(submitterType);
+    const aboveThreshold =
+        volume.total >= AGENCY_THRESHOLD || volume.pendingOrApproved >= AGENCY_THRESHOLD;
+
+    // Always attach to an existing agency for this phone, even below create-threshold.
+    const variants = phoneVariants(phone);
+    const { rows: existing } = await pool.query(
+        `SELECT id::text AS id, name, email, phone, status
+         FROM agencies
+         WHERE phone = ANY($1::text[])
+         ORDER BY
+           CASE status
+             WHEN 'active' THEN 0
+             WHEN 'invited' THEN 1
+             WHEN 'unclaimed' THEN 2
+             ELSE 3
+           END,
+           created_at ASC
+         LIMIT 1`,
+        [variants],
+    );
+    if (existing[0] && !aboveThreshold && !agencyPath) {
+        await attachPendingListingsToAgency(existing[0].id, variants);
+        if (pending.id) {
+            await pool.query(
+                `UPDATE pending_listings SET agency_id = $2::uuid, updated_at = NOW() WHERE id::text = $1`,
+                [String(pending.id), existing[0].id],
+            );
+        }
+        // Also attach the just-enqueued listing if present.
+        if (pending.enqueued_listing_id) {
+            await pool.query(
+                `UPDATE properties SET agency_id = $2::uuid, updated_at = NOW()
+                 WHERE id::text = $1 AND agency_id IS NULL`,
+                [String(pending.enqueued_listing_id), existing[0].id],
+            );
+        }
+        return {
+            skipped: false,
+            linkedExisting: true,
+            volume,
+            threshold: AGENCY_THRESHOLD,
+            agency: existing[0],
+            created: false,
+            invited: false,
+        };
+    }
+
+    if (!aboveThreshold && !agencyPath) {
         return { skipped: true, reason: 'below_threshold', volume, threshold: AGENCY_THRESHOLD };
     }
+
     const result = await findOrCreateAgencyForSeller({
         phone,
         name: pending.submitter_name,
         publicBaseUrl,
         sendInviteWhatsApp: true,
-        listingCount: Math.max(volume.total, volume.pendingOrApproved),
+        listingCount: Math.max(volume.total, volume.pendingOrApproved, 1),
     });
     if (result?.agency?.id) {
         await pool.query(
             `UPDATE pending_listings SET agency_id = $2::uuid, updated_at = NOW() WHERE id::text = $1`,
             [String(pending.id), result.agency.id],
         );
+        if (pending.enqueued_listing_id) {
+            await pool.query(
+                `UPDATE properties SET agency_id = $2::uuid, updated_at = NOW()
+                 WHERE id::text = $1 AND agency_id IS NULL`,
+                [String(pending.enqueued_listing_id), result.agency.id],
+            );
+        }
     }
-    return { skipped: false, volume, threshold: AGENCY_THRESHOLD, ...result };
+    return {
+        skipped: false,
+        volume,
+        threshold: AGENCY_THRESHOLD,
+        agencyPath,
+        ...result,
+    };
 }
 
 /**
@@ -509,6 +683,19 @@ async function requestMissingInfo({
             messagePreview: message,
             metadata: { missing: missingLines, captureUrl, agencyEditUrl },
         });
+        try {
+            const { recordOpsOutboundInAdkSession } = require('./adkBridge');
+            await recordOpsOutboundInAdkSession({
+                phone: formatted,
+                message,
+                kind: 'missing_info',
+                captureUrl,
+                pendingListingId: String(pending.id),
+                listingId: pending.enqueued_listing_id || null,
+            });
+        } catch (e) {
+            console.warn('[intakeSellerOps] ADK transcript persist failed:', e.message);
+        }
         return {
             ok: true,
             pendingId: String(pending.id),
@@ -970,6 +1157,9 @@ module.exports = {
     findOrCreateAgencyForSeller,
     maybePromoteAgency,
     enqueuePendingForCapture,
+    normalizeIntakePhotos,
+    syncIntakePhotosOntoListing,
+    getPending,
     requestCapture,
     requestMissingInfo,
     suggestMarketPrice,
