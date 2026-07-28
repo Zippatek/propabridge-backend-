@@ -711,6 +711,17 @@ router.get('/verifications/:listingId', verifyAdminRole, async (req, res) => {
             for (const u of mediaUrls) pushUrl(u);
             if (listing.cover_image_url) pushUrl(listing.cover_image_url);
             if (merged.length > 0) listing.images = merged;
+
+            // Best-effort: heal Twilio URLs still on this listing so next load is GCS.
+            const hasTwilio = merged.some((u) => String(u).includes('api.twilio.com'));
+            if (hasTwilio) {
+                setImmediate(() => {
+                    const { healTwilioMediaUrls } = require('../services/media/healTwilioMedia');
+                    healTwilioMediaUrls({ limit: 10 }).catch((e) =>
+                        console.warn('[verifications/:id] twilio heal skipped:', e.message),
+                    );
+                });
+            }
         } catch (mediaErr) {
             console.warn('[GET /admin/verifications/:id] property_media attach skipped:', mediaErr.message);
         }
@@ -2073,10 +2084,53 @@ router.get('/listings/:id/diff', verifyAdminRole, async (req, res) => {
 router.post('/sync-media', verifyAdminRole, async (req, res) => {
     try {
         const { migrate } = require('../../scripts/migrate-images-to-cdn.js');
+        if (typeof migrate !== 'function') {
+            return res.status(500).json({ error: 'migrate() not exported from migrate-images-to-cdn.js' });
+        }
         // Run migration without awaiting so we don't block the response for too long
-        migrate().catch(console.error);
+        migrate().catch((err) => console.error('[sync-media]', err.message || err));
         res.json({ message: 'Migration triggered in background' });
     } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+/**
+ * Stream Twilio / private-prefix GCS media for admin Queue & VOS <img> tags.
+ * GET /admin/media/proxy?url=
+ */
+router.get('/media/proxy', verifyAdminRole, async (req, res) => {
+    const mediaUrl = String(req.query.url || '').trim();
+    if (!mediaUrl) {
+        return res.status(400).json({ error: 'url query required' });
+    }
+    try {
+        const { fetchProxiedMedia } = require('../services/media/mediaProxy');
+        const { buffer, contentType } = await fetchProxiedMedia(mediaUrl);
+        res.setHeader('Content-Type', contentType);
+        res.setHeader('Cache-Control', 'private, max-age=300');
+        res.setHeader('Content-Length', String(buffer.length));
+        return res.status(200).send(buffer);
+    } catch (err) {
+        const status = err.status || 500;
+        console.error('[admin/media/proxy]', err.message);
+        return res.status(status).json({ error: err.message || 'Proxy failed' });
+    }
+});
+
+/**
+ * Heal Twilio Media URLs still on cover / images / property_media → GCS.
+ * POST /admin/media/heal-twilio  body: { limit?: number }
+ */
+router.post('/media/heal-twilio', verifyAdminRole, async (req, res) => {
+    try {
+        const { healTwilioMediaUrls } = require('../services/media/healTwilioMedia');
+        const result = await healTwilioMediaUrls({
+            limit: req.body?.limit || req.query.limit || 40,
+        });
+        res.json({ success: true, ...result });
+    } catch (err) {
+        console.error('[admin/media/heal-twilio]', err.message);
         res.status(500).json({ error: err.message });
     }
 });

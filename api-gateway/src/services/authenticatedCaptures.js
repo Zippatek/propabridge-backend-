@@ -117,7 +117,15 @@ function haversineMeters(a, b) {
     return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)));
 }
 
+const MIN_EVIDENCE_BYTES = 1024; // reject corrupt/empty uploads (seen as 3-byte stubs in Queue)
+
 async function uploadEvidenceBuffer(buffer, contentType, extHint) {
+    if (!Buffer.isBuffer(buffer) || buffer.length < MIN_EVIDENCE_BYTES) {
+        throw Object.assign(
+            new Error(`Evidence image too small (${buffer?.length || 0} bytes)`),
+            { status: 400 },
+        );
+    }
     const ext = (extHint || ((contentType || '').includes('png') ? 'png' : 'jpg'))
         .replace(/[^a-z0-9]/gi, '') || 'jpg';
     const objectName = `authenticated-captures/${uuidv4()}.${ext}`;

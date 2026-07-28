@@ -1,6 +1,9 @@
 /**
  * PROPABRIDGE — Full CDN Image Migration (Batch Version)
  * Processes a limited number of existing images to stay within connection timeouts.
+ *
+ * Prefer Twilio heal via POST /admin/media/heal-twilio for Queue breakage.
+ * This script rewrites non-CDN/GCS URLs (including Twilio) onto public bucket URLs.
  */
 
 require('dotenv').config();
@@ -13,21 +16,27 @@ const {
     isBlockedMediaUrl,
 } = require('../src/services/media/publicMediaUrl');
 
-const BATCH_SIZE = 5; 
+const BATCH_SIZE = 5;
 const MAX_PER_RUN = 50; // Total to process in this specific execution
 
 async function migrate() {
     console.log(`🚀 Starting CDN Migration Batch (Max ${MAX_PER_RUN})...`);
     const start = Date.now();
     const CDN_PREFIX = `https://${process.env.CDN_DOMAIN || 'cdn.propabridge.com'}/%`;
+    const GCS_PREFIX = 'https://storage.googleapis.com/%';
 
     try {
-        // 1. Process property_media table
+        // Prioritize Twilio URLs — they break browser <img> and CSP.
         const { rows: mediaItems } = await pool.query(
-            `SELECT id, url, property_id FROM property_media 
-             WHERE url NOT LIKE $1 
-             LIMIT $2`,
-            [CDN_PREFIX, MAX_PER_RUN]
+            `SELECT id, url, property_id FROM property_media
+             WHERE url ILIKE '%api.twilio.com%'
+                OR (
+                    url NOT LIKE $1
+                    AND url NOT LIKE $2
+                )
+             ORDER BY CASE WHEN url ILIKE '%api.twilio.com%' THEN 0 ELSE 1 END, id ASC
+             LIMIT $3`,
+            [CDN_PREFIX, GCS_PREFIX, MAX_PER_RUN],
         );
         console.log(`[1/2] Found ${mediaItems.length} pending records in property_media.`);
 
@@ -38,12 +47,12 @@ async function migrate() {
                 try {
                     // Fast path: same object already on GCS — rewrite URL without re-downloading
                     const path = objectPathFromUrl(item.url);
-                    if (path) {
+                    if (path && !String(item.url).includes('api.twilio.com')) {
                         const gcsUrl = gcsPublicUrl(path);
                         if (gcsUrl !== item.url) {
                             await pool.query(
                                 `UPDATE property_media SET url = $1 WHERE id = $2`,
-                                [gcsUrl, item.id]
+                                [gcsUrl, item.id],
                             );
                             process.stdout.write('.');
                             return true;
@@ -54,7 +63,7 @@ async function migrate() {
                     if (stored && stored !== item.url) {
                         await pool.query(
                             `UPDATE property_media SET url = $1 WHERE id = $2`,
-                            [stored, item.id]
+                            [stored, item.id],
                         );
                         process.stdout.write('.');
                         return true;
@@ -75,11 +84,19 @@ async function migrate() {
         if (mediaMigrated < MAX_PER_RUN) {
             const remaining = MAX_PER_RUN - mediaMigrated;
             const { rows: properties } = await pool.query(
-                `SELECT id, property_id, cover_image_url FROM properties 
-                 WHERE cover_image_url IS NOT NULL 
-                 AND cover_image_url NOT LIKE $1 
-                 LIMIT $2`,
-                [CDN_PREFIX, remaining]
+                `SELECT id, property_id, cover_image_url FROM properties
+                 WHERE cover_image_url IS NOT NULL
+                   AND (
+                     cover_image_url ILIKE '%api.twilio.com%'
+                     OR (
+                       cover_image_url NOT LIKE $1
+                       AND cover_image_url NOT LIKE $2
+                     )
+                   )
+                 ORDER BY CASE WHEN cover_image_url ILIKE '%api.twilio.com%' THEN 0 ELSE 1 END,
+                          updated_at DESC NULLS LAST
+                 LIMIT $3`,
+                [CDN_PREFIX, GCS_PREFIX, remaining],
             );
             console.log(`[2/2] Found ${properties.length} pending cover images.`);
 
@@ -94,25 +111,25 @@ async function migrate() {
                                  WHERE property_id = $1
                                  ORDER BY position ASC NULLS LAST, id ASC
                                  LIMIT 1`,
-                                [p.id]
+                                [p.id],
                             );
                             const fromGallery = pm[0]?.url ? toPublicMediaUrl(pm[0].url) : null;
                             if (fromGallery) {
                                 await pool.query(
                                     `UPDATE properties SET cover_image_url = $1 WHERE id = $2`,
-                                    [fromGallery, p.id]
+                                    [fromGallery, p.id],
                                 );
                                 process.stdout.write('.');
                                 return true;
                             }
                         }
                         const path = objectPathFromUrl(p.cover_image_url);
-                        if (path) {
+                        if (path && !String(p.cover_image_url).includes('api.twilio.com')) {
                             const gcsUrl = gcsPublicUrl(path);
                             if (gcsUrl !== p.cover_image_url) {
                                 await pool.query(
                                     `UPDATE properties SET cover_image_url = $1 WHERE id = $2`,
-                                    [gcsUrl, p.id]
+                                    [gcsUrl, p.id],
                                 );
                                 process.stdout.write('.');
                                 return true;
@@ -123,7 +140,7 @@ async function migrate() {
                         if (stored && stored !== p.cover_image_url) {
                             await pool.query(
                                 `UPDATE properties SET cover_image_url = $1 WHERE id = $2`,
-                                [stored, p.id]
+                                [stored, p.id],
                             );
                             process.stdout.write('.');
                             return true;
@@ -145,11 +162,22 @@ async function migrate() {
         const duration = ((Date.now() - start) / 1000).toFixed(2);
         console.log(`\n✨ Batch complete in ${duration}s.`);
         console.log(`Total: ${mediaMigrated} images normalized to CDN.`);
+        return { migrated: mediaMigrated, durationSec: Number(duration) };
     } catch (err) {
         console.error('\n❌ Migration batch failed:', err.message);
-    } finally {
-        await pool.end();
+        throw err;
     }
 }
 
-migrate();
+module.exports = { migrate };
+
+// CLI only — do not auto-run when required from HTTP (sync-media).
+if (require.main === module) {
+    migrate()
+        .then(() => pool.end())
+        .catch(async (err) => {
+            console.error(err);
+            await pool.end().catch(() => {});
+            process.exit(1);
+        });
+}

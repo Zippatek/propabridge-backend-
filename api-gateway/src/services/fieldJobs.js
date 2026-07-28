@@ -531,6 +531,9 @@ async function updateJobStatus(jobId, { status, notes, issueCertificate } = {}) 
 }
 
 async function uploadEvidenceBuffer(buffer, contentType, extHint) {
+    if (!Buffer.isBuffer(buffer) || buffer.length < 1024) {
+        throw new Error(`Evidence image too small (${buffer?.length || 0} bytes)`);
+    }
     const ext = (extHint || ((contentType || '').includes('png') ? 'png' : 'jpg'))
         .replace(/[^a-z0-9]/gi, '') || 'jpg';
     const objectName = `field-jobs/${uuidv4()}.${ext}`;
