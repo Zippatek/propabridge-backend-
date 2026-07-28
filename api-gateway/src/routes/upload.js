@@ -13,22 +13,49 @@ const upload = multer({
     }
 });
 
-// Prefer the same GCS credentials path as listing/avatar uploads.
-// Firebase Admin storage is often unavailable in Cloud Run (health: firebase DISCONNECTED).
-const storageConfig = {
-    projectId: process.env.FIREBASE_PROJECT_ID,
-    credentials: {
-        client_email: process.env.FIREBASE_CLIENT_EMAIL,
-        private_key: process.env.FIREBASE_PRIVATE_KEY?.replace(/\\n/g, '\n'),
-    },
-};
+/**
+ * Prefer ADC on Cloud Run (compute SA). Optional Firebase SA key env vars are
+ * only used when BOTH client_email and private_key are present — otherwise
+ * getSignedUrl falls back to IAM signBlob and needs Token Creator on the SA.
+ */
+function createGcsClient() {
+    const clientEmail = process.env.FIREBASE_CLIENT_EMAIL;
+    const privateKey = process.env.FIREBASE_PRIVATE_KEY?.replace(/\\n/g, '\n');
+    const projectId = process.env.FIREBASE_PROJECT_ID || process.env.GOOGLE_CLOUD_PROJECT;
 
-const gcs =
-    storageConfig.projectId && storageConfig.credentials.client_email
-        ? new Storage(storageConfig)
-        : new Storage();
+    if (clientEmail && privateKey) {
+        return new Storage({
+            projectId,
+            credentials: { client_email: clientEmail, private_key: privateKey },
+        });
+    }
+    return new Storage();
+}
 
+const gcs = createGcsClient();
 const bucketName = process.env.GCS_BUCKET || 'propabridge-listings-us';
+
+/**
+ * Build a readable URL for admin/user confirmation.
+ * Prefer V4 signed URL; if IAM signBlob is unavailable, still return a durable
+ * gs:// URI so the upload itself never 500s after a successful GCS write.
+ */
+async function buildDocumentUrl(file, fileName) {
+    try {
+        const [signedUrl] = await file.getSignedUrl({
+            action: 'read',
+            expires: Date.now() + 7 * 24 * 60 * 60 * 1000,
+            version: 'v4',
+        });
+        return signedUrl;
+    } catch (err) {
+        console.error(
+            '[upload] getSignedUrl failed (need iam.serviceAccounts.signBlob or a private key):',
+            err.message,
+        );
+        return `gs://${bucketName}/${fileName}`;
+    }
+}
 
 /**
  * POST /upload
@@ -60,16 +87,12 @@ router.post('/', verifyFirebaseToken, upload.single('file'), async (req, res) =>
             public: false,
         });
 
-        // Signed URL for admin review / user confirmation (7 days).
-        const [signedUrl] = await file.getSignedUrl({
-            action: 'read',
-            expires: Date.now() + 7 * 24 * 60 * 60 * 1000,
-        });
+        const documentUrl = await buildDocumentUrl(file, fileName);
 
         res.status(200).json({
             success: true,
             message: 'File uploaded successfully',
-            document_url: signedUrl,
+            document_url: documentUrl,
             file_path: fileName,
         });
     } catch (error) {
