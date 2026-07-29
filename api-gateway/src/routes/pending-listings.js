@@ -12,6 +12,11 @@ const express = require('express');
 const router = express.Router();
 const { pool } = require('../config/database');
 const { normalizePropertyType } = require('../utils/normalizePropertyType');
+const {
+    normalizePricingUnit,
+    buildListingPriceLabel,
+    syncPricingDetails,
+} = require('../utils/listingPricing');
 
 const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
 const ADK_SECRET  = process.env.ADK_INTERNAL_SECRET  || process.env.CRON_SECRET || 'propa_cron_secret_v1';
@@ -35,18 +40,35 @@ router.post('/', requireAdkOrAdmin, async (req, res) => {
         property_type, intent, location,
         bedrooms, bathrooms, price, title_type,
         description, photos, raw_session,
+        construction_status, pricing_unit, price_label,
     } = b;
 
     if (!submitter_phone) {
         return res.status(400).json({ error: 'submitter_phone is required' });
     }
 
+    const priceNum = price ? parseInt(String(price).replace(/\D/g, ''), 10) : null;
+    const unit = pricing_unit != null && pricing_unit !== ''
+        ? normalizePricingUnit(pricing_unit)
+        : null;
+    const listingTypeHint = intent === 'rent_out' ? 'rent' : 'sale';
+    const label = price_label
+        || (priceNum && unit ? buildListingPriceLabel(priceNum, unit, listingTypeHint) : null);
+    const details = {
+        ...(b.details && typeof b.details === 'object' ? b.details : {}),
+        ...(unit ? { pricing_unit: unit } : {}),
+        ...(label ? { price_label: label } : {}),
+        ...(submitter_name ? { submitter_name } : {}),
+        ...(b.submitter_type ? { submitter_type: b.submitter_type } : {}),
+    };
+
     try {
         const { rows } = await pool.query(
             `INSERT INTO pending_listings
                (submitter_phone, submitter_name, property_type, intent, location,
-                bedrooms, bathrooms, price, title_type, description, photos, raw_session)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12::jsonb)
+                bedrooms, bathrooms, price, title_type, description, photos, raw_session,
+                construction_status, pricing_unit, details)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12::jsonb,$13,$14,$15::jsonb)
              RETURNING *`,
             [
                 submitter_phone,
@@ -54,17 +76,55 @@ router.post('/', requireAdkOrAdmin, async (req, res) => {
                 property_type || null,
                 intent || null,
                 location || null,
-                bedrooms ? parseInt(bedrooms) : null,
-                bathrooms ? parseInt(bathrooms) : null,
-                price ? parseInt(String(price).replace(/\D/g, '')) : null,
+                bedrooms ? parseInt(bedrooms, 10) : null,
+                bathrooms ? parseInt(bathrooms, 10) : null,
+                Number.isFinite(priceNum) ? priceNum : null,
                 title_type || null,
                 description || null,
                 JSON.stringify(Array.isArray(photos) ? photos : []),
                 JSON.stringify(raw_session || {}),
+                construction_status || null,
+                unit,
+                JSON.stringify(details),
             ]
         );
         res.status(201).json({ success: true, data: rows[0] });
     } catch (err) {
+        // Backward-compatible fallback if migration 058 has not run yet.
+        if (err.code === '42703') {
+            try {
+                const { rows } = await pool.query(
+                    `INSERT INTO pending_listings
+                       (submitter_phone, submitter_name, property_type, intent, location,
+                        bedrooms, bathrooms, price, title_type, description, photos, raw_session)
+                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12::jsonb)
+                     RETURNING *`,
+                    [
+                        submitter_phone,
+                        submitter_name || null,
+                        property_type || null,
+                        intent || null,
+                        location || null,
+                        bedrooms ? parseInt(bedrooms, 10) : null,
+                        bathrooms ? parseInt(bathrooms, 10) : null,
+                        Number.isFinite(priceNum) ? priceNum : null,
+                        title_type || null,
+                        description || null,
+                        JSON.stringify(Array.isArray(photos) ? photos : []),
+                        JSON.stringify({
+                            ...(raw_session || {}),
+                            construction_status: construction_status || null,
+                            pricing_unit: unit,
+                            price_label: label,
+                        }),
+                    ]
+                );
+                return res.status(201).json({ success: true, data: rows[0], migration_pending: true });
+            } catch (fallbackErr) {
+                console.error('[pending-listings POST fallback]', fallbackErr.message);
+                return res.status(500).json({ error: fallbackErr.message });
+            }
+        }
         console.error('[pending-listings POST]', err.message);
         res.status(500).json({ error: err.message });
     }
@@ -215,40 +275,57 @@ router.patch('/:id', requireAdmin, async (req, res) => {
                 // Normalize Propa/WhatsApp raw answers (e.g. terrace) to CHECK-safe slugs.
                 const normalizedPropertyType = normalizePropertyType(pending.property_type);
 
+                const listingType = (pending.intent === 'rent' || pending.intent === 'rent_out')
+                    ? 'rent'
+                    : 'sale';
+                const constructionStatus = pending.construction_status
+                    || (pending.details && pending.details.construction_status)
+                    || null;
+                const pricingUnit = pending.pricing_unit
+                    || (pending.details && pending.details.pricing_unit)
+                    || null;
+
                 // Trust Fabric: enter verification queue — never skip to live+verified on intake approve.
                 const { rows: propRows } = await pool.query(
                     `INSERT INTO properties (
                         title, slug, description, price, property_type, intent, listing_type,
                         bedrooms, bathrooms, location, address, city, neighborhood,
                         status, verification_status, cover_image_url,
-                        title_type, created_at, updated_at
+                        title_type, construction_status, created_at, updated_at
                     ) VALUES (
                         $1, $2, $3, $4, $5, $6, $7,
                         $8, $9, $10, $11, $12, $13,
                         'pending', 'submitted', $14,
-                        $15, NOW(), NOW()
+                        $15, $16, NOW(), NOW()
                     ) ON CONFLICT DO NOTHING RETURNING id`,
                     [
-                        title, 
-                        slug, 
-                        pending.description || '', 
-                        (pending.price || 0).toString(), 
-                        normalizedPropertyType, 
-                        pending.intent || 'sell', 
-                        pending.intent === 'rent' ? 'rent' : 'sale',
-                        pending.bedrooms ? pending.bedrooms.toString() : null, 
-                        pending.bathrooms ? pending.bathrooms.toString() : null, 
-                        pending.location || '', 
-                        pending.location || '', 
-                        'Abuja', 
+                        title,
+                        slug,
+                        pending.description || '',
+                        (pending.price || 0).toString(),
+                        normalizedPropertyType,
+                        pending.intent || 'sell',
+                        listingType,
+                        pending.bedrooms ? pending.bedrooms.toString() : null,
+                        pending.bathrooms ? pending.bathrooms.toString() : null,
                         pending.location || '',
-                        coverImage, 
-                        normalizedTitle
+                        pending.location || '',
+                        'Abuja',
+                        pending.location || '',
+                        coverImage,
+                        normalizedTitle,
+                        constructionStatus,
                     ]
                 );
-                
+
                 if (propRows.length > 0) {
                     createdPropertyId = propRows[0].id;
+                    await syncPricingDetails(pool, createdPropertyId, {
+                        price: pending.price,
+                        pricing_unit: pricingUnit || 'total',
+                        price_label: pending.details && pending.details.price_label,
+                        listing_type: listingType,
+                    });
                     await pool.query(
                         `UPDATE pending_listings
                          SET enqueued_listing_id = $2, updated_at = NOW()

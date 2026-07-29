@@ -1448,6 +1448,43 @@ async function ensureUnifiedAccountLinks() {
     }
 }
 
+/**
+ * Listing pricing extras (starts_at | per_sqm | …) + pending intake construction fields.
+ * Idempotent — safe on every boot even if migration 058 has not been applied yet.
+ */
+async function ensureListingPricingDetails() {
+    const client = await pool.connect();
+    try {
+        await client.query(`
+            UPDATE properties SET details = '{}'::jsonb WHERE details IS NULL
+        `).catch(() => {});
+        await client.query(`
+            ALTER TABLE properties ALTER COLUMN details SET DEFAULT '{}'::jsonb
+        `).catch(() => {});
+        await client.query(`
+            ALTER TABLE pending_listings
+                ADD COLUMN IF NOT EXISTS construction_status TEXT,
+                ADD COLUMN IF NOT EXISTS pricing_unit TEXT,
+                ADD COLUMN IF NOT EXISTS details JSONB NOT NULL DEFAULT '{}'::jsonb
+        `).catch(() => {});
+        await client.query(`
+            CREATE INDEX IF NOT EXISTS idx_properties_details_pricing_unit
+              ON properties ((details->>'pricing_unit'))
+              WHERE details ? 'pricing_unit'
+        `).catch(() => {});
+        await client.query(`
+            CREATE INDEX IF NOT EXISTS idx_pending_listings_construction
+              ON pending_listings (construction_status)
+              WHERE construction_status IS NOT NULL
+        `).catch(() => {});
+        console.log('[Startup] listing pricing / pending intake details ensured.');
+    } catch (e) {
+        console.error('[Startup] listing pricing details safeguard skipped (non-fatal):', e.message);
+    } finally {
+        client.release();
+    }
+}
+
 module.exports = {
     runStartupMigrations,
     ensurePropertyTypeTaxonomy,
@@ -1473,5 +1510,6 @@ module.exports = {
     ensureLocationIntelColumn,
     ensureUsersStatusColumn,
     ensureUnifiedAccountLinks,
+    ensureListingPricingDetails,
     healAppointmentLeadPhones,
 };

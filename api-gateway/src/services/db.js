@@ -530,10 +530,16 @@ function mapPropertyRow(row, media = null) {
         rawImages.map((img) => (typeof img === 'string' ? img : img?.url)),
     );
     
+    // Normalize details to a plain object so clients always get pricing extras.
+    const detailsObj = (row.details && typeof row.details === 'object' && !Array.isArray(row.details))
+        ? row.details
+        : {};
+
     // Use price_label from details if present, else format numeric price
-    const priceLabel = (row.details && row.details.price_label) 
-        ? row.details.price_label 
+    const priceLabel = detailsObj.price_label
+        ? detailsObj.price_label
         : formatNaira(row.price);
+    const pricingUnit = detailsObj.pricing_unit || null;
 
     // Get city code for ID prefix
     const city = (row.city || "Abuja").toLowerCase();
@@ -588,12 +594,16 @@ function mapPropertyRow(row, media = null) {
     }
     return {
         ...row,
+        details: detailsObj,
         property_id: property_id,
         category: categoryName,
         type: categoryName,
         priceLabel: priceLabel,
-        areaLabel: row.details?.area_label || null,
-        landArea: row.lot_size || row.details?.lot_size || null,
+        price_label: priceLabel,
+        pricing_unit: pricingUnit,
+        construction_status: row.construction_status || null,
+        areaLabel: detailsObj.area_label || null,
+        landArea: row.lot_size || detailsObj.lot_size || null,
         location: row.address || row.location,
         neighbourhood: row.neighborhood || row.neighbourhood || row.area,
         finishing: row.condition || row.construction_status || "Fully Finished",

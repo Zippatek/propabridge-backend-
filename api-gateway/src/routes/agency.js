@@ -31,6 +31,7 @@ const { Storage } = require('@google-cloud/storage');
 const { pool } = require('../config/database');
 const { normalizeListingType } = require('../utils/normalizeListingType');
 const { normalizePropertyType } = require('../utils/normalizePropertyType');
+const { syncPricingDetails, pricingDetailsPatch } = require('../utils/listingPricing');
 const { rowToNeighborhood } = require('../services/neighborhoodDto');
 const neighborhoodCatalog = require('../services/neighborhoodCatalog');
 const {
@@ -426,6 +427,9 @@ const AGENCY_LISTING_SELECT = `
     l.views, (SELECT COUNT(*)::int FROM leads ll WHERE ll.agency_id = l.agency_id AND (l.details->>'external_property_id' = ANY(SELECT jsonb_array_elements_text(COALESCE(ll.property_interest,'[]'::jsonb))))) AS leads, l.created_at, l.updated_at,
     l.cover_image_url, l.details->'images' AS raw_images,
     l.details->'payment_plans' AS payment_plans_json,
+    l.details AS details,
+    l.details->>'price_label' AS price_label,
+    l.details->>'pricing_unit' AS pricing_unit,
     (SELECT COUNT(*) FROM verification_findings vf
        JOIN listing_verifications lv ON lv.id = vf.verification_id
       WHERE lv.listing_id::text = l.id::text AND vf.state = 'open' AND vf.severity = 'block') AS open_blocks,
@@ -673,6 +677,21 @@ router.post('/listings', verifyAgencyToken, async (req, res) => {
         );
         const listing = listingRows[0];
 
+        // Persist pricing_unit / price_label into details (starts_at | per_sqm | …)
+        await syncPricingDetails(client, listing.id, {
+            ...b,
+            price: listing.price,
+            listing_type: listing.listing_type,
+        });
+        if (Array.isArray(b.payment_plans) && b.payment_plans.length > 0) {
+            await client.query(
+                `UPDATE properties
+                 SET details = COALESCE(details, '{}'::jsonb) || $1::jsonb, updated_at = NOW()
+                 WHERE id = $2`,
+                [JSON.stringify({ payment_plans: b.payment_plans }), listing.id],
+            );
+        }
+
         // Sync media to the new relational table
         if (Array.isArray(b.images) && b.images.length > 0) {
             await syncPropertyMedia(client, listing.id, b.images);
@@ -800,6 +819,11 @@ router.post('/listings/bulk', verifyAgencyToken, async (req, res) => {
                 );
                 created.push(listingRows[0]);
 
+                await syncPricingDetails(client, listingRows[0].id, {
+                    ...b,
+                    price: listingRows[0].price,
+                    listing_type: listingRows[0].listing_type,
+                });
                 // Merge structured payment_plans into details JSONB
                 if (Array.isArray(b.payment_plans) && b.payment_plans.length > 0) {
                     await client.query(
@@ -978,17 +1002,25 @@ router.patch('/listings/:id', verifyAgencyToken, async (req, res) => {
             );
         }
 
-        // Merge structured payment_plans into the details JSONB column.
+        // Merge pricing_unit / price_label + structured payment_plans into details JSONB.
+        const detailsMerge = {};
+        const pricePatch = pricingDetailsPatch({
+            ...b,
+            price: b.price !== undefined ? b.price : b.asking_price_ngn,
+        });
+        if (pricePatch) Object.assign(detailsMerge, pricePatch);
         if (b.payment_plans !== undefined) {
-            const ppPatch = Array.isArray(b.payment_plans) && b.payment_plans.length > 0
-                ? { payment_plans: b.payment_plans }
-                : { payment_plans: [] };
+            detailsMerge.payment_plans = Array.isArray(b.payment_plans) && b.payment_plans.length > 0
+                ? b.payment_plans
+                : [];
+        }
+        if (Object.keys(detailsMerge).length > 0) {
             await client.query(
                 `UPDATE properties
                  SET details = COALESCE(details, '{}'::jsonb) || $1::jsonb,
                      updated_at = NOW()
                  WHERE id::text = $2`,
-                [JSON.stringify(ppPatch), req.params.id]
+                [JSON.stringify(detailsMerge), req.params.id]
             );
         }
 

@@ -14,6 +14,10 @@ const { parseSearchQuery } = require('../services/gemini');
 const vertex = require('../services/vertex');
 const { normalizeListingType } = require('../utils/normalizeListingType');
 const { normalizePropertyType } = require('../utils/normalizePropertyType');
+const {
+    pricingDetailsPatch,
+    syncPricingDetails,
+} = require('../utils/listingPricing');
 const { normalizeImage } = require('../services/media/normalizeImage');
 const { assertCDN } = require('../services/media/validateImages');
 const { validateImages } = require('../services/media/validateImages');
@@ -77,63 +81,6 @@ function formatListingInsertError(err) {
         return 'Invalid date in title or legal fields — check title issued date.';
     }
     return err.message || 'Could not save listing';
-}
-
-function formatNairaAmount(amount) {
-    if (amount == null) return null;
-    let n;
-    if (typeof amount === 'number') {
-        n = amount;
-    } else {
-        const match = String(amount).match(/(?:₦|NGN\s*)?(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)/i);
-        if (!match) return null;
-        n = parseFloat(match[1].replace(/,/g, ''));
-    }
-    if (!Number.isFinite(n) || n <= 0) return null;
-    return `₦${n.toLocaleString('en-NG', { maximumFractionDigits: 0 })}`;
-}
-
-/** Public-site label stored in properties.details.price_label */
-function buildListingPriceLabel(price, unit, listingType) {
-    const formatted = formatNairaAmount(price);
-    if (!formatted) return null;
-    const u = unit || 'total';
-    if (u === 'per_sqm') return `${formatted} per sqm`;
-    if (u === 'per_year' || (u === 'total' && listingType === 'rent')) return `${formatted}/year`;
-    return formatted;
-}
-
-function pricingDetailsPatch(body) {
-    if (
-        body.price === undefined
-        && body.pricing_unit === undefined
-        && body.price_label === undefined
-    ) {
-        return null;
-    }
-    const listingType = body.listing_type !== undefined
-        ? normalizeListingType(body.listing_type)
-        : undefined;
-    const unit = body.pricing_unit || 'total';
-    let label = body.price_label;
-    if ((label === undefined || label === null || label === '') && body.price != null && body.price !== '') {
-        label = buildListingPriceLabel(body.price, unit, listingType);
-    }
-    const patch = {};
-    if (label) patch.price_label = label;
-    if (body.pricing_unit !== undefined) patch.pricing_unit = unit;
-    return Object.keys(patch).length ? patch : null;
-}
-
-async function syncPricingDetails(clientOrPool, propertyId, body) {
-    const patch = pricingDetailsPatch(body);
-    if (!patch) return;
-    await clientOrPool.query(
-        `UPDATE properties
-         SET details = COALESCE(details, '{}'::jsonb) || $1::jsonb, updated_at = NOW()
-         WHERE id::text = $2`,
-        [JSON.stringify(patch), String(propertyId)],
-    );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
