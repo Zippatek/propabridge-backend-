@@ -1669,6 +1669,8 @@ async function ensureVerificationOutcomes() {
 async function ensureAppointmentNoShowStatus() {
     const client = await pool.connect();
     try {
+        // Drop the old CHECK first so we can normalise outliers that would
+        // block the widened constraint (seen on first prod deploy of 062).
         await client.query(`
             DO $$
             BEGIN
@@ -1679,6 +1681,32 @@ async function ensureAppointmentNoShowStatus() {
               ) THEN
                 ALTER TABLE appointments DROP CONSTRAINT appointments_status_check;
               END IF;
+            END $$;
+        `).catch(() => {});
+
+        const normalized = await client.query(`
+            UPDATE appointments
+               SET status = 'cancelled'
+             WHERE status IS NULL
+                OR TRIM(status) = ''
+                OR LOWER(TRIM(status)) NOT IN (
+                    'pending', 'confirmed', 'completed', 'cancelled', 'canceled',
+                    'no_show', 'noshow', 'no show'
+                )
+        `).catch(() => ({ rowCount: 0 }));
+
+        await client.query(`
+            UPDATE appointments SET status = 'pending'   WHERE LOWER(TRIM(status)) = 'pending'   AND status <> 'pending';
+            UPDATE appointments SET status = 'confirmed' WHERE LOWER(TRIM(status)) = 'confirmed' AND status <> 'confirmed';
+            UPDATE appointments SET status = 'completed' WHERE LOWER(TRIM(status)) = 'completed' AND status <> 'completed';
+            UPDATE appointments SET status = 'cancelled' WHERE LOWER(TRIM(status)) IN ('cancelled','canceled') AND status <> 'cancelled';
+            UPDATE appointments SET status = 'no_show'
+             WHERE LOWER(TRIM(REPLACE(status, ' ', '_'))) IN ('no_show','noshow') AND status <> 'no_show';
+        `).catch(() => {});
+
+        await client.query(`
+            DO $$
+            BEGIN
               IF NOT EXISTS (
                 SELECT 1 FROM pg_constraint
                  WHERE conrelid = 'appointments'::regclass
@@ -1690,6 +1718,9 @@ async function ensureAppointmentNoShowStatus() {
               END IF;
             END $$;
         `);
+        if ((normalized.rowCount || 0) > 0) {
+            console.log(`[Startup] appointment status normalised: ${normalized.rowCount} outlier row(s) → cancelled`);
+        }
     } catch (e) {
         console.error('[Startup] appointment no_show safeguard skipped (non-fatal):', e.message);
     } finally {
