@@ -273,10 +273,113 @@ async function checkPriceReasonableness(client, v) {
     });
 }
 
+/**
+ * Two listings whose pins sit within 30 m are very likely the same physical
+ * property — the same-property-two-sellers case buyers care about most. This is
+ * a finding, never an automatic rejection: real estates legitimately stack units
+ * inside 30 m, and two address-derived pins on one street collide by design.
+ *
+ * Severity follows pin provenance. If both sides are address-derived (geocode /
+ * unknown) the collision is expected and we record it as `info`. If either side
+ * has an observed pin (capture GPS, field GPS, an ops correction) the collision
+ * is meaningful and becomes a reviewer-visible `flag`.
+ *
+ * Uses the existing idx_lv_centroid GIST index. Where a listing has no polygon
+ * we stamp its centroid from the property pin so the index can see it — never
+ * overwriting a centroid derived from a drawn polygon.
+ */
+const NEAR_DUPLICATE_RADIUS_M = 30;
+const WEAK_PIN_SOURCES = new Set(['geocode', 'unknown', 'import', null, undefined, '']);
+
+async function checkNearDuplicatePin(client, v) {
+    const { rows: self } = await client.query(
+        `SELECT lv.plot_polygon IS NOT NULL          AS has_polygon,
+                lv.centroid IS NOT NULL              AS has_centroid,
+                ST_Y(lv.centroid::geometry)          AS centroid_lat,
+                ST_X(lv.centroid::geometry)          AS centroid_lng,
+                p.latitude, p.longitude, p.pin_source
+         FROM listing_verifications lv
+         LEFT JOIN properties p
+                ON p.property_id = lv.listing_id OR p.id::text = lv.listing_id::text
+         WHERE lv.id = $1`,
+        [v.id]
+    );
+    const row = self[0];
+    if (!row) return null;
+
+    const lat = row.centroid_lat != null ? Number(row.centroid_lat)
+        : (row.latitude != null ? Number(row.latitude) : null);
+    const lng = row.centroid_lng != null ? Number(row.centroid_lng)
+        : (row.longitude != null ? Number(row.longitude) : null);
+    if (lat == null || lng == null || !Number.isFinite(lat) || !Number.isFinite(lng)) {
+        return null; // no coordinate — absence of data, not a finding
+    }
+
+    // Make this listing visible to the spatial index for future comparisons.
+    if (!row.has_centroid && !row.has_polygon) {
+        await client.query(
+            `UPDATE listing_verifications
+             SET centroid = ST_SetSRID(ST_MakePoint($2, $3), 4326)::geography,
+                 updated_at = NOW()
+             WHERE id = $1 AND plot_polygon IS NULL`,
+            [v.id, lng, lat]
+        );
+    }
+
+    const { rows: near } = await client.query(
+        `SELECT lv.id, lv.listing_id::text AS listing_id,
+                ROUND(ST_Distance(
+                    lv.centroid,
+                    ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography
+                )::numeric, 1) AS distance_m,
+                p.pin_source,
+                p.title AS listing_title
+         FROM listing_verifications lv
+         LEFT JOIN properties p
+                ON p.property_id = lv.listing_id OR p.id::text = lv.listing_id::text
+         WHERE lv.id <> $3
+           AND lv.listing_id::text <> $4
+           AND lv.centroid IS NOT NULL
+           AND ST_DWithin(
+                   lv.centroid,
+                   ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography,
+                   $5
+               )
+         ORDER BY distance_m ASC
+         LIMIT 10`,
+        [lng, lat, v.id, String(v.listing_id), NEAR_DUPLICATE_RADIUS_M]
+    );
+    if (near.length === 0) return null;
+
+    const selfPinWeak = WEAK_PIN_SOURCES.has(row.pin_source || null);
+    const anyObserved = !selfPinWeak || near.some((n) => !WEAK_PIN_SOURCES.has(n.pin_source || null));
+    const severity = anyObserved ? 'flag' : 'info';
+    const closest = near[0];
+
+    return {
+        code: 'pin.near_duplicate',
+        severity,
+        section: 2,
+        message: anyObserved
+            ? `${near.length} other listing(s) sit within ${NEAR_DUPLICATE_RADIUS_M} m of this pin — closest ${closest.distance_m} m. At least one pin was observed on site, so this may be the same property listed twice.`
+            : `${near.length} other listing(s) sit within ${NEAR_DUPLICATE_RADIUS_M} m of this pin — closest ${closest.distance_m} m. All pins here are address-derived, so this is expected on a shared street or estate and is recorded for context only.`,
+        payload: {
+            radius_m: NEAR_DUPLICATE_RADIUS_M,
+            self_pin_source: row.pin_source || 'unknown',
+            matches: near.map((n) => ({
+                listing_id: n.listing_id,
+                distance_m: Number(n.distance_m),
+                pin_source: n.pin_source || 'unknown',
+            })),
+        },
+    };
+}
+
 const ALL_CHECKS = [
     checkTitleEvidence,
     checkTitleHolderMatchesSeller,
     checkDuplicatePlot,
+    checkNearDuplicatePin,
     checkNeighborhoodCatalog,
     checkBuiltUpAreaSane,
     checkPriceReasonableness,
@@ -1062,17 +1165,100 @@ async function runOpenBuildingsCheck(client, verificationId) {
     };
 }
 
+// ── Vision output hygiene ────────────────────────────────────────────────────
+//
+// Two artefacts observed in production, each previously costing the listing −10
+// via satellite.anomalies_detected:
+//   • "Imagery date displays as '©2026', indicating a future date." — the model
+//     reading Google's copyright watermark as a property anomaly.
+//   • "The JSON template requires 'footprints_overlaid': 16, but only 7 …" — the
+//     model narrating its own instructions back at us.
+// Neither says anything about the property. The prompt now forbids both, and
+// this filter is the belt to that braces: model output is untrusted input.
+
+const VISION_NOISE_PATTERNS = [
+    // Map furniture, attribution and imagery-date overlays
+    /©|\(c\)\s*\d{4}|\bcopyright\b/i,
+    /\bwatermark\b/i,
+    /\bimagery\s+date\b/i,
+    /\battribution\b/i,
+    /\bgoogle\b.*\b(logo|label|overlay|watermark|branding|maps)\b/i,
+    /\bscale\s+bar\b/i,
+    // The model describing its own instructions or output contract
+    /\bjson\b/i,
+    /\btemplate\b/i,
+    /\bschema\b/i,
+    /\bprompt\b/i,
+    /\binstruction/i,
+    /"[a-z_]+"\s*:/,
+    /\b(footprints_overlaid|structures_visible|property_type_match|construction_stage|ai_summary)\b/i,
+    /\b(field|key|value|placeholder)\b.*\b(requires?|expects?|specified|stated)\b/i,
+    /\brequires?\b.*\b(field|key|value)\b/i,
+    // Angle-bracket placeholders echoed straight out of the prompt, e.g.
+    // "<short strings about the property only>".
+    /<[^>]{3,}>/,
+    // Non-substantive filler
+    /^(none|n\/?a|null|nil|no anomalies?( detected| found)?|nothing( notable)?|-+|\.+)$/i,
+    // The model reporting it cannot see well enough — that is our coverage gap,
+    // not a risk to charge the seller for. Matches either word order
+    // ("imagery is low resolution" and "low resolution imagery").
+    /\b(image|imagery|resolution|photo|pixel)\b[^.]{0,40}\b(too )?(low|poor|blurry|unclear|insufficient|coarse)\b/i,
+    /\b(too )?(low|poor|blurry|unclear|insufficient|coarse)\b[^.]{0,20}\b(image|imagery|resolution|photo|pixel)/i,
+    /\bcannot (tell|determine|assess|confirm|verify)\b/i,
+    /\b(unable|impossible) to (tell|determine|assess|confirm|verify)\b/i,
+    /\b(not|un)(clear|certain)\b.*\bfrom (the )?(image|imagery|satellite)/i,
+];
+
 /**
- * runSatelliteVisionCheck(client, verificationId)
- *
- * The persisted, listing-attached version of the admin "manual-satellite-analysis"
- * sandbox. Pulls the listing's coordinates / polygon / type from the DB, runs the
- * Gemini dual-image (satellite + Street View) reconciliation against the Open
- * Buildings footprints, and writes the result as section-10 findings + §10 audit
- * fields. Best-effort: returns a status object instead of throwing when keys or
- * geometry are missing.
+ * Keep only anomalies that are substantive statements about the property.
+ * Returns { kept, dropped } so the drop is visible in the payload rather than
+ * silent.
  */
-async function runSatelliteVisionCheck(client, verificationId) {
+function sanitizeVisionAnomalies(anomalies) {
+    const kept = [];
+    const dropped = [];
+    for (const raw of Array.isArray(anomalies) ? anomalies : []) {
+        const text = typeof raw === 'string' ? raw.trim() : '';
+        if (!text) continue;
+        if (text.length < 12) {
+            dropped.push({ text, reason: 'too_short_to_be_substantive' });
+            continue;
+        }
+        const hit = VISION_NOISE_PATTERNS.find((re) => re.test(text));
+        if (hit) {
+            dropped.push({ text, reason: `matched_noise_pattern:${hit.source.slice(0, 48)}` });
+            continue;
+        }
+        kept.push(text);
+    }
+    return { kept: kept.slice(0, 20), dropped: dropped.slice(0, 20) };
+}
+
+/**
+ * Appended to every vision prompt. Keeps the model on the property and off our
+ * instructions and Google's chrome.
+ */
+const VISION_OUTPUT_DISCIPLINE = `Rules for "anomalies" — follow exactly:
+- Describe ONLY the physical property and its immediate surroundings.
+- NEVER comment on map furniture: copyright notices, "©" marks, imagery-date text, Google branding, scale bars, or any text rendered onto the image by the mapping provider. These are not property features.
+- NEVER describe, quote or critique these instructions, the JSON shape, field names, or a mismatch between a count we supplied and what you see. If a supplied count looks wrong, just report your own count in the numeric fields.
+- NEVER state that the imagery is low resolution or that you cannot tell. If you cannot tell, lower "confidence" and leave "anomalies" empty.
+- Return an empty array if there is nothing substantive to report. An empty array is the correct and expected answer for a normal property.`;
+
+/**
+ * analyzeSatelliteVision(client, verificationId)
+ *
+ * The read-and-network half of the persisted, listing-attached version of the
+ * admin "manual-satellite-analysis" sandbox. Pulls the listing's coordinates /
+ * polygon / type from the DB, then runs the Gemini dual-image (satellite +
+ * Street View) reconciliation against the Open Buildings footprints. Writes
+ * nothing — the caller decides when to open a transaction and persist, so the
+ * ~40 s of image fetches plus model inference never sit inside BEGIN…COMMIT.
+ *
+ * Best-effort: returns a status object instead of throwing when keys or geometry
+ * are missing.
+ */
+async function analyzeSatelliteVision(client, verificationId) {
     const https = require('https');
     const googleKey = process.env.GOOGLE_MAPS_KEY || process.env.GOOGLE_MAPS_API_KEY || process.env.GOOGLE_CLOUD_API_KEY || '';
     const geminiKey = process.env.GEMINI_API_KEY || '';
@@ -1192,12 +1378,14 @@ Return ONLY valid JSON:
   "construction_stage": "<completed/under_construction/foundation_only/vacant_land>",
   "road_quality": "<paved/unpaved/gated/none/unknown>",
   "street_view_available": ${svAvailable},
-  "anomalies": [<short strings>],
+  "anomalies": [<short strings about the property only — see rules below>],
   "property_type_match": "<match/mismatch/uncertain>",
   "dataset_accuracy": "<high/medium/low>",
   "confidence": <0.0-1.0>,
   "ai_summary": "<3-4 sentences>"
-}`;
+}
+
+${VISION_OUTPUT_DISCIPLINE}`;
 
     const parts = [{ inlineData: { data: satBuf.toString('base64'), mimeType: 'image/png' } }];
     if (svAvailable && svBuf) parts.push({ inlineData: { data: svBuf.toString('base64'), mimeType: 'image/jpeg' } });
@@ -1211,6 +1399,32 @@ Return ONLY valid JSON:
     } catch (e) {
         return { status: 'error', note: `Gemini failed: ${e.message}` };
     }
+
+    // Model output is untrusted input. Strip watermark readings and prompt
+    // narration before anything becomes a finding or a persisted anomaly.
+    const anomalyHygiene = sanitizeVisionAnomalies(analysis.anomalies);
+    analysis.anomalies = anomalyHygiene.kept;
+    analysis.anomalies_dropped = anomalyHygiene.dropped;
+
+    return {
+        status: 'complete',
+        analysis,
+        property_type: propType,
+        is_land: isLand,
+        street_view_available: svAvailable,
+        anomalies_dropped: anomalyHygiene.dropped.length,
+    };
+}
+
+/**
+ * Persist the outcome of analyzeSatelliteVision. Pure writes, no network — safe
+ * to run inside a short transaction after the ~40 s Gemini round trip finished.
+ */
+async function persistSatelliteVisionResult(client, verificationId, result) {
+    if (!result || result.status !== 'complete' || !result.analysis) return result;
+    const analysis = result.analysis;
+    const propType = result.property_type || 'property';
+    const isLand = !!result.is_land;
 
     // 5. Derive findings.
     const toWrite = [];
@@ -1234,9 +1448,13 @@ Return ONLY valid JSON:
         toWrite.push({ code: 'satellite.dataset_drift', severity: 'flag',
             message: `${analysis.footprints_misaligned} overlaid footprint(s) appear offset from actual buildings.` });
     }
-    if (Array.isArray(analysis.anomalies) && analysis.anomalies.length > 0) {
-        toWrite.push({ code: 'satellite.anomalies_detected', severity: 'flag',
-            message: `AI flagged: ${analysis.anomalies.join('; ')}` });
+    // Free-text model observations are reviewer-visible but score 0. We have no
+    // labelled evidence that an arbitrary vision sentence predicts a bad outcome,
+    // and −10 per sentence was an uncalibrated guess. Revisit once Track C
+    // (verification_outcomes) can tell us whether these correlate with anything.
+    if (analysis.anomalies.length > 0) {
+        toWrite.push({ code: 'satellite.anomalies_detected', severity: 'info',
+            message: `AI observed: ${analysis.anomalies.join('; ')}` });
     }
     if (Number(analysis.structures_visible) > 0 && analysis.property_type_match !== 'mismatch') {
         toWrite.push({ code: 'satellite.structures_confirmed', severity: 'info',
@@ -1269,12 +1487,23 @@ Return ONLY valid JSON:
             analysis.confidence != null ? Number(analysis.confidence) : null,
             ['completed', 'under_construction'].includes(analysis.construction_stage) ? true
                 : (analysis.construction_stage === 'vacant_land' ? false : null),
-            Array.isArray(analysis.anomalies) ? analysis.anomalies.slice(0, 20) : [],
+            analysis.anomalies,
             verificationId,
         ]
     );
 
-    return { status: 'complete', analysis, findings_written: toWrite.length, street_view_available: svAvailable };
+    return { ...result, findings_written: toWrite.length };
+}
+
+/**
+ * Analyse then persist in one call. Kept for callers that are not inside a
+ * transaction; the recheck endpoint uses the two phases separately so the Gemini
+ * round trip does not hold a pooled connection open inside BEGIN…COMMIT.
+ */
+async function runSatelliteVisionCheck(client, verificationId) {
+    const analysed = await analyzeSatelliteVision(client, verificationId);
+    if (!analysed || analysed.status !== 'complete') return analysed;
+    return persistSatelliteVisionResult(client, verificationId, analysed);
 }
 
 /**
@@ -1301,6 +1530,13 @@ Return ONLY valid JSON:
  *   floored at 0, ceil 100.
  *
  * Bands: provisional (coverage gap) · high ≥80 · medium ≥55 · low <55
+ *
+ * Risk clusters: correlated findings are penalised ONCE, at their strongest
+ * member. `footprint.no_buildings_detected`, `satellite.vacant_land` and
+ * `satellite.type_mismatch` are three views of one fact ("no building here") and
+ * counting them three times floored real listings to 0, which destroyed triage
+ * resolution exactly where it matters. Dataset-quality findings are OUR data
+ * problem and are never scored against the seller.
  */
 const TRUST_PENALTIES = {
     open:         { block: 35, flag: 10, info: 0 },
@@ -1308,6 +1544,153 @@ const TRUST_PENALTIES = {
     acknowledged: { block: 0,  flag: 0,  info: 0 },
     resolved:     { block: 0,  flag: 0,  info: 0 },
 };
+
+const RISK_CLUSTERS = {
+    existence: [
+        'footprint.no_buildings_detected',
+        'satellite.vacant_land',
+        'satellite.type_mismatch',
+        'satellite.foundation_only',
+        'geo.temporal_no_structure',
+        'geo.building_exists',
+        'no_structure_detected',
+        'structure_outside_polygon',
+    ],
+    location: [
+        'geo.centroid_drift',
+        'media.gps_mismatch',
+        'pin.near_duplicate',
+    ],
+    media_integrity: [
+        'media.duplicate_hash',
+        'media.synthetic_suspect',
+        'capture.anti_spoof_fail',
+    ],
+    title_documents: [
+        'missing_title_file_no',
+        'missing_title_type',
+        'title_holder_mismatch',
+        'title.ocr_mismatch',
+        'title.doc_reused',
+    ],
+    market: [
+        'PRICE_ABOVE_MARKET',
+        'PRICE_BELOW_MARKET',
+        'PRICE_INSUFFICIENT_COMPS',
+    ],
+    // Our reference datasets disagreeing with reality says nothing about the
+    // seller. Scoring these was a category error.
+    dataset_quality: [
+        'satellite.dataset_drift',
+        'satellite.dataset_phantom_buildings',
+        'footprint.coverage_very_high',
+        'footprint.coverage_very_low',
+    ],
+};
+
+const UNSCORED_CLUSTERS = new Set(['dataset_quality']);
+
+const CLUSTER_BY_CODE = new Map();
+for (const [cluster, codes] of Object.entries(RISK_CLUSTERS)) {
+    for (const code of codes) CLUSTER_BY_CODE.set(code, cluster);
+}
+
+function trustPenaltyPoints(finding) {
+    const byState = TRUST_PENALTIES[finding.state] || TRUST_PENALTIES.open;
+    return byState[finding.severity] || 0;
+}
+
+/**
+ * Group findings into risk clusters. Anything without a declared cluster keeps
+ * its own singleton group, so unclustered codes score exactly as before.
+ */
+function groupFindingsByCluster(findings) {
+    const groups = new Map();
+    for (const f of findings) {
+        const code = String(f.code || '');
+        const key = CLUSTER_BY_CODE.get(code) || `code:${code}`;
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(f);
+    }
+    return groups;
+}
+
+/**
+ * One penalty per risk cluster, taken at the cluster's strongest member.
+ * Returns the applied penalties, the ones absorbed by clustering (kept for the
+ * admin breakdown so the arithmetic stays auditable), and the cluster ledger.
+ */
+function scoreFindingClusters(findings) {
+    let score = 100;
+    const penalties = [];
+    const suppressed = [];
+    const clusters = [];
+
+    for (const [key, members] of groupFindingsByCluster(findings)) {
+        const named = !key.startsWith('code:');
+        const ranked = members
+            .map((f) => ({ finding: f, points: trustPenaltyPoints(f) }))
+            .sort((a, b) => b.points - a.points);
+        const strongest = ranked[0];
+        if (!strongest) continue;
+
+        if (named && UNSCORED_CLUSTERS.has(key)) {
+            for (const m of ranked) {
+                if (m.points > 0) {
+                    suppressed.push({
+                        code: m.finding.code,
+                        severity: m.finding.severity,
+                        state: m.finding.state,
+                        points: 0,
+                        cluster: key,
+                        reason: 'dataset_quality_is_our_gap_not_seller_risk',
+                    });
+                }
+            }
+            clusters.push({
+                cluster: key,
+                members: members.map((f) => String(f.code)),
+                applied_code: null,
+                points: 0,
+                reason: 'dataset_quality_is_our_gap_not_seller_risk',
+            });
+            continue;
+        }
+
+        if (strongest.points > 0) {
+            score -= strongest.points;
+            penalties.push({
+                code: strongest.finding.code,
+                severity: strongest.finding.severity,
+                state: strongest.finding.state,
+                points: -strongest.points,
+                cluster: named ? key : null,
+            });
+        }
+        for (const m of ranked.slice(1)) {
+            if (m.points > 0) {
+                suppressed.push({
+                    code: m.finding.code,
+                    severity: m.finding.severity,
+                    state: m.finding.state,
+                    points: 0,
+                    cluster: named ? key : null,
+                    reason: `correlated_with_${strongest.finding.code}`,
+                });
+            }
+        }
+        if (named) {
+            clusters.push({
+                cluster: key,
+                members: members.map((f) => String(f.code)),
+                applied_code: strongest.finding.code,
+                points: strongest.points > 0 ? -strongest.points : 0,
+            });
+        }
+    }
+
+    return { score, penalties, suppressed, clusters };
+}
 
 async function computeTrustScore(client, verificationId) {
     const { rows: vr } = await client.query(
@@ -1324,17 +1707,8 @@ async function computeTrustScore(client, verificationId) {
         [verificationId]
     );
 
-    // 1. Penalty accumulation.
-    let score = 100;
-    const penalties = [];
-    for (const f of findings) {
-        const byState = TRUST_PENALTIES[f.state] || TRUST_PENALTIES.open;
-        const points = byState[f.severity] || 0;
-        if (points > 0) {
-            score -= points;
-            penalties.push({ code: f.code, severity: f.severity, state: f.state, points: -points });
-        }
-    }
+    // 1. Penalty accumulation — once per risk cluster, at its strongest member.
+    let { score, penalties, suppressed, clusters } = scoreFindingClusters(findings);
 
     // 2. Coverage — which automated check families actually ran.
     const coverage = {
@@ -1344,18 +1718,22 @@ async function computeTrustScore(client, verificationId) {
     };
 
     // 3. Provisional cap — never vouch beyond what we measured.
+    const noSpatialCoverage = !coverage.geospatial && !coverage.satellite;
     let capped = false;
     let cap_reason = null;
-    if (!coverage.geospatial && !coverage.satellite) {
-        if (score > 75) { score = 75; capped = true; cap_reason = 'no_geospatial_or_satellite_check'; }
+    if (noSpatialCoverage) {
+        cap_reason = 'no_geospatial_or_satellite_check';
+        if (score > 75) { score = 75; capped = true; }
     } else if (!coverage.geospatial || !coverage.satellite) {
         if (score > 88) { score = 88; capped = true; cap_reason = 'partial_automated_coverage'; }
     }
 
     score = Math.max(0, Math.min(100, Math.round(score)));
 
+    // Band follows coverage, not whether the numeric cap happened to bite. A
+    // listing scoring 65 with no spatial check is not 'medium' — nothing was measured.
     let band;
-    if (capped && !coverage.geospatial && !coverage.satellite) band = 'provisional';
+    if (noSpatialCoverage) band = 'provisional';
     else if (score >= 80) band = 'high';
     else if (score >= 55) band = 'medium';
     else band = 'low';
@@ -1363,6 +1741,10 @@ async function computeTrustScore(client, verificationId) {
     const breakdown = {
         base: 100,
         penalties,
+        // Findings absorbed by clustering, kept so the arithmetic is auditable
+        // in the admin pane rather than silently disappearing.
+        penalties_suppressed: suppressed,
+        clusters,
         coverage,
         capped,
         cap_reason,
@@ -1392,8 +1774,17 @@ module.exports = {
     runGeospatialCheck,
     runOpenBuildingsCheck,
     runSatelliteVisionCheck,
+    analyzeSatelliteVision,
+    persistSatelliteVisionResult,
+    sanitizeVisionAnomalies,
+    VISION_OUTPUT_DISCIPLINE,
     ensureVerificationRow,
     computeTrustScore,
+    scoreFindingClusters,
+    RISK_CLUSTERS,
+    CLUSTER_BY_CODE,
+    UNSCORED_CLUSTERS,
     checkPriceReasonableness,
+    checkNearDuplicatePin,
     isPriceFindingCode,
 };

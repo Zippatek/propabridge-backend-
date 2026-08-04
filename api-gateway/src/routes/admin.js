@@ -601,6 +601,81 @@ router.patch('/listings/:id', verifyAdminRole, async (req, res) => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Verification coverage KPI
+// ─────────────────────────────────────────────────────────────────────────────
+// The one number that says whether the verification pipeline can actually see
+// the listings it is scoring: how many live listings carry a usable coordinate,
+// and how many have a VOS tier. Before the pin backfill, 58 of 62 listings with
+// a perfectly good geocoded pin in location_intel had NULL latitude/longitude,
+// so every spatial check silently skipped and every score sat on the 75
+// provisional cap. This endpoint is how we watch that it stays fixed.
+router.get('/verifications-coverage', verifyAdminRole, async (req, res) => {
+    try {
+        const { verificationCoverageSnapshot } = require('../db/auto-migrate');
+        const { outcomeLabelCounts } = require('../services/verificationOutcomes');
+        const [coverage, outcomes] = await Promise.all([
+            verificationCoverageSnapshot(),
+            outcomeLabelCounts(pool),
+        ]);
+
+        // Field-job evidence gate: how many public "Field-verified" claims are
+        // actually backed by evidence.
+        let qaGate = null;
+        try {
+            const { rows } = await pool.query(
+                `SELECT COUNT(*)::int AS qa_pass_total,
+                        COUNT(*) FILTER (WHERE qa_evidence_ok IS TRUE)::int  AS evidence_ok,
+                        COUNT(*) FILTER (WHERE qa_evidence_ok IS FALSE)::int AS badge_withheld,
+                        COUNT(*) FILTER (WHERE qa_evidence_ok IS NULL)::int  AS ungated
+                   FROM field_jobs
+                  WHERE status = 'qa_pass'`
+            );
+            qaGate = rows[0] || null;
+        } catch (e) {
+            qaGate = { error: e.message };
+        }
+
+        // Trust band distribution — the honest read on how much we can vouch for.
+        let bands = [];
+        try {
+            const { rows } = await pool.query(
+                `SELECT COALESCE(trust_score_band, 'unscored') AS band,
+                        COUNT(*)::int AS n,
+                        ROUND(AVG(trust_score))::int AS avg_score
+                   FROM listing_verifications
+                  GROUP BY 1
+                  ORDER BY n DESC`
+            );
+            bands = rows;
+        } catch (e) {
+            bands = [{ error: e.message }];
+        }
+
+        res.json({
+            coverage,
+            trust_bands: bands,
+            field_job_qa_gate: qaGate,
+            outcome_labels: outcomes,
+            generated_at: new Date().toISOString(),
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// Manual catch-up sweep for outcome labels. Runs at boot too; this is here so the
+// founder can force it after an ops change without waiting for a redeploy.
+router.post('/verifications-coverage/sweep-outcomes', verifyAdminRole, async (req, res) => {
+    try {
+        const { sweepOutcomeLabels } = require('../services/verificationOutcomes');
+        const result = await sweepOutcomeLabels(pool);
+        res.json(result);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Verification queue
 // ─────────────────────────────────────────────────────────────────────────────
 // One inbox. Each row is a listing waiting for a decision. The reviewer sees
@@ -801,8 +876,28 @@ router.post('/verifications/:listingId/geospatial-recheck', verifyAdminRole, asy
     }
 });
 
-// Re-run all automated checks for a listing (anomaly + Open Buildings footprint).
+// Re-run all automated checks for a listing (anomaly + Open Buildings footprint
+// + satellite vision).
+//
+// Three phases, deliberately. The satellite vision check makes two HTTPS image
+// fetches plus a Gemini generation — ~40 s measured in production. Running that
+// inside BEGIN…COMMIT held a pooled Cloud SQL connection open across 40 s of
+// network I/O for every recheck, which is a plausible cause of intermittent
+// recheck failure under any concurrency.
+//
+//   Phase 1 (transaction)  fast DB-only checks, commit, release the connection.
+//   Phase 2 (no DB)        image fetches + Gemini. Nothing held.
+//   Phase 3 (transaction)  persist the vision result, recompute trust, commit.
+//
+// Phase 1 is durable on its own: if phase 2 or 3 fails, the anomaly and
+// footprint findings from phase 1 are already saved.
 router.post('/verifications/:listingId/recheck', verifyAdminRole, async (req, res) => {
+    let verificationId = null;
+    let findings = [];
+    let footprintResult = null;
+    let trust = null;
+
+    // ── Phase 1: fast checks in a short transaction ──────────────────────────
     const client = await pool.connect();
     try {
         await client.query('BEGIN');
@@ -813,18 +908,18 @@ router.post('/verifications/:listingId/recheck', verifyAdminRole, async (req, re
             return res.status(404).json({ error: 'Property not found' });
         }
 
-        const verificationId = await verification.ensureVerificationRow(client, listingId);
+        verificationId = await verification.ensureVerificationRow(client, listingId);
         if (!verificationId) {
             await client.query('ROLLBACK');
             return res.status(404).json({ error: 'Property not found' });
         }
 
-        // Run existing anomaly checks (price/sqm, title evidence, duplicate plot, etc.).
-        const findings = await verification.runAnomalyChecks(client, verificationId);
+        // Run existing anomaly checks (price/sqm, title evidence, duplicate plot,
+        // near-duplicate pin, etc.).
+        findings = await verification.runAnomalyChecks(client, verificationId);
 
         // Run Google Open Buildings footprint check and persist findings.
         // Best-effort: SAVEPOINT so a SQL error does not poison the outer txn.
-        let footprintResult = null;
         try {
             footprintResult = await withSavepoint(client, 'sp_recheck_footprint', () =>
                 verification.runOpenBuildingsCheck(client, verificationId)
@@ -833,28 +928,45 @@ router.post('/verifications/:listingId/recheck', verifyAdminRole, async (req, re
             console.warn('[recheck] Open Buildings check failed (non-fatal):', e.message);
         }
 
-        // Satellite + Street View vision (Gemini). Best-effort — persists its own
-        // findings + §10 fields. A failure here must not abort the recheck.
-        let satelliteResult = null;
-        try {
-            satelliteResult = await withSavepoint(client, 'sp_recheck_satellite', () =>
-                verification.runSatelliteVisionCheck(client, verificationId)
-            );
-        } catch (e) {
-            console.warn('[recheck] Satellite vision check failed (non-fatal):', e.message);
-        }
-
-        // Roll everything up into the composite trust score.
-        const trust = await verification.computeTrustScore(client, verificationId);
-
+        trust = await verification.computeTrustScore(client, verificationId);
         await client.query('COMMIT');
-        res.json({ findings, footprint_check: footprintResult, satellite_check: satelliteResult, trust });
     } catch (err) {
         try { await client.query('ROLLBACK'); } catch { /* ignore */ }
-        res.status(500).json({ error: err.message });
-    } finally {
         client.release();
+        return res.status(500).json({ error: err.message });
     }
+    client.release();
+
+    // ── Phase 2: satellite + Street View vision, no DB connection held ───────
+    let satelliteResult = null;
+    try {
+        satelliteResult = await verification.analyzeSatelliteVision(pool, verificationId);
+    } catch (e) {
+        console.warn('[recheck] Satellite vision analysis failed (non-fatal):', e.message);
+        satelliteResult = { status: 'error', note: e.message };
+    }
+
+    // ── Phase 3: persist the vision result + recompute trust ─────────────────
+    if (satelliteResult && satelliteResult.status === 'complete') {
+        const writeClient = await pool.connect();
+        try {
+            await writeClient.query('BEGIN');
+            satelliteResult = await verification.persistSatelliteVisionResult(
+                writeClient,
+                verificationId,
+                satelliteResult
+            );
+            trust = await verification.computeTrustScore(writeClient, verificationId);
+            await writeClient.query('COMMIT');
+        } catch (e) {
+            try { await writeClient.query('ROLLBACK'); } catch { /* ignore */ }
+            console.warn('[recheck] Satellite vision persist failed (non-fatal):', e.message);
+        } finally {
+            writeClient.release();
+        }
+    }
+
+    res.json({ findings, footprint_check: footprintResult, satellite_check: satelliteResult, trust });
 });
 
 // Resolve a single finding. Reviewer says either 'resolved' (the issue was
@@ -1921,7 +2033,9 @@ Return ONLY valid JSON in this exact shape — all counts refer to ONLY what's i
   "data_sources_summary": "<1 sentence summarising which data sources corroborate your findings>",
   "confidence": <0.0–1.0>,
   "ai_summary": "<4–5 sentences: (1) what's visible inside the boundary from current satellite imagery, (2) what Street View shows at ground level, (3) the area character based on address/landmarks, (4) how well the reference dataset overlays match reality, (5) whether the location supports a genuine ${propType} listing>"
-}`;
+}
+
+${verification.VISION_OUTPUT_DISCIPLINE}`;
 
         // Build the content parts
         const contentParts = [
@@ -1939,6 +2053,13 @@ Return ONLY valid JSON in this exact shape — all counts refer to ONLY what's i
         try { analysis = JSON.parse(raw); } catch {
             return res.status(500).json({ error: 'Gemini returned non-JSON.', raw });
         }
+
+        // Model output is untrusted input. Strip watermark readings ("Imagery date
+        // displays as '©2026'") and prompt narration before anything becomes a
+        // finding — both were observed in production, each costing the listing −10.
+        const anomalyHygiene = verification.sanitizeVisionAnomalies(analysis.anomalies);
+        analysis.anomalies = anomalyHygiene.kept;
+        analysis.anomalies_dropped = anomalyHygiene.dropped;
 
         // 5. Derive findings — live ground truth framing
         const findings = [];
@@ -1968,9 +2089,12 @@ Return ONLY valid JSON in this exact shape — all counts refer to ONLY what's i
             findings.push({ code: 'satellite.live_confirmed_structures', severity: 'info', state: 'pass',
                 message: `${analysis.buildings_confirmed_live_only} structure(s) confirmed by live satellite analysis — not yet indexed in reference datasets. This is normal for recent construction.` });
         }
+        // Free-text model observations are reviewer-visible but score nothing. We
+        // have no labelled evidence that an arbitrary vision sentence predicts a bad
+        // outcome, and −10 per sentence was an uncalibrated guess.
         if ((analysis.anomalies || []).length > 0) {
-            findings.push({ code: 'satellite.anomalies_detected', severity: 'flag', state: 'fail',
-                message: `AI flagged: ${analysis.anomalies.join('; ')}` });
+            findings.push({ code: 'satellite.anomalies_detected', severity: 'info', state: 'pass',
+                message: `AI observed: ${analysis.anomalies.join('; ')}` });
         }
         if (analysis.structures_visible > 0 && analysis.property_type_match !== 'mismatch') {
             const accNote = analysis.dataset_accuracy
@@ -1983,6 +2107,7 @@ Return ONLY valid JSON in this exact shape — all counts refer to ONLY what's i
         return res.json({
             analysis,
             findings,
+            anomalies_dropped: anomalyHygiene.dropped,
             overlay_count: totalRefFootprints,
             location: locationContext,
             street_view_available: streetViewAvailable,

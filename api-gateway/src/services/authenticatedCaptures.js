@@ -9,6 +9,7 @@ const { v4: uuidv4 } = require('uuid');
 const { pool } = require('../config/database');
 const { sendWhatsApp, formatNigerianPhone } = require('./twilio');
 const { resolvePublicBase } = require('./fieldJobs');
+const { stampPropertyPin } = require('./pinProvenance');
 const {
     buildCaptureRequestMessage,
     buildCaptureReminderMessage,
@@ -518,21 +519,30 @@ async function syncCaptureEvidenceToProperty(session) {
             Number.isFinite(Number(s.lng)),
     );
     let gpsStamped = false;
+    let gpsStampSkipReason = null;
     if (gpsShots.length) {
         const avgLat =
             gpsShots.reduce((a, s) => a + Number(s.lat), 0) / gpsShots.length;
         const avgLng =
             gpsShots.reduce((a, s) => a + Number(s.lng), 0) / gpsShots.length;
-        const { rowCount } = await pool.query(
-            `UPDATE properties
-             SET latitude = COALESCE(latitude, $2),
-                 longitude = COALESCE(longitude, $3),
-                 updated_at = NOW()
-             WHERE id::text = $1
-               AND (latitude IS NULL OR longitude IS NULL)`,
-            [listingId, avgLat, avgLng],
-        );
-        gpsStamped = (rowCount || 0) > 0;
+        const accuracies = gpsShots
+            .map((s) => Number(s.accuracyM ?? s.accuracy_m))
+            .filter((n) => Number.isFinite(n) && n > 0);
+        // Device GPS at the property outranks a geocoded pin, so this may now
+        // replace an address-derived coordinate — but never an ops-set one.
+        const stamped = await stampPropertyPin(pool, listingId, {
+            lat: avgLat,
+            lng: avgLng,
+            source: 'capture_gps',
+            accuracyM: accuracies.length ? Math.max(...accuracies) : null,
+            observedAt: session.completedAt || null,
+            // A re-capture is a fresh physical reading of the same quality, so it
+            // may refresh an earlier capture_gps pin. It still cannot touch a
+            // manual/ops correction, which ranks higher.
+            allowEqual: true,
+        });
+        gpsStamped = stamped.written;
+        gpsStampSkipReason = stamped.written ? null : stamped.reason || null;
     }
 
     // Surface activity on intake without mutating WA draft photo array.
@@ -550,6 +560,7 @@ async function syncCaptureEvidenceToProperty(session) {
         listingId,
         mediaInserted,
         gpsStamped,
+        gpsStampSkipReason,
         shotCount: urls.length,
         gpsCount: gpsShots.length,
     };

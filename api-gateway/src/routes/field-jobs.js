@@ -171,14 +171,24 @@ adminRouter.post('/:id/redo', verifyAdminRole, async (req, res) => {
 
 adminRouter.patch('/:id', verifyAdminRole, async (req, res) => {
     try {
-        const { status, notes, issueCertificate } = req.body || {};
+        const { status, notes, issueCertificate, overrideEvidenceGate } = req.body || {};
         const result = await fieldJobs.updateJobStatus(req.params.id, {
             status,
             notes,
             issueCertificate,
+            overrideEvidenceGate,
         });
-        res.json({ job: result.job, issueCertificate: result.issueCertificate });
+        res.json({
+            job: result.job,
+            issueCertificate: result.issueCertificate,
+            qa_gate: result.qa_gate || null,
+        });
     } catch (err) {
+        // The evidence gate rejects with 422 + a machine-readable code so the
+        // dashboard can offer the explicit override instead of a bare failure.
+        if (err.code === 'qa_evidence_required') {
+            return res.status(422).json({ error: err.message, code: err.code, qa_gate: err.gate });
+        }
         res.status(errStatus(err)).json({ error: err.message });
     }
 });

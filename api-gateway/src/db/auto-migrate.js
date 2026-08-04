@@ -1485,8 +1485,285 @@ async function ensureListingPricingDetails() {
     }
 }
 
+/**
+ * Pin provenance + lat/lng backfill (migration 059), repeated on every boot.
+ *
+ * runStartupMigrations aborts the whole remaining queue if any earlier file
+ * fails, and this is the highest-value change in the verification pipeline — it
+ * is what makes the geospatial checks see coordinates we already hold. So it
+ * also runs as an unconditional, additive, idempotent safeguard.
+ *
+ * Returns the number of rows the backfill touched so the boot log can report it.
+ */
+async function ensurePinProvenance() {
+    const client = await pool.connect();
+    try {
+        await client.query(`
+            ALTER TABLE IF EXISTS properties
+                ADD COLUMN IF NOT EXISTS pin_source      VARCHAR,
+                ADD COLUMN IF NOT EXISTS pin_accuracy_m  NUMERIC,
+                ADD COLUMN IF NOT EXISTS pin_observed_at TIMESTAMPTZ;
+        `);
+        await client.query(`
+            DO $$
+            BEGIN
+              IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint WHERE conname = 'properties_pin_source_check'
+              ) THEN
+                ALTER TABLE properties
+                  ADD CONSTRAINT properties_pin_source_check
+                  CHECK (pin_source IS NULL OR pin_source IN (
+                      'capture_gps','field_gps','manual','ops_verified',
+                      'geocode','import','unknown'
+                  ));
+              END IF;
+            END $$;
+        `).catch(() => {});
+
+        // Existing coordinates keep their value — we only record that we cannot
+        // vouch for how they were obtained.
+        const unknown = await client.query(`
+            UPDATE properties
+               SET pin_source = 'unknown'
+             WHERE pin_source IS NULL
+               AND latitude IS NOT NULL
+               AND longitude IS NOT NULL;
+        `).catch(() => ({ rowCount: 0 }));
+
+        // Backfill only rows with no coordinate at all. Nigeria bounding box so
+        // a bad geocode cannot plant a pin somewhere impossible.
+        const backfilled = await client.query(`
+            UPDATE properties p
+               SET latitude        = (p.location_intel -> 'pin' ->> 'lat')::numeric,
+                   longitude       = (p.location_intel -> 'pin' ->> 'lng')::numeric,
+                   pin_source      = 'geocode',
+                   pin_observed_at = CASE
+                                         WHEN (p.location_intel ->> 'updated_at') ~ '^\\d{4}-'
+                                         THEN (p.location_intel ->> 'updated_at')::timestamptz
+                                         ELSE NOW()
+                                     END,
+                   updated_at      = NOW()
+             WHERE p.deleted_at IS NULL
+               AND (p.latitude IS NULL OR p.longitude IS NULL)
+               AND (p.location_intel -> 'pin' ->> 'lat') ~ '^-?\\d+(\\.\\d+)?$'
+               AND (p.location_intel -> 'pin' ->> 'lng') ~ '^-?\\d+(\\.\\d+)?$'
+               AND (p.location_intel -> 'pin' ->> 'lat')::numeric BETWEEN 4 AND 14
+               AND (p.location_intel -> 'pin' ->> 'lng')::numeric BETWEEN 2.5 AND 15;
+        `);
+
+        await client.query(`
+            CREATE INDEX IF NOT EXISTS idx_properties_pin_source
+                ON properties (pin_source) WHERE pin_source IS NOT NULL;
+        `).catch(() => {});
+
+        return {
+            provenance_stamped: unknown.rowCount || 0,
+            pins_backfilled: backfilled.rowCount || 0,
+        };
+    } catch (e) {
+        console.error('[Startup] pin provenance safeguard skipped (non-fatal):', e.message);
+        return { provenance_stamped: 0, pins_backfilled: 0, error: e.message };
+    } finally {
+        client.release();
+    }
+}
+
+/** Field-job QA evidence gate (migration 060). */
+async function ensureFieldJobQaGate() {
+    const client = await pool.connect();
+    try {
+        await client.query(`
+            ALTER TABLE IF EXISTS field_jobs
+                ADD COLUMN IF NOT EXISTS qa_evidence_ok     BOOLEAN,
+                ADD COLUMN IF NOT EXISTS qa_gate_reason     TEXT,
+                ADD COLUMN IF NOT EXISTS qa_gate_checked_at TIMESTAMPTZ;
+        `);
+        await client.query(`
+            UPDATE field_jobs
+               SET qa_evidence_ok = FALSE,
+                   qa_gate_reason = 'Downgraded by evidence gate: qa_pass was granted without real evidence and/or a complete checklist. Public Field-verified badge withheld until a Looker re-attends. Ops record preserved.',
+                   qa_gate_checked_at = COALESCE(qa_gate_checked_at, NOW())
+             WHERE status = 'qa_pass'
+               AND qa_evidence_ok IS NULL
+               AND NOT (
+                   EXISTS (
+                       SELECT 1 FROM jsonb_array_elements(COALESCE(evidence, '[]'::jsonb)) e
+                        WHERE e ->> 'url' ~* '^(https?://|data:image/)'
+                   )
+                   AND jsonb_typeof(COALESCE(checklist, '{}'::jsonb)) = 'object'
+                   AND (SELECT COUNT(*) FROM jsonb_each(COALESCE(checklist, '{}'::jsonb))) > 0
+                   AND NOT EXISTS (
+                       SELECT 1 FROM jsonb_each(COALESCE(checklist, '{}'::jsonb)) c
+                        WHERE c.value <> 'true'::jsonb
+                   )
+               );
+        `).catch((e) => console.warn('[Startup] qa gate downgrade:', e.message));
+        await client.query(`
+            UPDATE field_jobs
+               SET qa_evidence_ok = TRUE,
+                   qa_gate_checked_at = COALESCE(qa_gate_checked_at, NOW())
+             WHERE status = 'qa_pass' AND qa_evidence_ok IS NULL;
+        `).catch(() => {});
+    } catch (e) {
+        console.error('[Startup] field-job QA gate safeguard skipped (non-fatal):', e.message);
+    } finally {
+        client.release();
+    }
+}
+
+/** Outcome label table (migration 061). */
+async function ensureVerificationOutcomes() {
+    const client = await pool.connect();
+    try {
+        await client.query(`
+            CREATE TABLE IF NOT EXISTS verification_outcomes (
+                id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                listing_id      TEXT NOT NULL,
+                verification_id UUID,
+                label           VARCHAR NOT NULL,
+                source          VARCHAR NOT NULL,
+                source_ref      VARCHAR,
+                observed_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                confidence      NUMERIC,
+                note            TEXT,
+                evidence_urls   JSONB NOT NULL DEFAULT '[]'::jsonb,
+                snapshot        JSONB NOT NULL DEFAULT '{}'::jsonb,
+                recorded_by     VARCHAR,
+                created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+        `);
+        // Two partial indexes, not one COALESCE expression: timestamptz→text is not
+        // IMMUTABLE so Postgres refuses it in an index expression.
+        await client.query(`
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_vo_dedupe_sourced
+                ON verification_outcomes (listing_id, label, source, source_ref)
+                WHERE source_ref IS NOT NULL;
+        `).catch(() => {});
+        await client.query(`
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_vo_dedupe_manual
+                ON verification_outcomes (listing_id, label, source, observed_at)
+                WHERE source_ref IS NULL;
+        `).catch(() => {});
+        for (const idx of [
+            `CREATE INDEX IF NOT EXISTS idx_vo_listing ON verification_outcomes (listing_id)`,
+            `CREATE INDEX IF NOT EXISTS idx_vo_label ON verification_outcomes (label)`,
+            `CREATE INDEX IF NOT EXISTS idx_vo_observed_at ON verification_outcomes (observed_at DESC)`,
+            `CREATE INDEX IF NOT EXISTS idx_vo_verification ON verification_outcomes (verification_id)`,
+        ]) {
+            await client.query(idx).catch(() => {});
+        }
+    } catch (e) {
+        console.error('[Startup] verification_outcomes safeguard skipped (non-fatal):', e.message);
+    } finally {
+        client.release();
+    }
+}
+
+/**
+ * Widen appointments.status to include 'no_show' (migration 062).
+ *
+ * The agency route has accepted 'no_show' since it was written but the CHECK
+ * constraint rejected it, so every no-show silently failed to save. It is also
+ * the only cheap negative outcome label we can observe.
+ */
+async function ensureAppointmentNoShowStatus() {
+    const client = await pool.connect();
+    try {
+        await client.query(`
+            DO $$
+            BEGIN
+              IF EXISTS (
+                SELECT 1 FROM pg_constraint
+                 WHERE conrelid = 'appointments'::regclass
+                   AND conname = 'appointments_status_check'
+              ) THEN
+                ALTER TABLE appointments DROP CONSTRAINT appointments_status_check;
+              END IF;
+              IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                 WHERE conrelid = 'appointments'::regclass
+                   AND conname = 'appointments_status_check_v2'
+              ) THEN
+                ALTER TABLE appointments
+                  ADD CONSTRAINT appointments_status_check_v2
+                  CHECK (status IN ('pending','confirmed','completed','cancelled','no_show'));
+              END IF;
+            END $$;
+        `);
+    } catch (e) {
+        console.error('[Startup] appointment no_show safeguard skipped (non-fatal):', e.message);
+    } finally {
+        client.release();
+    }
+}
+
+/**
+ * Verification coverage KPI — the number that says whether the pin backfill
+ * worked. Deliberately cheap enough to log on every boot: "how many live
+ * listings can the geospatial pipeline actually see, and how many carry a
+ * Verification OS tier".
+ */
+async function verificationCoverageSnapshot() {
+    const client = await pool.connect();
+    try {
+        const { rows } = await client.query(`
+            WITH live AS (
+                SELECT p.id, p.property_id, p.latitude, p.longitude, p.pin_source,
+                       p.location_intel
+                  FROM properties p
+                 WHERE p.deleted_at IS NULL
+                   AND p.verification_status = 'verified'
+            )
+            SELECT
+              (SELECT COUNT(*)::int FROM live) AS live_listings,
+              (SELECT COUNT(*)::int FROM live
+                WHERE latitude IS NOT NULL AND longitude IS NOT NULL) AS with_coordinates,
+              (SELECT COUNT(*)::int FROM live
+                WHERE location_intel -> 'pin' ->> 'lat' IS NOT NULL) AS with_location_intel_pin,
+              (SELECT COUNT(*)::int FROM live
+                WHERE (latitude IS NULL OR longitude IS NULL)
+                  AND location_intel -> 'pin' ->> 'lat' IS NOT NULL) AS pin_not_yet_backfilled,
+              -- "Usable" is the KPI that actually matters: a finite coordinate
+              -- inside Nigeria, i.e. one the spatial checks will not skip.
+              (SELECT COUNT(*)::int FROM live
+                WHERE latitude BETWEEN 4 AND 14
+                  AND longitude BETWEEN 2.5 AND 15) AS with_usable_coordinates,
+              (SELECT COUNT(*)::int FROM live
+                WHERE pin_source IN ('capture_gps','field_gps','manual','ops_verified')) AS with_observed_pin,
+              (SELECT COUNT(*)::int FROM live l
+                WHERE EXISTS (
+                    SELECT 1 FROM verification_os_certificates c
+                     WHERE c.listing_id = l.property_id OR c.listing_id = l.id::text
+                )) AS with_vos_tier,
+              (SELECT COUNT(*)::int FROM live l
+                WHERE EXISTS (
+                    SELECT 1 FROM listing_verifications lv
+                     WHERE (lv.listing_id = l.property_id OR lv.listing_id = l.id::text)
+                       AND lv.trust_score IS NOT NULL
+                )) AS with_trust_score,
+              (SELECT COUNT(*)::int FROM live l
+                WHERE EXISTS (
+                    SELECT 1 FROM listing_verifications lv
+                     WHERE (lv.listing_id = l.property_id OR lv.listing_id = l.id::text)
+                       AND lv.trust_score_band IS NOT NULL
+                       AND lv.trust_score_band <> 'provisional'
+                )) AS with_non_provisional_band
+        `);
+        return rows[0] || null;
+    } catch (e) {
+        return { error: e.message };
+    } finally {
+        client.release();
+    }
+}
+
 module.exports = {
     runStartupMigrations,
+    ensurePinProvenance,
+    ensureFieldJobQaGate,
+    ensureVerificationOutcomes,
+    ensureAppointmentNoShowStatus,
+    verificationCoverageSnapshot,
     ensurePropertyTypeTaxonomy,
     ensureListingVerificationPropertyType,
     ensureListingVerificationImagerySource,

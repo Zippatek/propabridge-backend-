@@ -1661,7 +1661,32 @@ router.patch('/inspections/:id', verifyAgencyToken, async (req, res) => {
             values
         );
         if (rows.length === 0) return res.status(404).json({ error: 'Inspection not found' });
-        res.json(rows[0]);
+
+        // Outcome label (Track C): a buyer inspection that reached a terminal
+        // attendance state is ground truth about whether the property was real
+        // enough to visit. Weaker than a Looker job — nobody photographed
+        // anything — hence the lower confidence. Best-effort, never blocks the PATCH.
+        const appt = rows[0];
+        const listingId = appt.listing_id || appt.property_id;
+        if (listingId && (appt.status === 'completed' || appt.status === 'no_show')) {
+            try {
+                const outcomes = require('../services/verificationOutcomes');
+                await outcomes.recordOutcome(pool, {
+                    listingId,
+                    label: appt.status === 'completed' ? 'inspection_attended' : 'inspection_no_show',
+                    source: 'agency',
+                    sourceRef: String(appt.id),
+                    observedAt: appt.scheduled_at || appt.updated_at || null,
+                    confidence: 0.6,
+                    note: `Inspection marked ${appt.status} by the agency — no evidence attached.`,
+                    recordedBy: 'agency.patch_inspection',
+                });
+            } catch (e) {
+                console.warn('[agency] inspection outcome label not recorded (non-fatal):', e.message);
+            }
+        }
+
+        res.json(appt);
     } catch (err) {
         res.status(500).json({ error: err.message });
     }

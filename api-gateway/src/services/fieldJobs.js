@@ -46,6 +46,50 @@ function checklistComplete(checklist) {
     return vals.length > 0 && vals.every(Boolean);
 }
 
+/**
+ * A real evidence item is one we could actually show a buyer: an uploaded image
+ * that resolves to a URL. Rows with placeholder or empty entries do not count.
+ */
+function realEvidenceCount(evidence) {
+    if (!Array.isArray(evidence)) return 0;
+    return evidence.filter((e) => /^(https?:\/\/|data:image\/)/i.test(String(e?.url || ''))).length;
+}
+
+/**
+ * The evidence gate behind "Field-verified by Propabridge".
+ *
+ * `status = 'qa_pass'` is an ops state — an admin clicked QA pass. It is NOT
+ * evidence that a Looker attended. Until now the two were conflated: the public
+ * badge keyed off the status string, and three of four production qa_pass jobs
+ * carried zero evidence and an all-false checklist. This function is the single
+ * place that decides whether a job may support a public field claim, and both
+ * updateJobStatus (write time) and the tier logic (read time) go through it.
+ */
+function evaluateQaGate(job) {
+    const evidenceCount = realEvidenceCount(job?.evidence);
+    const listComplete = checklistComplete(job?.checklist);
+    if (evidenceCount === 0 && !listComplete) {
+        return { ok: false, reason: 'No evidence uploaded and checklist incomplete.', evidenceCount, listComplete };
+    }
+    if (evidenceCount === 0) {
+        return { ok: false, reason: 'No evidence uploaded — a field visit must produce at least one photo.', evidenceCount, listComplete };
+    }
+    if (!listComplete) {
+        const missing = Object.entries(job?.checklist || {})
+            .filter(([, v]) => !v)
+            .map(([k]) => k);
+        return {
+            ok: false,
+            reason: missing.length
+                ? `Checklist incomplete — outstanding: ${missing.join(', ')}.`
+                : 'Checklist missing.',
+            evidenceCount,
+            listComplete,
+        };
+    }
+    return { ok: true, reason: null, evidenceCount, listComplete };
+}
+
 function mapRow(row) {
     if (!row) return null;
     const evidence = Array.isArray(row.evidence)
@@ -76,6 +120,11 @@ function mapRow(row) {
         checklist,
         evidenceToken: row.evidence_token,
         evidenceCount: Array.isArray(evidence) ? evidence.length : 0,
+        // Evidence gate (migration 060). Only qaEvidenceOk === true may support a
+        // public "Field-verified" claim; status = 'qa_pass' alone must not.
+        qaEvidenceOk: row.qa_evidence_ok === undefined ? null : row.qa_evidence_ok,
+        qaGateReason: row.qa_gate_reason || null,
+        qaGateCheckedAt: row.qa_gate_checked_at ? new Date(row.qa_gate_checked_at).toISOString() : null,
         assignedAt: row.assigned_at ? new Date(row.assigned_at).toISOString() : null,
         submittedAt: row.submitted_at ? new Date(row.submitted_at).toISOString() : null,
         completedAt: row.completed_at ? new Date(row.completed_at).toISOString() : null,
@@ -482,7 +531,7 @@ async function assignJob(
     return { job, dispatch };
 }
 
-async function updateJobStatus(jobId, { status, notes, issueCertificate } = {}) {
+async function updateJobStatus(jobId, { status, notes, issueCertificate, overrideEvidenceGate } = {}) {
     const allowed = new Set([
         'queued',
         'assigned',
@@ -499,6 +548,25 @@ async function updateJobStatus(jobId, { status, notes, issueCertificate } = {}) 
     const existing = await getJobById(jobId);
     if (!existing) throw Object.assign(new Error('Job not found'), { status: 404 });
 
+    // The evidence gate. qa_pass without evidence is now refused rather than
+    // silently promoted to a public "Field-verified" badge. An admin can still
+    // record the ops decision by passing overrideEvidenceGate — the job goes to
+    // qa_pass but qa_evidence_ok stays false, so the badge is withheld.
+    let gate = null;
+    if (status === 'qa_pass') {
+        gate = evaluateQaGate(existing);
+        if (!gate.ok && !overrideEvidenceGate) {
+            throw Object.assign(
+                new Error(
+                    `Cannot QA-pass this job: ${gate.reason} ` +
+                    'Field-verified is a public claim and needs at least one evidence photo plus a complete checklist. ' +
+                    'Send overrideEvidenceGate: true to record the ops decision without granting the public badge.'
+                ),
+                { status: 422, code: 'qa_evidence_required', gate }
+            );
+        }
+    }
+
     const sets = ['updated_at = NOW()'];
     const params = [jobId];
     if (status) {
@@ -509,6 +577,20 @@ async function updateJobStatus(jobId, { status, notes, issueCertificate } = {}) 
         }
         if (status === 'qa_pass' || status === 'cancelled') {
             sets.push(`completed_at = NOW()`);
+        }
+        if (status === 'qa_pass' && gate) {
+            params.push(gate.ok);
+            sets.push(`qa_evidence_ok = $${params.length}`);
+            params.push(gate.ok ? null : gate.reason);
+            sets.push(`qa_gate_reason = $${params.length}`);
+            sets.push(`qa_gate_checked_at = NOW()`);
+        }
+        // Leaving qa_pass (redo / fail / cancel) clears the gate stamp so a
+        // stale TRUE can never keep a badge alive after the pass is revoked.
+        if (status !== 'qa_pass' && existing.status === 'qa_pass') {
+            sets.push(`qa_evidence_ok = NULL`);
+            sets.push(`qa_gate_reason = NULL`);
+            sets.push(`qa_gate_checked_at = NULL`);
         }
         if (status === 'assigned' || status === 'in_progress') {
             // redo path — clear completed/submitted markers lightly
@@ -527,7 +609,47 @@ async function updateJobStatus(jobId, { status, notes, issueCertificate } = {}) 
         `UPDATE field_jobs SET ${sets.join(', ')} WHERE id = $1 RETURNING *`,
         params,
     );
-    return { job: mapRow(rows[0]), issueCertificate: Boolean(issueCertificate) };
+    const job = mapRow(rows[0]);
+
+    // Outcome label (Track C). A QA-passed job that cleared the evidence gate means
+    // a human stood on the plot and photographed it — the single most valuable
+    // ground-truth event we generate. Record it with the decision snapshot frozen
+    // as it was at this moment. Best-effort: never breaks the ops flow.
+    if (status === 'qa_pass' && gate && gate.ok && job) {
+        try {
+            const outcomes = require('./verificationOutcomes');
+            const evidenceUrls = (job.evidence || []).map((e) => e && e.url).filter(Boolean);
+            await outcomes.recordOutcome(pool, {
+                listingId: job.listingId,
+                label: 'inspection_attended',
+                source: 'looker',
+                sourceRef: job.id,
+                confidence: 0.95,
+                note: `Field job ${job.kind} passed QA with ${gate.evidenceCount} evidence item(s) and a complete checklist.`,
+                evidenceUrls,
+                recordedBy: 'fieldJobs.updateJobStatus',
+            });
+            await outcomes.recordOutcome(pool, {
+                listingId: job.listingId,
+                label: 'property_matched_listing',
+                source: 'looker',
+                sourceRef: job.id,
+                confidence: 0.7,
+                note: 'Inferred from a passed field job with evidence — the checklist does not yet ask an explicit match question.',
+                evidenceUrls,
+                recordedBy: 'fieldJobs.updateJobStatus',
+            });
+        } catch (e) {
+            console.warn('[fieldJobs] outcome label not recorded (non-fatal):', e.message);
+        }
+    }
+
+    return {
+        job,
+        // A certificate is a public claim, so it follows the gate too.
+        issueCertificate: Boolean(issueCertificate) && (!gate || gate.ok),
+        qa_gate: gate,
+    };
 }
 
 async function uploadEvidenceBuffer(buffer, contentType, extHint) {
@@ -701,6 +823,8 @@ module.exports = {
     resolvePublicBase,
     isUntrustedPublicBase,
     checklistComplete,
+    evaluateQaGate,
+    realEvidenceCount,
     defaultChecklist,
     mapRow,
 };

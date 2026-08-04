@@ -301,7 +301,7 @@ server.listen(PORT, async () => {
     console.error('[Startup] Database connection failed:', e.message);
   }
   try {
-    const { runStartupMigrations, ensurePropertiesPropertyIdColumn, ensureAgencyIdentityColumns, ensureDeveloperConsolidation, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns, ensurePropertyTextMetadataAndAuditTables, ensureOpenBuildingsInfra, ensureLandMapInfra, ensurePaymentInfra, ensurePropertyMediaUrlConstraint, ensurePropertyTypeTaxonomy, ensureListingVerificationPropertyType, ensureListingVerificationImagerySource, ensureNeighborhoodVerification, ensureListingPublishLog, ensureFieldJobsInfra, ensureAuthenticatedCapturesInfra, ensureIntakeOutreachInfra, ensurePartnerDemandOs, ensureLocationIntelColumn, ensureUsersStatusColumn, ensureUnifiedAccountLinks, ensureListingPricingDetails, healAppointmentLeadPhones } = require('./db/auto-migrate');
+    const { runStartupMigrations, ensurePropertiesPropertyIdColumn, ensureAgencyIdentityColumns, ensureDeveloperConsolidation, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns, ensurePropertyTextMetadataAndAuditTables, ensureOpenBuildingsInfra, ensureLandMapInfra, ensurePaymentInfra, ensurePropertyMediaUrlConstraint, ensurePropertyTypeTaxonomy, ensureListingVerificationPropertyType, ensureListingVerificationImagerySource, ensureNeighborhoodVerification, ensureListingPublishLog, ensureFieldJobsInfra, ensureAuthenticatedCapturesInfra, ensureIntakeOutreachInfra, ensurePartnerDemandOs, ensureLocationIntelColumn, ensureUsersStatusColumn, ensureUnifiedAccountLinks, ensureListingPricingDetails, healAppointmentLeadPhones, ensurePinProvenance, ensureFieldJobQaGate, ensureVerificationOutcomes, ensureAppointmentNoShowStatus, verificationCoverageSnapshot } = require('./db/auto-migrate');
     try {
       const r = await runStartupMigrations();
       if (r.applied > 0) {
@@ -378,6 +378,39 @@ server.listen(PORT, async () => {
     await healAppointmentLeadPhones().catch(e =>
       console.error('[Startup] Appointment lead_phone heal failed (non-fatal):', e.message)
     );
+
+    // Verification data moat: pin provenance + backfill, field-job QA evidence
+    // gate, outcome label table. The coverage snapshot is logged either side of
+    // the backfill because it is the KPI for whether the fix worked.
+    const coverageBefore = await verificationCoverageSnapshot();
+    console.log('[Coverage] verification coverage BEFORE pin backfill:', JSON.stringify(coverageBefore));
+
+    const pinResult = await ensurePinProvenance();
+    console.log('[Coverage] pin provenance safeguard:', JSON.stringify(pinResult));
+
+    await ensureFieldJobQaGate().catch(e =>
+      console.error('[Startup] field-job QA gate safeguard failed (non-fatal):', e.message)
+    );
+    await ensureVerificationOutcomes().catch(e =>
+      console.error('[Startup] verification_outcomes safeguard failed (non-fatal):', e.message)
+    );
+    await ensureAppointmentNoShowStatus().catch(e =>
+      console.error('[Startup] appointment no_show safeguard failed (non-fatal):', e.message)
+    );
+
+    const coverageAfter = await verificationCoverageSnapshot();
+    console.log('[Coverage] verification coverage AFTER pin backfill:', JSON.stringify(coverageAfter));
+
+    // Catch-up sweep for outcome labels from events that already happened. New
+    // events are labelled live at their source; this backfills history once the
+    // table exists. Idempotent, so it is safe on every boot.
+    try {
+      const { sweepOutcomeLabels } = require('./services/verificationOutcomes');
+      const swept = await sweepOutcomeLabels(dbConfig.pool);
+      console.log('[Outcomes] label sweep:', JSON.stringify(swept));
+    } catch (e) {
+      console.error('[Startup] outcome label sweep failed (non-fatal):', e.message);
+    }
   } catch (e) {
     console.error('[Startup] Database safeguard failed:', e.message);
   }

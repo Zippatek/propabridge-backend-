@@ -4,6 +4,7 @@
  */
 
 const axios = require('axios');
+const { stampPropertyPin } = require('./pinProvenance');
 
 const FRESH_DAYS = 30;
 const MIN_ANCHORS = 2;
@@ -372,9 +373,17 @@ async function buildLocationIntel(row, opts = {}) {
 }
 
 /**
- * Persist location_intel only — never touches description / overview / payment_plan.
+ * Persist location_intel AND the latitude/longitude columns the geospatial
+ * pipeline actually reads — never touches description / overview / payment_plan.
+ *
+ * Writing only the JSONB was the single biggest coverage gap in the system:
+ * runOpenBuildingsCheck and runSatelliteVisionCheck read p.latitude/p.longitude,
+ * so a pin that lived only inside location_intel was invisible and every spatial
+ * check silently skipped. The coordinate is stamped pin_source='geocode' so it
+ * can never be weighted like an observed one, and stampPropertyPin refuses to
+ * move a stronger pin (capture GPS, field GPS, an ops correction).
  */
-async function persistLocationIntel(pool, propertyId, intel) {
+async function persistLocationIntel(pool, propertyId, intel, opts = {}) {
     const { rows } = await pool.query(
         `UPDATE properties
          SET location_intel = $1::jsonb,
@@ -391,7 +400,30 @@ async function persistLocationIntel(pool, propertyId, intel) {
                    md5(COALESCE(payment_plan, '')) AS payment_plan_hash`,
         [JSON.stringify(intel), String(propertyId)],
     );
-    return rows[0] || null;
+    const saved = rows[0] || null;
+    if (!saved) return null;
+
+    const pin = intel && intel.pin;
+    if (pin) {
+        try {
+            const stamped = await stampPropertyPin(pool, propertyId, {
+                lat: pin.lat,
+                lng: pin.lng,
+                source: opts.pinSource || 'geocode',
+                accuracyM: opts.pinAccuracyM ?? null,
+                observedAt: intel.updated_at || null,
+            });
+            saved.pin_written = stamped.written;
+            saved.pin_source = stamped.source || null;
+            saved.pin_skip_reason = stamped.written ? null : stamped.reason || null;
+        } catch (err) {
+            // A pin write must never lose the location_intel we just measured.
+            console.warn(`[locationIntel] pin stamp skipped for ${propertyId}: ${err.message}`);
+            saved.pin_written = false;
+            saved.pin_skip_reason = err.message;
+        }
+    }
+    return saved;
 }
 
 /**
@@ -416,7 +448,9 @@ async function enrichProperty(pool, row, opts = {}) {
         };
     }
 
-    const saved = await persistLocationIntel(pool, row.id, intel);
+    const saved = await persistLocationIntel(pool, row.id, intel, {
+        pinSource: opts.pinSource || 'geocode',
+    });
     if (!saved) {
         return { status: 'failed', id: String(row.id), error: 'UPDATE returned no row' };
     }
@@ -439,6 +473,9 @@ async function enrichProperty(pool, row, opts = {}) {
         anchors: intel.anchors.length,
         area_slug: intel.area_slug,
         descriptions_untouched: descUntouched,
+        pin_written: saved.pin_written === true,
+        pin_source: saved.pin_source || null,
+        pin_skip_reason: saved.pin_skip_reason || null,
     };
 }
 
@@ -517,6 +554,7 @@ async function enrichBatch(pool, opts = {}) {
         skipped_fresh: 0,
         skipped_no_anchors: 0,
         failed: 0,
+        pins_written: 0,
         descriptions_untouched: true,
         results: [],
         failures: [],
@@ -528,6 +566,7 @@ async function enrichBatch(pool, opts = {}) {
             summary.results.push(result);
             if (result.status === 'enriched') {
                 summary.enriched += 1;
+                if (result.pin_written) summary.pins_written += 1;
                 if (result.descriptions_untouched === false) {
                     summary.descriptions_untouched = false;
                     console.error(
@@ -565,6 +604,7 @@ async function enrichBatch(pool, opts = {}) {
             skipped_fresh: summary.skipped_fresh,
             skipped_no_anchors: summary.skipped_no_anchors,
             failed: summary.failed,
+            pins_written: summary.pins_written,
             descriptions_untouched: summary.descriptions_untouched,
         }),
     );
@@ -579,6 +619,7 @@ module.exports = {
     normalizeAreaSlug,
     extractNamedAnchors,
     buildLocationIntel,
+    persistLocationIntel,
     enrichProperty,
     enrichBatch,
     AREA_PACK_DEFAULTS,
