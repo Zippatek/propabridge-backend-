@@ -801,8 +801,15 @@ router.get('/verifications/:listingId', verifyAdminRole, async (req, res) => {
             console.warn('[GET /admin/verifications/:id] property_media attach skipped:', mediaErr.message);
         }
 
+        // Prefer human-readable lat/lng over raw PostGIS WKB hex for centroid /
+        // plot_polygon — the admin UI should never dump 0101000020… blobs.
         const { rows: vrows } = await pool.query(
-            `SELECT lv.*
+            `SELECT lv.*,
+                    ST_Y(lv.centroid::geometry) AS centroid_lat,
+                    ST_X(lv.centroid::geometry) AS centroid_lng,
+                    CASE WHEN lv.plot_polygon IS NOT NULL
+                         THEN ST_AsGeoJSON(lv.plot_polygon::geometry)::jsonb
+                         ELSE NULL END AS plot_polygon_geojson
              FROM listing_verifications lv
              WHERE lv.listing_id::text = $1
                 OR lv.listing_id::text = (
@@ -814,7 +821,23 @@ router.get('/verifications/:listingId', verifyAdminRole, async (req, res) => {
              LIMIT 1`,
             [listingId]
         );
-        const verificationRow = vrows[0] || null;
+        let verificationRow = vrows[0] || null;
+        if (verificationRow) {
+            const { centroid, plot_polygon, centroid_lat, centroid_lng, plot_polygon_geojson, ...rest } =
+                verificationRow;
+            verificationRow = {
+                ...rest,
+                centroid:
+                    centroid_lat != null && centroid_lng != null
+                        ? { lat: Number(centroid_lat), lng: Number(centroid_lng) }
+                        : null,
+                plot_polygon: plot_polygon_geojson || null,
+            };
+            // Drop helper columns from the payload
+            delete verificationRow.centroid_lat;
+            delete verificationRow.centroid_lng;
+            delete verificationRow.plot_polygon_geojson;
+        }
 
         let findings = [];
         let documents = [];
