@@ -992,6 +992,319 @@ router.post('/verifications/:listingId/recheck', verifyAdminRole, async (req, re
     res.json({ findings, footprint_check: footprintResult, satellite_check: satelliteResult, trust });
 });
 
+// ── POST /admin/verifications/:listingId/geo-checks ───────────────────────────
+// Idempotent Queue auto-run for Satellite-Detected Structures + AI Vision.
+// - force=false (default): return cached satellite_vision_result / footprint
+//   stats when fresh; only spend Gemini/Maps when missing or stale.
+// - force=true: re-run both and overwrite the verification cache.
+// Footprint map geometries are always refreshed (cheap PostGIS) when include_geometries.
+const GEO_CHECKS_FRESH_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+
+router.post('/verifications/:listingId/geo-checks', verifyAdminRole, async (req, res) => {
+    const force = !!(req.body && req.body.force);
+    const includeGeometries = req.body?.include_geometries !== false;
+
+    let verificationId = null;
+    let listingId = null;
+
+    try {
+        listingId = await resolveListingIdForVerificationParam(pool, req.params.listingId);
+        if (!listingId) return res.status(404).json({ error: 'Property not found' });
+
+        const ensureClient = await pool.connect();
+        try {
+            await ensureClient.query('BEGIN');
+            verificationId = await verification.ensureVerificationRow(ensureClient, listingId);
+            if (!verificationId) {
+                await ensureClient.query('ROLLBACK');
+                return res.status(404).json({ error: 'Property not found' });
+            }
+            await ensureClient.query('COMMIT');
+        } catch (e) {
+            try { await ensureClient.query('ROLLBACK'); } catch { /* ignore */ }
+            throw e;
+        } finally {
+            ensureClient.release();
+        }
+
+        // Load cache + listing geometry for map overlays.
+        const { rows: cacheRows } = await pool.query(
+            `SELECT lv.satellite_vision_result, lv.satellite_vision_at,
+                    lv.footprint_check_result, lv.footprint_check_at,
+                    lv.detected_built_footprint_sqm, lv.model_confidence,
+                    p.latitude, p.longitude, p.polygon_geojson, p.property_type
+             FROM listing_verifications lv
+             LEFT JOIN properties p ON p.property_id = lv.listing_id OR p.id::text = lv.listing_id::text
+             WHERE lv.id = $1`,
+            [verificationId]
+        );
+        const cache = cacheRows[0] || {};
+        const now = Date.now();
+        const satFresh = !force
+            && cache.satellite_vision_result
+            && cache.satellite_vision_at
+            && (now - new Date(cache.satellite_vision_at).getTime()) < GEO_CHECKS_FRESH_MS;
+        const fpFresh = !force
+            && cache.footprint_check_result
+            && cache.footprint_check_at
+            && (now - new Date(cache.footprint_check_at).getTime()) < GEO_CHECKS_FRESH_MS;
+
+        // ── Footprint (persist when stale) ───────────────────────────────────
+        let footprintResult = null;
+        let footprintCached = false;
+        if (fpFresh) {
+            footprintCached = true;
+            footprintResult = {
+                available: true,
+                ...(typeof cache.footprint_check_result === 'object'
+                    ? cache.footprint_check_result
+                    : {}),
+                status: 'complete',
+                cached: true,
+                checked_at: cache.footprint_check_at,
+            };
+        } else {
+            const fpClient = await pool.connect();
+            try {
+                await fpClient.query('BEGIN');
+                footprintResult = await withSavepoint(fpClient, 'sp_geo_checks_fp', () =>
+                    verification.runOpenBuildingsCheck(fpClient, verificationId)
+                );
+                await fpClient.query('COMMIT');
+            } catch (e) {
+                try { await fpClient.query('ROLLBACK'); } catch { /* ignore */ }
+                console.warn('[geo-checks] footprint failed (non-fatal):', e.message);
+                footprintResult = { status: 'error', note: e.message, available: false };
+            } finally {
+                fpClient.release();
+            }
+            if (footprintResult?.status === 'complete') {
+                footprintResult = {
+                    available: true,
+                    buildings_inside_count: footprintResult.buildings_inside_count,
+                    total_footprint_area_m2: footprintResult.total_footprint_area_m2,
+                    polygon_area_m2: footprintResult.polygon_area_m2,
+                    coverage_ratio: footprintResult.coverage_ratio,
+                    findings: [], // filled below from live query / DB
+                    status: 'complete',
+                    cached: false,
+                };
+            } else if (footprintResult?.status === 'dataset_not_loaded') {
+                footprintResult = { available: false, status: 'dataset_not_loaded', note: footprintResult.note };
+            }
+        }
+
+        // Always attach live geometries for the map (cheap).
+        if (includeGeometries && footprintResult && footprintResult.status !== 'dataset_not_loaded') {
+            try {
+                const poly = cache.polygon_geojson;
+                const lat = cache.latitude != null ? Number(cache.latitude) : null;
+                const lng = cache.longitude != null ? Number(cache.longitude) : null;
+                let spatialSql;
+                let params;
+                if (poly) {
+                    spatialSql = `
+                        WITH search_geog AS (
+                          SELECT ST_GeogFromText('SRID=4326;' || ST_AsText(ST_GeomFromGeoJSON($1::text))) AS geog
+                        )
+                        SELECT
+                          COUNT(*)::int AS buildings_inside_count,
+                          COALESCE(SUM(bf.area_in_meters), 0)::numeric AS total_footprint_area_m2,
+                          ST_Area((SELECT geog FROM search_geog))::numeric AS polygon_area_m2,
+                          json_agg(
+                            json_build_object(
+                              'type', 'Feature',
+                              'geometry', ST_AsGeoJSON(bf.geom::geometry)::json,
+                              'properties', json_build_object(
+                                'confidence', bf.confidence,
+                                'area_in_meters', bf.area_in_meters
+                              )
+                            ) ORDER BY bf.confidence DESC
+                          ) FILTER (WHERE bf.id IS NOT NULL) AS building_features
+                        FROM (
+                          SELECT bf.id, bf.geom, bf.confidence, bf.area_in_meters
+                          FROM building_footprints_abuja bf, search_geog
+                          WHERE ST_Intersects(bf.geom, search_geog.geog) AND bf.confidence >= 0.7
+                          LIMIT 200
+                        ) bf, search_geog`;
+                    params = [poly];
+                } else if (lat != null && lng != null) {
+                    spatialSql = `
+                        WITH search_geog AS (
+                          SELECT ST_Buffer(ST_GeogFromText('SRID=4326;POINT(' || $1 || ' ' || $2 || ')'), 25) AS geog
+                        )
+                        SELECT
+                          COUNT(*)::int AS buildings_inside_count,
+                          COALESCE(SUM(bf.area_in_meters), 0)::numeric AS total_footprint_area_m2,
+                          ST_Area((SELECT geog FROM search_geog))::numeric AS polygon_area_m2,
+                          json_agg(
+                            json_build_object(
+                              'type', 'Feature',
+                              'geometry', ST_AsGeoJSON(bf.geom::geometry)::json,
+                              'properties', json_build_object(
+                                'confidence', bf.confidence,
+                                'area_in_meters', bf.area_in_meters
+                              )
+                            ) ORDER BY bf.confidence DESC
+                          ) FILTER (WHERE bf.id IS NOT NULL) AS building_features
+                        FROM (
+                          SELECT bf.id, bf.geom, bf.confidence, bf.area_in_meters
+                          FROM building_footprints_abuja bf, search_geog
+                          WHERE ST_Intersects(bf.geom, search_geog.geog) AND bf.confidence >= 0.7
+                          LIMIT 200
+                        ) bf, search_geog`;
+                    params = [lng, lat];
+                }
+                if (spatialSql) {
+                    const { rows: geoRows } = await pool.query(spatialSql, params);
+                    const g = geoRows[0] || {};
+                    const buildingsInside = Number(g.buildings_inside_count) || footprintResult.buildings_inside_count || 0;
+                    const footprintArea = Number(g.total_footprint_area_m2) || footprintResult.total_footprint_area_m2 || 0;
+                    const polygonArea = g.polygon_area_m2 != null
+                        ? Number(g.polygon_area_m2)
+                        : (footprintResult.polygon_area_m2 ?? null);
+                    const coverageRatio = polygonArea && polygonArea > 0 ? footprintArea / polygonArea : null;
+                    const propType = (cache.property_type || '').toLowerCase();
+                    const isLand = ['land', 'plots'].includes(propType);
+                    const findings = [];
+                    if (!isLand && buildingsInside === 0) {
+                        findings.push({
+                            code: 'footprint.no_buildings_detected',
+                            severity: 'block',
+                            state: 'fail',
+                            message: `No building footprints detected in reference datasets for a "${propType || 'property'}" listing.`,
+                        });
+                    } else if (buildingsInside > 0) {
+                        findings.push({
+                            code: 'footprint.buildings_detected',
+                            severity: 'info',
+                            state: 'pass',
+                            message: `${buildingsInside} building footprint(s) detected. Total footprint: ${footprintArea.toFixed(0)} m².`,
+                        });
+                    }
+                    footprintResult = {
+                        ...footprintResult,
+                        available: true,
+                        buildings_inside_count: buildingsInside,
+                        total_footprint_area_m2: Number(footprintArea.toFixed(2)),
+                        polygon_area_m2: polygonArea != null ? Number(Number(polygonArea).toFixed(2)) : null,
+                        coverage_ratio: coverageRatio != null ? Number(coverageRatio.toFixed(4)) : null,
+                        findings: footprintResult.findings?.length ? footprintResult.findings : findings,
+                        listing_polygon: poly ? (typeof poly === 'string' ? JSON.parse(poly) : poly) : null,
+                        building_footprints: {
+                            type: 'FeatureCollection',
+                            features: g.building_features || [],
+                        },
+                    };
+                }
+            } catch (e) {
+                console.warn('[geo-checks] geometry attach skipped:', e.message);
+            }
+        }
+
+        // ── Satellite vision (persist when stale) ────────────────────────────
+        let satelliteResult = null;
+        let satelliteCached = false;
+        if (satFresh) {
+            satelliteCached = true;
+            const analysis = cache.satellite_vision_result;
+            const { rows: satFindings } = await pool.query(
+                `SELECT code, severity, state, message, payload
+                 FROM verification_findings
+                 WHERE verification_id = $1 AND code LIKE 'satellite.%'
+                 ORDER BY severity DESC, created_at DESC`,
+                [verificationId]
+            );
+            satelliteResult = {
+                status: 'complete',
+                cached: true,
+                checked_at: cache.satellite_vision_at,
+                analysis,
+                findings: (satFindings || []).map((f) => ({
+                    code: f.code,
+                    severity: f.severity,
+                    state: f.state === 'open' ? (f.severity === 'info' ? 'pass' : 'fail') : f.state,
+                    message: f.message,
+                })),
+                center: {
+                    lat: cache.latitude != null ? Number(cache.latitude) : null,
+                    lng: cache.longitude != null ? Number(cache.longitude) : null,
+                },
+            };
+        } else {
+            try {
+                satelliteResult = await verification.analyzeSatelliteVision(pool, verificationId);
+            } catch (e) {
+                console.warn('[geo-checks] satellite vision failed (non-fatal):', e.message);
+                satelliteResult = { status: 'error', note: e.message };
+            }
+            if (satelliteResult && satelliteResult.status === 'complete') {
+                const writeClient = await pool.connect();
+                try {
+                    await writeClient.query('BEGIN');
+                    satelliteResult = await verification.persistSatelliteVisionResult(
+                        writeClient,
+                        verificationId,
+                        satelliteResult
+                    );
+                    await writeClient.query('COMMIT');
+                } catch (e) {
+                    try { await writeClient.query('ROLLBACK'); } catch { /* ignore */ }
+                    console.warn('[geo-checks] satellite persist failed (non-fatal):', e.message);
+                } finally {
+                    writeClient.release();
+                }
+                const analysis = satelliteResult.analysis || {};
+                const derived = [];
+                if (analysis.property_type_match === 'mismatch') {
+                    derived.push({ code: 'satellite.type_mismatch', severity: 'block', state: 'fail', message: analysis.ai_summary || 'Type mismatch' });
+                }
+                if (Number(analysis.structures_visible) > 0 && analysis.property_type_match !== 'mismatch') {
+                    derived.push({
+                        code: 'satellite.structures_confirmed',
+                        severity: 'info',
+                        state: 'pass',
+                        message: `AI confirms ${analysis.structures_visible} structure(s) on live imagery.`,
+                    });
+                }
+                if ((analysis.anomalies || []).length > 0) {
+                    derived.push({
+                        code: 'satellite.anomalies_detected',
+                        severity: 'info',
+                        state: 'pass',
+                        message: `AI observed: ${analysis.anomalies.join('; ')}`,
+                    });
+                }
+                satelliteResult = {
+                    status: 'complete',
+                    cached: false,
+                    analysis,
+                    findings: derived,
+                    center: {
+                        lat: cache.latitude != null ? Number(cache.latitude) : null,
+                        lng: cache.longitude != null ? Number(cache.longitude) : null,
+                    },
+                };
+            }
+        }
+
+        let trust = null;
+        try {
+            trust = await verification.computeTrustScore(pool, verificationId);
+        } catch { /* non-fatal */ }
+
+        res.json({
+            footprint: footprintResult,
+            satellite: satelliteResult,
+            cached: { footprint: footprintCached, satellite: satelliteCached },
+            trust,
+        });
+    } catch (err) {
+        console.error('[geo-checks]', err.message);
+        res.status(500).json({ error: err.message });
+    }
+});
+
 // Resolve a single finding. Reviewer says either 'resolved' (the issue was
 // fixed) or 'waived' (we accept the risk; mandatory note).
 router.patch('/findings/:findingId', verifyAdminRole, async (req, res) => {

@@ -1134,13 +1134,45 @@ async function runOpenBuildingsCheck(client, verificationId) {
     // (sentinel_2/planet/airbus/manual_drone). Writing google_open_buildings_v3
     // aborted the whole recheck txn — set footprint always; set imagery_source
     // only when the widened constraint is present (startup auto-migrate).
-    await client.query(
-        `UPDATE listing_verifications
-         SET detected_built_footprint_sqm = $1,
-             updated_at                   = NOW()
-         WHERE id = $2`,
-        [footprintArea || null, verificationId]
-    );
+    // §10 stats + Queue cache. Cache columns land via ensureSatelliteVisionCacheColumns;
+    // fall back to the footprint-only write if the ALTER hasn't applied yet.
+    try {
+        await withSavepoint(client, 'sp_ob_footprint_cache', () =>
+            client.query(
+                `UPDATE listing_verifications
+                 SET detected_built_footprint_sqm = $1,
+                     footprint_check_result       = $2::jsonb,
+                     footprint_check_at           = NOW(),
+                     updated_at                   = NOW()
+                 WHERE id = $3`,
+                [
+                    footprintArea || null,
+                    JSON.stringify({
+                        buildings_inside_count: buildingsInside,
+                        total_footprint_area_m2: footprintArea,
+                        polygon_area_m2: polygonArea,
+                        coverage_ratio: coverageRatio,
+                        findings: findingsToWrite.map((f) => ({
+                            code: f.code,
+                            severity: f.severity,
+                            state: 'fail',
+                            message: f.message,
+                        })),
+                    }),
+                    verificationId,
+                ]
+            )
+        );
+    } catch (e) {
+        console.warn('[open-buildings] footprint cache write skipped:', e.message);
+        await client.query(
+            `UPDATE listing_verifications
+             SET detected_built_footprint_sqm = $1,
+                 updated_at                   = NOW()
+             WHERE id = $2`,
+            [footprintArea || null, verificationId]
+        );
+    }
     try {
         await withSavepoint(client, 'sp_ob_imagery_source', () =>
             client.query(
@@ -1475,22 +1507,47 @@ async function persistSatelliteVisionResult(client, verificationId, result) {
         (code) => String(code).startsWith('satellite.')
     );
 
-    // 6. §10 audit fields.
-    await client.query(
-        `UPDATE listing_verifications
-         SET model_confidence       = $1,
-             roof_present           = $2,
-             geospatial_anomalies   = $3,
-             updated_at             = NOW()
-         WHERE id = $4`,
-        [
-            analysis.confidence != null ? Number(analysis.confidence) : null,
-            ['completed', 'under_construction'].includes(analysis.construction_stage) ? true
-                : (analysis.construction_stage === 'vacant_land' ? false : null),
-            analysis.anomalies,
-            verificationId,
-        ]
-    );
+    // 6. §10 audit fields + full analysis cache for Queue reload.
+    // Cache columns are additive — fall back if ALTER hasn't landed yet.
+    try {
+        await withSavepoint(client, 'sp_sat_vision_cache', () =>
+            client.query(
+                `UPDATE listing_verifications
+                 SET model_confidence         = $1,
+                     roof_present             = $2,
+                     geospatial_anomalies     = $3,
+                     satellite_vision_result  = $4::jsonb,
+                     satellite_vision_at      = NOW(),
+                     updated_at               = NOW()
+                 WHERE id = $5`,
+                [
+                    analysis.confidence != null ? Number(analysis.confidence) : null,
+                    ['completed', 'under_construction'].includes(analysis.construction_stage) ? true
+                        : (analysis.construction_stage === 'vacant_land' ? false : null),
+                    analysis.anomalies,
+                    JSON.stringify(analysis),
+                    verificationId,
+                ]
+            )
+        );
+    } catch (e) {
+        console.warn('[satellite-vision] cache write skipped:', e.message);
+        await client.query(
+            `UPDATE listing_verifications
+             SET model_confidence       = $1,
+                 roof_present           = $2,
+                 geospatial_anomalies   = $3,
+                 updated_at             = NOW()
+             WHERE id = $4`,
+            [
+                analysis.confidence != null ? Number(analysis.confidence) : null,
+                ['completed', 'under_construction'].includes(analysis.construction_stage) ? true
+                    : (analysis.construction_stage === 'vacant_land' ? false : null),
+                analysis.anomalies,
+                verificationId,
+            ]
+        );
+    }
 
     return { ...result, findings_written: toWrite.length };
 }

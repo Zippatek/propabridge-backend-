@@ -1136,8 +1136,14 @@ router.post('/title-doc-hash', requireAdmin, async (req, res) => {
 // Fetches a satellite image of the listing location via Google Maps Static API,
 // then sends it to Gemini Vision for deep property analysis.
 // Returns structured AI findings that supplement the Open Buildings footprint check.
+//
+// Idempotent cache: unless ?force=true, returns listing_verifications.satellite_vision_result
+// when fresh (30 days). Successful runs persist to the verification record.
 router.get('/:id/satellite-analysis', requireAdmin, async (req, res) => {
     try {
+        const force = req.query.force === 'true' || req.query.force === '1';
+        const FRESH_MS = 30 * 24 * 60 * 60 * 1000;
+
         // 1. Get listing location
         const { rows: lr } = await pool.query(
             `SELECT latitude, longitude, polygon_geojson, property_type, title
@@ -1146,6 +1152,46 @@ router.get('/:id/satellite-analysis', requireAdmin, async (req, res) => {
         );
         if (lr.length === 0) return res.status(404).json({ error: 'Listing not found' });
         const l = lr[0];
+
+        // Resolve verification row for cache read/write (best-effort).
+        let verificationId = null;
+        try {
+            const { rows: vr } = await pool.query(
+                `SELECT id, satellite_vision_result, satellite_vision_at
+                 FROM listing_verifications
+                 WHERE listing_id::text = $1
+                    OR listing_id::text = (
+                         SELECT property_id FROM properties
+                         WHERE id::text = $1 AND property_id IS NOT NULL LIMIT 1
+                       )
+                 ORDER BY updated_at DESC NULLS LAST
+                 LIMIT 1`,
+                [req.params.id]
+            );
+            if (vr[0]) {
+                verificationId = vr[0].id;
+                if (
+                    !force
+                    && vr[0].satellite_vision_result
+                    && vr[0].satellite_vision_at
+                    && (Date.now() - new Date(vr[0].satellite_vision_at).getTime()) < FRESH_MS
+                ) {
+                    const analysis = vr[0].satellite_vision_result;
+                    return res.json({
+                        analysis,
+                        findings: [],
+                        center: {
+                            lat: l.latitude != null ? Number(l.latitude) : null,
+                            lng: l.longitude != null ? Number(l.longitude) : null,
+                        },
+                        cached: true,
+                        checked_at: vr[0].satellite_vision_at,
+                    });
+                }
+            }
+        } catch (e) {
+            console.warn('[satellite-analysis] cache lookup skipped:', e.message);
+        }
 
         // Derive centre from polygon centroid or lat/lng
         let lat = parseFloat(l.latitude);
@@ -1338,7 +1384,41 @@ Be thorough but honest. If visibility is poor or you are uncertain, say so. Neve
             });
         }
 
-        return res.json({ analysis, findings, center: { lat, lng } });
+        // 5. Persist to verification record for Queue reload (best-effort).
+        if (verificationId) {
+            try {
+                const verification = require('../services/verification');
+                const client = await pool.connect();
+                try {
+                    await client.query('BEGIN');
+                    await verification.persistSatelliteVisionResult(client, verificationId, {
+                        status: 'complete',
+                        analysis,
+                        property_type: propertyType,
+                        is_land: ['land', 'plots', 'plot'].includes(String(propertyType).toLowerCase()),
+                    });
+                    // Prefer the richer listings analysis payload for UI reload.
+                    await client.query(
+                        `UPDATE listing_verifications
+                         SET satellite_vision_result = $1::jsonb,
+                             satellite_vision_at = NOW(),
+                             updated_at = NOW()
+                         WHERE id = $2`,
+                        [JSON.stringify(analysis), verificationId]
+                    ).catch(() => {});
+                    await client.query('COMMIT');
+                } catch (e) {
+                    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+                    console.warn('[satellite-analysis] persist skipped:', e.message);
+                } finally {
+                    client.release();
+                }
+            } catch (e) {
+                console.warn('[satellite-analysis] persist outer skipped:', e.message);
+            }
+        }
+
+        return res.json({ analysis, findings, center: { lat, lng }, cached: false });
     } catch (err) {
         console.error('[satellite-analysis]', err.message);
         res.status(500).json({ error: err.message });

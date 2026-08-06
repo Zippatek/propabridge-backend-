@@ -1253,6 +1253,28 @@ async function healAppointmentLeadPhones() {
 }
 
 /**
+ * Cache columns for Queue auto-run satellite + footprint checks.
+ * Additive only — lets the admin UI reload last Gemini / footprint result
+ * without re-running expensive vision on every open.
+ */
+async function ensureSatelliteVisionCacheColumns() {
+    const client = await pool.connect();
+    try {
+        await client.query(`
+            ALTER TABLE IF EXISTS listing_verifications
+                ADD COLUMN IF NOT EXISTS satellite_vision_result JSONB,
+                ADD COLUMN IF NOT EXISTS satellite_vision_at TIMESTAMPTZ,
+                ADD COLUMN IF NOT EXISTS footprint_check_result JSONB,
+                ADD COLUMN IF NOT EXISTS footprint_check_at TIMESTAMPTZ;
+        `);
+    } catch (e) {
+        console.error('[Startup] satellite vision cache columns skipped (non-fatal):', e.message);
+    } finally {
+        client.release();
+    }
+}
+
+/**
  * Listing pin location_intel JSONB (migration 052). Additive only —
  * measured Distance Matrix anchors; never invents drive times.
  */
@@ -1816,6 +1838,7 @@ module.exports = {
     ensureIntakeOutreachInfra,
     ensurePartnerDemandOs,
     ensureLocationIntelColumn,
+    ensureSatelliteVisionCacheColumns,
     ensureUsersStatusColumn,
     ensureUnifiedAccountLinks,
     ensureListingPricingDetails,
