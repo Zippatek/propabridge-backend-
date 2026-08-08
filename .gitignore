@@ -48,3 +48,6 @@ desktop.ini
 logs/
 *.log
 api-gateway/.env
+
+# Large geo archives (mirror in gs://propabridge-listings-us/geo/)
+data/geo/

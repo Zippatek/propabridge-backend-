@@ -169,57 +169,90 @@ function haversineM(lat1, lon1, lat2, lon2) {
 }
 
 /**
- * Merge Open Buildings and OSM footprints, deduplicating by spatial overlap.
+ * Merge footprint layers, deduplicating by spatial overlap.
  *
- * @param {Array} obFeatures  Open Buildings features (from PostGIS) — each has { geom, confidence }
- * @param {Array} osmFeatures OSM features (from Overpass) — GeoJSON Features
- * @returns {{ merged: GeoJSON.Feature[], stats: { open_buildings: number, osm_only: number, both: number } }}
+ * Primary set is usually Google Open Buildings (PostGIS). Additional layers
+ * (live Overpass OSM, Microsoft GlobalML, Overture — already tagged with
+ * properties.source) are folded in; overlaps promote source to 'both' or a
+ * multi-source tag and are not double-counted in the merged FeatureCollection.
+ *
+ * @param {Array} obFeatures  Primary features — each has { geom, confidence, source? }
+ * @param {Array} extraFeatures  GeoJSON Features (OSM / MS / Overture / …)
+ * @returns {{ merged: GeoJSON.Feature[], stats: Object }}
  */
-function mergeFootprints(obFeatures, osmFeatures) {
-    // Convert OB features to tagged GeoJSON features
-    const obGeoJson = obFeatures.map(ob => ({
-        type: 'Feature',
-        geometry: ob.geom,
-        properties: {
-            source: 'open_buildings',
-            confidence: ob.confidence,
-            area_in_meters: approxAreaM2(ob.geom.coordinates?.[0] || []),
-        },
-    }));
+function mergeFootprints(obFeatures, extraFeatures = []) {
+    const primary = (obFeatures || []).map(ob => {
+        const source = ob.source || ob.properties?.source || 'open_buildings';
+        return {
+            type: 'Feature',
+            geometry: ob.geom || ob.geometry,
+            properties: {
+                source,
+                confidence: ob.confidence ?? ob.properties?.confidence ?? null,
+                area_in_meters: approxAreaM2((ob.geom || ob.geometry)?.coordinates?.[0] || []),
+                source_version: ob.source_version || ob.properties?.source_version || null,
+            },
+        };
+    });
 
-    // Find which OSM features overlap with OB features
-    const osmOnlyFeatures = [];
-    let bothCount = 0;
+    const extrasOnly = [];
+    let overlapCount = 0;
+    const bySource = {};
 
-    for (const osmFeat of osmFeatures) {
-        const osmRing = osmFeat.geometry?.coordinates?.[0];
-        if (!osmRing) continue;
+    const bump = (key) => { bySource[key] = (bySource[key] || 0) + 1; };
+
+    for (const feat of primary) {
+        bump(feat.properties.source || 'open_buildings');
+    }
+
+    for (const extra of extraFeatures || []) {
+        const ring = extra.geometry?.coordinates?.[0];
+        if (!ring) continue;
+        const extraSource = extra.properties?.source || 'osm';
 
         let overlaps = false;
-        for (const obFeat of obGeoJson) {
-            const obRing = obFeat.geometry?.coordinates?.[0];
-            if (!obRing) continue;
-            if (polygonsOverlap(osmRing, obRing)) {
-                // Tag the OB feature as confirmed by both sources
-                obFeat.properties.source = 'both';
-                obFeat.properties.osm_id = osmFeat.properties?.osm_id;
+        for (const base of primary) {
+            const baseRing = base.geometry?.coordinates?.[0];
+            if (!baseRing) continue;
+            if (polygonsOverlap(ring, baseRing)) {
+                const prev = base.properties.source;
+                base.properties.source = prev === extraSource ? prev : 'both';
+                base.properties.confirmed_sources = Array.from(new Set([
+                    ...(base.properties.confirmed_sources || [prev]),
+                    extraSource,
+                ]));
+                if (extra.properties?.osm_id != null) {
+                    base.properties.osm_id = extra.properties.osm_id;
+                }
                 overlaps = true;
-                bothCount++;
+                overlapCount++;
                 break;
             }
         }
 
         if (!overlaps) {
-            osmOnlyFeatures.push(osmFeat);
+            extrasOnly.push(extra);
+            bump(`${extraSource}_only`);
         }
     }
 
+    // Back-compat stats keys used by admin UI + findings copy
+    const openBuildingsOnly = primary.filter(f => f.properties.source === 'open_buildings').length;
+    const both = primary.filter(f => f.properties.source === 'both').length;
+    const osmOnly = extrasOnly.filter(f => (f.properties?.source || 'osm') === 'osm').length;
+    const microsoftOnly = extrasOnly.filter(f => f.properties?.source === 'microsoft').length;
+    const overtureOnly = extrasOnly.filter(f => f.properties?.source === 'overture').length;
+
     return {
-        merged: [...obGeoJson, ...osmOnlyFeatures],
+        merged: [...primary, ...extrasOnly],
         stats: {
-            open_buildings: obGeoJson.filter(f => f.properties.source === 'open_buildings').length,
-            osm_only: osmOnlyFeatures.length,
-            both: bothCount,
+            open_buildings: openBuildingsOnly,
+            osm_only: osmOnly,
+            both,
+            microsoft_only: microsoftOnly,
+            overture_only: overtureOnly,
+            overlaps: overlapCount,
+            by_source: bySource,
         },
     };
 }

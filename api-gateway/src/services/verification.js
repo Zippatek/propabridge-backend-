@@ -1033,23 +1033,33 @@ async function runOpenBuildingsCheck(client, verificationId) {
     }
 
     // 3. Spatial query — same logic as the GET endpoint but runs in-transaction.
+    // Includes source_version breakdown so OB / MS / OSM / Overture votes are visible.
     let rows;
     if (polygonGeojson) {
         ({ rows } = await client.query(
             `WITH search_geog AS (
                SELECT ST_GeogFromText('SRID=4326;' || ST_AsText(
                  ST_GeomFromGeoJSON($1::text))) AS geog
-             )
-             SELECT
-               COUNT(*)::int                                      AS buildings_inside_count,
-               COALESCE(SUM(bf.area_in_meters), 0)::numeric      AS total_footprint_area_m2,
-               ST_Area((SELECT geog FROM search_geog))::numeric  AS polygon_area_m2
-             FROM (
-               SELECT bf.id, bf.geom, bf.area_in_meters
+             ),
+             hits AS (
+               SELECT bf.id, bf.geom, bf.area_in_meters, bf.source_version
                FROM building_footprints_abuja bf, search_geog
                WHERE ST_Intersects(bf.geom, search_geog.geog) AND bf.confidence >= 0.7
                LIMIT 200
-             ) bf, search_geog`,
+             )
+             SELECT
+               COALESCE(SUM(n), 0)::int                           AS buildings_inside_count,
+               COALESCE(SUM(area_in_meters), 0)::numeric         AS total_footprint_area_m2,
+               ST_Area((SELECT geog FROM search_geog))::numeric  AS polygon_area_m2,
+               COALESCE(
+                 jsonb_object_agg(source_version, n) FILTER (WHERE source_version IS NOT NULL),
+                 '{}'::jsonb
+               ) AS by_source_version
+             FROM (
+               SELECT source_version, COUNT(*)::int AS n, SUM(area_in_meters) AS area_in_meters
+               FROM hits
+               GROUP BY source_version
+             ) s, search_geog`,
             [polygonGeojson]
         ));
     } else {
@@ -1058,17 +1068,26 @@ async function runOpenBuildingsCheck(client, verificationId) {
                SELECT ST_Buffer(
                  ST_GeogFromText('SRID=4326;POINT(' || $1 || ' ' || $2 || ')'), 25
                ) AS geog
-             )
-             SELECT
-               COUNT(*)::int                                      AS buildings_inside_count,
-               COALESCE(SUM(bf.area_in_meters), 0)::numeric      AS total_footprint_area_m2,
-               ST_Area((SELECT geog FROM search_geog))::numeric  AS polygon_area_m2
-             FROM (
-               SELECT bf.id, bf.geom, bf.area_in_meters
+             ),
+             hits AS (
+               SELECT bf.id, bf.geom, bf.area_in_meters, bf.source_version
                FROM building_footprints_abuja bf, search_geog
                WHERE ST_Intersects(bf.geom, search_geog.geog) AND bf.confidence >= 0.7
                LIMIT 200
-             ) bf, search_geog`,
+             )
+             SELECT
+               COALESCE(SUM(n), 0)::int                           AS buildings_inside_count,
+               COALESCE(SUM(area_in_meters), 0)::numeric         AS total_footprint_area_m2,
+               ST_Area((SELECT geog FROM search_geog))::numeric  AS polygon_area_m2,
+               COALESCE(
+                 jsonb_object_agg(source_version, n) FILTER (WHERE source_version IS NOT NULL),
+                 '{}'::jsonb
+               ) AS by_source_version
+             FROM (
+               SELECT source_version, COUNT(*)::int AS n, SUM(area_in_meters) AS area_in_meters
+               FROM hits
+               GROUP BY source_version
+             ) s, search_geog`,
             [v.longitude, v.latitude]
         ));
     }
@@ -1077,6 +1096,7 @@ async function runOpenBuildingsCheck(client, verificationId) {
     const buildingsInside = Number(r.buildings_inside_count) || 0;
     const footprintArea = Number(r.total_footprint_area_m2) || 0;
     const polygonArea = Number(r.polygon_area_m2) || null;
+    const bySourceVersion = r.by_source_version || {};
     const coverageRatio = polygonArea && polygonArea > 0 ? footprintArea / polygonArea : null;
     const propertyType = (v.property_type || '').toLowerCase();
     const isLand = ['land', 'plots'].includes(propertyType);
@@ -1090,7 +1110,7 @@ async function runOpenBuildingsCheck(client, verificationId) {
             code: 'footprint.no_buildings_detected',
             severity: 'block',
             message: `No building footprints detected in reference datasets for a "${propertyType}" listing. The plot may be mislocated or may not exist as described.`,
-            payload: { buildings_inside_count: buildingsInside, polygon_area_m2: polygonArea, source: 'reference_datasets' },
+            payload: { buildings_inside_count: buildingsInside, polygon_area_m2: polygonArea, source: 'reference_datasets', by_source_version: bySourceVersion },
         });
     } else if (isLand && buildingsInside > 0) {
         findingsToWrite.push({
@@ -1098,7 +1118,7 @@ async function runOpenBuildingsCheck(client, verificationId) {
             code: 'footprint.buildings_on_land_plot',
             severity: 'flag',
             message: `${buildingsInside} building(s) detected on a plot listed as vacant land. Verify whether structures are present.`,
-            payload: { buildings_inside_count: buildingsInside, source: 'reference_datasets' },
+            payload: { buildings_inside_count: buildingsInside, source: 'reference_datasets', by_source_version: bySourceVersion },
         });
     }
 
