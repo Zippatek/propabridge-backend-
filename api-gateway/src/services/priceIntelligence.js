@@ -1,8 +1,10 @@
 /**
  * Soft price-reasonableness signal for Verification OS.
  *
- * Compares asking price to live inventory comps (city / area / type / beds /
- * sale-vs-rent). Soft flags only — never auto-rejects.
+ * OWNERSHIP NOTE (Aug 2026): a sibling eng track owns world-class
+ * suggest-price / comps reimplementation. This file may be rewritten —
+ * keep city normalisation via `normalizeLocation.normalizeCity` only.
+ * Do not add half-baked "request price change" UX here.
  *
  * Finding codes:
  *   PRICE_ABOVE_MARKET       asking > 1.5× Q3 of comps
@@ -19,7 +21,8 @@
 
 const { normalizePropertyType } = require('../utils/normalizePropertyType');
 const { normalizeListingType } = require('../utils/normalizeListingType');
-const { cityForComps } = require('./normalizeLocation');
+// Shared city helper — prefer normalizeCity; price agent may replace the rest.
+const { normalizeCity: cityForComps } = require('./normalizeLocation');
 
 const MIN_SAMPLE = Math.max(3, Number(process.env.PRICE_COMPS_MIN_SAMPLE) || 5);
 const HIGH_MULT = Number(process.env.PRICE_HIGH_MULT) || 1.5;

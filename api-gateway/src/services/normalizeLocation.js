@@ -153,10 +153,14 @@ function cityForComps(rawCity, rawAddress) {
     return parsed.city || String(rawCity || '').trim() || null;
 }
 
+/** Shared alias for price-intelligence / comps agents — prefer this entrypoint. */
+const normalizeCity = cityForComps;
+
 module.exports = {
     KNOWN_CITIES,
     parseCityAndAddress,
     healPropertyCities,
     cityForComps,
+    normalizeCity,
     matchKnownCity,
 };
