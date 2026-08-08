@@ -303,7 +303,7 @@ server.listen(PORT, async () => {
     console.error('[Startup] Database connection failed:', e.message);
   }
   try {
-    const { runStartupMigrations, ensurePropertiesPropertyIdColumn, ensureAgencyIdentityColumns, ensureDeveloperConsolidation, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns, ensurePropertyTextMetadataAndAuditTables, ensureOpenBuildingsInfra, ensureLandMapInfra, ensurePaymentInfra, ensurePropertyMediaUrlConstraint, ensurePropertyTypeTaxonomy, ensureListingVerificationPropertyType, ensureListingVerificationImagerySource, ensureNeighborhoodVerification, ensureListingPublishLog, ensureFieldJobsInfra, ensureAuthenticatedCapturesInfra, ensureIntakeOutreachInfra, ensurePartnerDemandOs, ensureLocationIntelColumn, ensureSatelliteVisionCacheColumns, ensureUsersStatusColumn, ensureUnifiedAccountLinks, ensureListingPricingDetails, healAppointmentLeadPhones, ensurePinProvenance, ensureFieldJobQaGate, ensureVerificationOutcomes, ensureAppointmentNoShowStatus, verificationCoverageSnapshot } = require('./db/auto-migrate');
+    const { runStartupMigrations, ensurePropertiesPropertyIdColumn, ensureAgencyIdentityColumns, ensureDeveloperConsolidation, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns, ensurePropertyTextMetadataAndAuditTables, ensureOpenBuildingsInfra, ensureLandMapInfra, ensurePaymentInfra, ensurePropertyMediaUrlConstraint, ensurePropertyTypeTaxonomy, ensureListingVerificationPropertyType, ensureListingVerificationImagerySource, ensureNeighborhoodVerification, ensureListingPublishLog, ensureFieldJobsInfra, ensureAuthenticatedCapturesInfra, ensureIntakeOutreachInfra, ensurePartnerDemandOs, ensureLocationIntelColumn, ensureSatelliteVisionCacheColumns, ensureUsersStatusColumn, ensureUnifiedAccountLinks, ensureListingPricingDetails, healAppointmentLeadPhones, ensurePinProvenance, ensureFieldJobQaGate, ensureVerificationOutcomes, ensureAppointmentNoShowStatus, ensureMediaProvenanceAndGallery, verificationCoverageSnapshot } = require('./db/auto-migrate');
     try {
       const r = await runStartupMigrations();
       if (r.applied > 0) {
@@ -402,6 +402,9 @@ server.listen(PORT, async () => {
     await ensureAppointmentNoShowStatus().catch(e =>
       console.error('[Startup] appointment no_show safeguard failed (non-fatal):', e.message)
     );
+    await ensureMediaProvenanceAndGallery().catch(e =>
+      console.error('[Startup] media provenance safeguard failed (non-fatal):', e.message)
+    );
 
     const coverageAfter = await verificationCoverageSnapshot();
     console.log('[Coverage] verification coverage AFTER pin backfill:', JSON.stringify(coverageAfter));
@@ -415,6 +418,15 @@ server.listen(PORT, async () => {
       console.log('[Outcomes] label sweep:', JSON.stringify(swept));
     } catch (e) {
       console.error('[Startup] outcome label sweep failed (non-fatal):', e.message);
+    }
+
+    // Heal polluted properties.city (full address → city token) for comps.
+    try {
+      const { healPropertyCities } = require('./services/normalizeLocation');
+      const healed = await healPropertyCities(dbConfig.pool, { limit: 400 });
+      console.log('[Location] city heal:', JSON.stringify(healed));
+    } catch (e) {
+      console.error('[Startup] city heal failed (non-fatal):', e.message);
     }
   } catch (e) {
     console.error('[Startup] Database safeguard failed:', e.message);
@@ -497,6 +509,34 @@ server.listen(PORT, async () => {
     }
   };
   setTimeout(runNudgeSweep, 5 * 60 * 1000); // first pass 5m after boot
+
+  // Provisional geo batch: pinned listings missing spatial coverage.
+  // Rate-limited; skips if a batch is already running on this instance.
+  const GEO_BATCH_INTERVAL_MS = Number(process.env.GEO_BATCH_INTERVAL_MS || 60 * 60 * 1000);
+  const runGeoBatch = async (reason = 'scheduled') => {
+    try {
+      if (process.env.GEO_BATCH_DISABLED === '1') return;
+      const { runProvisionalGeoBatch } = require('./services/geoRecheckBatch');
+      const result = await runProvisionalGeoBatch(dbConfig.pool, {
+        limit: Number(process.env.GEO_BATCH_LIMIT) || 8,
+        concurrency: 1,
+        gapMs: Number(process.env.GEO_BATCH_GAP_MS) || 2000,
+      });
+      console.log(`[Scheduler] geo batch (${reason}):`, JSON.stringify({
+        status: result.status,
+        candidates: result.candidates,
+        processed: result.processed,
+        scored: result.scored,
+        elapsed_ms: result.elapsed_ms,
+      }));
+    } catch (e) {
+      console.error('[Scheduler] geo batch failed:', e.message);
+    }
+  };
+  // First batch ~8m after boot (after pin backfill + EE warmup), then hourly.
+  setTimeout(() => runGeoBatch('boot'), 8 * 60 * 1000);
+  setInterval(() => runGeoBatch('hourly'), GEO_BATCH_INTERVAL_MS);
+  logger.info(`[Scheduler] Provisional geo batch active (every ${Math.round(GEO_BATCH_INTERVAL_MS / 60000)}m)`);
   setInterval(runNudgeSweep, NUDGE_INTERVAL_MS);
   logger.info(`[Scheduler] Capture nudge sweep active (every ${Math.round(NUDGE_INTERVAL_MS / 60000)}m, ${process.env.CAPTURE_NUDGE_HOURS || 48}h delay)`);
 });

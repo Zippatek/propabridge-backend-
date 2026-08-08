@@ -89,13 +89,22 @@ bash api-gateway/scripts/geo/fetch_sentinel_chips.sh \
 | Env | `EARTHENGINE_PROJECT=studio-6084005125-75144` |
 | Hook | `POST /admin/verifications/:id/geo-checks` + Recheck |
 | Cache | `listing_verifications.sentinel_temporal_result` / `_at` (30 days) |
+| Chips | `gs://propabridge-listings-us/geo/sentinel/{listing_id}/t0.jpg` + `t1.jpg` (public URLs in JSON `chip_urls`) |
 | Findings | `geo.temporal_structure` / `geo.temporal_no_structure` |
 
 Runs for land / off-plan / vacant-looking satellite stage. Durable store is the
-`built_delta` scalar + plain-English message in DB (not GCS chips).
+`built_delta` scalar + plain-English message **and** GCS before/after RGB chips
+(ops can see thumbs in Queue; audit trail for certificates / Evidence UX).
+Recheck / `force=true` regenerates chips (overwrites object + cache-busts URL).
 
-Fraud-service U-Net path stays `unavailable` on purpose — production existence
-uses multi-source PostGIS footprints (Open Buildings + MS + Overture + OSM).
+### Why no custom U-Net
+
+Fraud-service U-Net path stays `unavailable` on purpose. Production existence
+uses multi-source PostGIS footprints (Open Buildings + MS + Overture + OSM,
+~4M rows) via `mergeFootprints` / `runOpenBuildingsCheck`. A custom Sentinel
+U-Net would be a large ML project and will not beat that stack for Nigeria
+plot existence at our scale/cost — see `VERIFICATION_DATA_SOURCES.md` § “Do
+not bother with”.
 
 ## Licenses
 

@@ -1590,6 +1590,7 @@ async function runSatelliteVisionCheck(client, verificationId) {
 // ── Sentinel-2 temporal (Earth Engine) ───────────────────────────────────────
 const SENTINEL_CACHE_MS = 30 * 24 * 60 * 60 * 1000;
 const SENTINEL_SCRIPT = path.join(__dirname, '../../scripts/geo/sentinel_built_delta.py');
+const SENTINEL_CHIP_PREFIX = 'geo/sentinel/';
 
 function needsSentinelTemporal({ propertyType, constructionStatus, listingType, satelliteAnalysis }) {
     const pt = String(propertyType || '').toLowerCase();
@@ -1624,6 +1625,96 @@ function plainEnglishSentinel(meta, isLand) {
         return `Sentinel shows little built signal at this pin — check for a ghost plot (delta ${deltaTxt}).`;
     }
     return `Sentinel temporal check ran (delta ${deltaTxt}) but structure signal is unclear.`;
+}
+
+function hasDurableSentinelChips(analysis) {
+    const chips = analysis && analysis.chip_urls;
+    return !!(chips && chips.t0 && chips.t1);
+}
+
+function safeSentinelListingKey(listingId) {
+    return String(listingId || 'unknown')
+        .replace(/[^a-zA-Z0-9._-]/g, '_')
+        .slice(0, 80) || 'unknown';
+}
+
+/**
+ * Download ephemeral Earth Engine thumbnails and persist to the listings bucket.
+ * Paths: gs://propabridge-listings-us/geo/sentinel/{listing_id}/t0.jpg|t1.jpg
+ * Bucket is already public-read; Cloud Run / EE SAs have objectAdmin.
+ */
+async function persistSentinelChips(listingId, thumbUrls) {
+    const empty = { chip_urls: {}, chip_gs_uris: {}, chip_uploaded_at: null };
+    if (!thumbUrls || (!thumbUrls.t0 && !thumbUrls.t1)) return empty;
+
+    const { Storage } = require('@google-cloud/storage');
+    const { gcsPublicUrl } = require('./media/publicMediaUrl');
+    const bucketName = process.env.GCS_BUCKET || 'propabridge-listings-us';
+    const storage = new Storage();
+    const bucket = storage.bucket(bucketName);
+    const key = safeSentinelListingKey(listingId);
+    const stamp = Date.now();
+    const out = {
+        chip_urls: {},
+        chip_gs_uris: {},
+        chip_uploaded_at: null,
+    };
+
+    for (const name of ['t0', 't1']) {
+        const src = thumbUrls[name];
+        if (!src || typeof src !== 'string') continue;
+        try {
+            const res = await fetch(src, { redirect: 'follow' });
+            if (!res.ok) {
+                console.warn(`[sentinel] chip fetch ${name} HTTP ${res.status}`);
+                continue;
+            }
+            const buf = Buffer.from(await res.arrayBuffer());
+            if (buf.length < 200) {
+                console.warn(`[sentinel] chip ${name} too small (${buf.length}b)`);
+                continue;
+            }
+            const objectPath = `${SENTINEL_CHIP_PREFIX}${key}/${name}.jpg`;
+            const file = bucket.file(objectPath);
+            await file.save(buf, {
+                resumable: false,
+                public: true,
+                metadata: {
+                    contentType: 'image/jpeg',
+                    cacheControl: 'public, max-age=86400',
+                    metadata: {
+                        listing_id: String(listingId || ''),
+                        epoch: name,
+                        source: 'sentinel-2-ee-thumb',
+                    },
+                },
+            });
+            out.chip_gs_uris[name] = `gs://${bucketName}/${objectPath}`;
+            // Cache-bust so Recheck/force shows regenerated chips in the Queue UI.
+            out.chip_urls[name] = `${gcsPublicUrl(objectPath)}?v=${stamp}`;
+        } catch (e) {
+            console.warn(`[sentinel] chip upload ${name} failed:`, e && e.message);
+        }
+    }
+
+    if (out.chip_urls.t0 || out.chip_urls.t1) {
+        out.chip_uploaded_at = new Date().toISOString();
+    }
+    return out;
+}
+
+async function attachSentinelChips(raw, listingId) {
+    if (!raw || typeof raw !== 'object') return raw;
+    try {
+        const chips = await persistSentinelChips(listingId, raw.thumb_urls);
+        const next = { ...raw, ...chips };
+        // Drop ephemeral EE URLs from the durable JSON (they expire).
+        if (next.thumb_urls) delete next.thumb_urls;
+        return next;
+    } catch (e) {
+        console.warn('[sentinel] chip persist skipped:', e && e.message);
+        return raw;
+    }
 }
 
 function spawnSentinelPython(lat, lng, listingId) {
@@ -1754,7 +1845,12 @@ async function runSentinelTemporalCheck(client, verificationId, { force = false 
 
     const cached = row.sentinel_temporal_result;
     const cachedAt = row.sentinel_temporal_at ? new Date(row.sentinel_temporal_at).getTime() : 0;
-    const fresh = !force && cached && cachedAt && (Date.now() - cachedAt) < SENTINEL_CACHE_MS;
+    // Treat missing durable GCS chips as stale so first deploy backfills thumbs.
+    const fresh = !force
+        && cached
+        && cachedAt
+        && (Date.now() - cachedAt) < SENTINEL_CACHE_MS
+        && hasDurableSentinelChips(cached);
 
     // Auto-run only for land/off-plan/vacant-looking. Recheck (force) always refreshes
     // when coordinates exist so ops can compare residential vs land deltas.
@@ -1795,7 +1891,8 @@ async function runSentinelTemporalCheck(client, verificationId, { force = false 
         };
     }
 
-    const raw = await spawnSentinelPython(lat, lng, row.listing_id);
+    const rawSpawn = await spawnSentinelPython(lat, lng, row.listing_id);
+    const raw = await attachSentinelChips(rawSpawn, row.listing_id);
     if (!raw || raw.ok === false) {
         const analysis = {
             ...raw,
@@ -2081,9 +2178,64 @@ function scoreFindingClusters(findings) {
     return { score, penalties, suppressed, clusters };
 }
 
+/**
+ * Simple outcome-rate adjustment (Track C). Not a trained model — documented
+ * weight table driven by observed labels for this listing. Caps keep outcomes
+ * from inventing coverage that never ran.
+ */
+async function outcomeScoreAdjustment(client, listingId) {
+    if (!listingId) {
+        return { delta: 0, labels: {}, note: 'no_listing' };
+    }
+    try {
+        const { rows } = await client.query(
+            `SELECT label, COUNT(*)::int AS n
+               FROM verification_outcomes
+              WHERE listing_id = $1
+              GROUP BY label`,
+            [String(listingId)],
+        );
+        const labels = {};
+        for (const r of rows) labels[r.label] = r.n;
+
+        // Weight table (honest, small, evidence-based). Negative outcomes dominate.
+        const WEIGHTS = {
+            property_did_not_exist: -18,
+            wrong_location: -14,
+            seller_not_authorised: -12,
+            complaint_raised: -10,
+            price_misrepresented: -8,
+            inspection_no_show: -4,
+            listing_withdrawn_unexplained: -6,
+            inspection_attended: 3,
+            property_matched_listing: 6,
+            deal_closed: 4,
+        };
+        let delta = 0;
+        const applied = [];
+        for (const [label, weight] of Object.entries(WEIGHTS)) {
+            const n = labels[label] || 0;
+            if (!n) continue;
+            // One application per label type (not × count) to avoid spam labels.
+            delta += weight;
+            applied.push({ label, weight, observations: n });
+        }
+        // Bound outcome influence so it cannot invent a high band alone.
+        delta = Math.max(-25, Math.min(12, delta));
+        return {
+            delta,
+            labels,
+            applied,
+            note: 'outcome_weights_v1_listing_level',
+        };
+    } catch (e) {
+        return { delta: 0, labels: {}, note: `outcomes_unavailable:${e.message}` };
+    }
+}
+
 async function computeTrustScore(client, verificationId) {
     const { rows: vr } = await client.query(
-        `SELECT id, detected_built_footprint_sqm, imagery_source, model_confidence,
+        `SELECT id, listing_id, detected_built_footprint_sqm, imagery_source, model_confidence,
                 title_file_no, title_type, asking_price_ngn
          FROM listing_verifications WHERE id = $1`,
         [verificationId]
@@ -2106,7 +2258,20 @@ async function computeTrustScore(client, verificationId) {
         satellite: v.model_confidence != null && Number(v.model_confidence) > 0,
     };
 
-    // 3. Provisional cap — never vouch beyond what we measured.
+    // 3. Outcome-label adjustment (Track C) — after findings, before coverage caps.
+    const outcomeAdj = await outcomeScoreAdjustment(client, v.listing_id);
+    if (outcomeAdj.delta) {
+        score += outcomeAdj.delta;
+        penalties.push({
+            code: 'outcome.calibration',
+            severity: outcomeAdj.delta < 0 ? 'flag' : 'info',
+            state: 'open',
+            points: outcomeAdj.delta,
+            cluster: 'outcomes',
+        });
+    }
+
+    // 4. Provisional cap — never vouch beyond what we measured.
     const noSpatialCoverage = !coverage.geospatial && !coverage.satellite;
     let capped = false;
     let cap_reason = null;
@@ -2115,6 +2280,11 @@ async function computeTrustScore(client, verificationId) {
         if (score > 75) { score = 75; capped = true; }
     } else if (!coverage.geospatial || !coverage.satellite) {
         if (score > 88) { score = 88; capped = true; cap_reason = 'partial_automated_coverage'; }
+    }
+
+    // Hard outcomes that prove ghost / fraud force a low band even with coverage.
+    if ((outcomeAdj.labels || {}).property_did_not_exist > 0) {
+        if (score > 40) { score = 40; capped = true; cap_reason = 'outcome_property_did_not_exist'; }
     }
 
     score = Math.max(0, Math.min(100, Math.round(score)));
@@ -2137,6 +2307,7 @@ async function computeTrustScore(client, verificationId) {
         coverage,
         capped,
         cap_reason,
+        outcome_adjustment: outcomeAdj,
         finding_counts: {
             open_block: findings.filter((f) => f.state === 'open' && f.severity === 'block').length,
             open_flag: findings.filter((f) => f.state === 'open' && f.severity === 'flag').length,
@@ -2167,6 +2338,7 @@ module.exports = {
     persistSatelliteVisionResult,
     runSentinelTemporalCheck,
     needsSentinelTemporal,
+    persistSentinelChips,
     sanitizeVisionAnomalies,
     VISION_OUTPUT_DISCIPLINE,
     ensureVerificationRow,

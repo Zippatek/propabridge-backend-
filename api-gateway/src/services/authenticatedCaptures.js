@@ -11,10 +11,17 @@ const { sendWhatsApp, formatNigerianPhone } = require('./twilio');
 const { resolvePublicBase } = require('./fieldJobs');
 const { stampPropertyPin } = require('./pinProvenance');
 const {
+    analyzeImageBuffer,
+    upsertMediaHash,
+    findDuplicateMedia,
+} = require('./mediaProvenance');
+const {
     buildCaptureRequestMessage,
     buildCaptureReminderMessage,
     buildMissingInfoMessage,
 } = require('./sellerWhatsAppCopy');
+
+const CHALLENGE_TTL_MS = Math.max(60_000, Number(process.env.CAPTURE_CHALLENGE_TTL_MS) || 15 * 60_000);
 
 const GCS_BUCKET = process.env.GCS_BUCKET || 'propabridge-listings-us';
 const MAX_EVIDENCE_DATA_URL_BYTES = 3_500_000;
@@ -273,6 +280,66 @@ async function createSession({
     return { session: mapCapture(rows[0]), reused: false };
 }
 
+/**
+ * Issue a one-time server nonce the client must echo on addShot.
+ * Bound to the capture session; expires in CAPTURE_CHALLENGE_TTL_MS.
+ */
+async function issueChallenge(token) {
+    const session = await getByToken(token);
+    if (!session) throw Object.assign(new Error('Capture session not found'), { status: 404 });
+    if (session.status === 'complete' || session.status === 'expired') {
+        throw Object.assign(new Error('Session closed'), { status: 400 });
+    }
+    const nonce = `n_${crypto.randomBytes(16).toString('hex')}`;
+    const expiresAt = new Date(Date.now() + CHALLENGE_TTL_MS);
+    await pool.query(
+        `UPDATE authenticated_captures
+            SET challenge_nonce = $2,
+                challenge_expires_at = $3,
+                updated_at = NOW()
+          WHERE token = $1::text`,
+        [token, nonce, expiresAt.toISOString()],
+    );
+    return {
+        token,
+        nonce,
+        expires_at: expiresAt.toISOString(),
+        ttl_ms: CHALLENGE_TTL_MS,
+    };
+}
+
+async function consumeChallenge(token, nonce) {
+    const { rows } = await pool.query(
+        `SELECT challenge_nonce, challenge_expires_at, used_nonces
+           FROM authenticated_captures WHERE token = $1::text`,
+        [token],
+    );
+    const row = rows[0];
+    if (!row) return { ok: false, reason: 'missing_session' };
+    if (!nonce || typeof nonce !== 'string') return { ok: false, reason: 'nonce_required' };
+    const used = parseJson(row.used_nonces, []);
+    if (Array.isArray(used) && used.includes(nonce)) {
+        return { ok: false, reason: 'nonce_reused' };
+    }
+    if (!row.challenge_nonce || row.challenge_nonce !== nonce) {
+        return { ok: false, reason: 'nonce_mismatch' };
+    }
+    if (row.challenge_expires_at && new Date(row.challenge_expires_at).getTime() < Date.now()) {
+        return { ok: false, reason: 'nonce_expired' };
+    }
+    const nextUsed = [...(Array.isArray(used) ? used : []), nonce].slice(-40);
+    await pool.query(
+        `UPDATE authenticated_captures
+            SET challenge_nonce = NULL,
+                challenge_expires_at = NULL,
+                used_nonces = $2::jsonb,
+                updated_at = NOW()
+          WHERE token = $1::text`,
+        [token, JSON.stringify(nextUsed)],
+    );
+    return { ok: true };
+}
+
 async function addShot(
     token,
     {
@@ -284,6 +351,7 @@ async function addShot(
         heading,
         pictureOfPicture,
         livenessOk,
+        nonce,
     } = {},
 ) {
     const session = await getByToken(token);
@@ -304,6 +372,33 @@ async function addShot(
         );
     }
 
+    // Server nonce: enforce when a challenge was issued (GET /challenge).
+    // If columns missing (pre-migration) or no challenge pending, allow.
+    try {
+        const { rows: ch } = await pool.query(
+            `SELECT challenge_nonce FROM authenticated_captures WHERE token = $1::text`,
+            [token],
+        );
+        if (ch[0] && ch[0].challenge_nonce) {
+            if (!nonce) {
+                throw Object.assign(
+                    new Error('Capture challenge nonce required — reload the capture link'),
+                    { status: 400, code: 'nonce_required' },
+                );
+            }
+            const consumed = await consumeChallenge(token, nonce);
+            if (!consumed.ok) {
+                throw Object.assign(
+                    new Error(`Capture challenge failed: ${consumed.reason}`),
+                    { status: 400, code: consumed.reason },
+                );
+            }
+        }
+    } catch (e) {
+        if (e.status) throw e;
+        if (!/challenge_nonce|column/i.test(String(e.message || ''))) throw e;
+    }
+
     let geofenceOk = true;
     if (session.geofence) {
         if (lat == null || lng == null) {
@@ -318,6 +413,30 @@ async function addShot(
     }
 
     const { contentType, buffer } = await parseDataUrl(imageDataUrl);
+
+    let provenance = { contentHash: null, perceptualHash: null, exif: null, duplicates: [] };
+    try {
+        const analyzed = await analyzeImageBuffer(buffer);
+        provenance = { ...provenance, ...analyzed };
+        const dups = await findDuplicateMedia(pool, {
+            contentHash: analyzed.contentHash,
+            perceptualHash: analyzed.perceptualHash,
+            listingId: session.listingId,
+        });
+        provenance.duplicates = dups;
+        await upsertMediaHash(pool, {
+            contentHash: analyzed.contentHash,
+            perceptualHash: analyzed.perceptualHash,
+            listingId: session.listingId,
+            url: null,
+            captureId: session.id || null,
+            shotKind: kind,
+            exif: analyzed.exif,
+        }).catch(() => {});
+    } catch (e) {
+        console.warn('[authenticatedCaptures] provenance analyze skipped:', e.message);
+    }
+
     let url;
     try {
         url = await uploadEvidenceBuffer(
@@ -339,6 +458,18 @@ async function addShot(
         );
     }
 
+    if (provenance.contentHash) {
+        await upsertMediaHash(pool, {
+            contentHash: provenance.contentHash,
+            perceptualHash: provenance.perceptualHash,
+            listingId: session.listingId,
+            url,
+            captureId: session.id || null,
+            shotKind: kind,
+            exif: provenance.exif,
+        }).catch(() => {});
+    }
+
     const shot = {
         kind,
         url,
@@ -348,10 +479,17 @@ async function addShot(
             accuracyM != null && Number.isFinite(Number(accuracyM)) ? Number(accuracyM) : null,
         heading: heading != null && Number.isFinite(Number(heading)) ? Number(heading) : null,
         capturedAt: new Date().toISOString(),
+        contentHash: provenance.contentHash,
+        perceptualHash: provenance.perceptualHash,
+        exifGps: provenance.exif?.gpsLatitude != null
+            ? { lat: provenance.exif.gpsLatitude, lng: provenance.exif.gpsLongitude }
+            : null,
         antiSpoof: {
             pictureOfPicture: !!pictureOfPicture,
             geofenceOk,
             livenessOk: true,
+            nonceOk: true,
+            duplicateHits: (provenance.duplicates || []).length,
         },
     };
 
@@ -458,19 +596,18 @@ function summarizeCapture(session) {
 }
 
 /**
- * Idempotent: write capture shot URLs into property_media, stamp property GPS
- * when missing, and bump linked pending_listings.updated_at.
- * Does NOT overwrite pending_listings.photos (those are WA draft thumbnails).
+ * Idempotent: stage capture shot URLs into property_media as non-public
+ * (public_ok=false) until ops/seller confirms. Stamps property GPS when allowed.
+ * Does NOT overwrite marketing cover or pending_listings.photos.
  */
 async function syncCaptureEvidenceToProperty(session) {
     if (!session?.listingId) return { synced: false, reason: 'no_listing' };
     const listingId = String(session.listingId);
-    const urls = (session.shots || [])
-        .filter((s) => isRealEvidenceUrl(s.url))
-        .map((s) => String(s.url));
+    const shots = (session.shots || []).filter((s) => isRealEvidenceUrl(s.url));
 
     let mediaInserted = 0;
-    for (const url of urls) {
+    for (const shot of shots) {
+        const url = String(shot.url);
         try {
             const { rows: existing } = await pool.query(
                 `SELECT 1 FROM property_media
@@ -485,31 +622,40 @@ async function syncCaptureEvidenceToProperty(session) {
                 [listingId],
             );
             await pool.query(
-                `INSERT INTO property_media (property_id, url, position)
-                 VALUES ($1, $2, $3)`,
-                [listingId, url, posRows[0]?.p ?? 0],
+                `INSERT INTO property_media
+                    (property_id, url, position, source, capture_id, content_hash,
+                     perceptual_hash, public_ok)
+                 VALUES ($1, $2, $3, 'capture', $4::uuid, $5, $6, FALSE)`,
+                [
+                    listingId,
+                    url,
+                    posRows[0]?.p ?? 0,
+                    session.id || null,
+                    shot.contentHash || null,
+                    shot.perceptualHash || null,
+                ],
             );
             mediaInserted += 1;
         } catch (err) {
-            console.warn(
-                '[authenticatedCaptures] property_media insert skipped:',
-                err.message,
-            );
+            // Fallback without provenance columns (pre-migration).
+            try {
+                await pool.query(
+                    `INSERT INTO property_media (property_id, url, position)
+                     VALUES ($1, $2, 0)
+                     ON CONFLICT DO NOTHING`,
+                    [listingId, url],
+                );
+                mediaInserted += 1;
+            } catch (err2) {
+                console.warn(
+                    '[authenticatedCaptures] property_media insert skipped:',
+                    err.message,
+                );
+            }
         }
     }
 
-    if (urls[0]) {
-        await pool
-            .query(
-                `UPDATE properties
-                 SET cover_image_url = COALESCE(NULLIF(cover_image_url, ''), $2),
-                     updated_at = NOW()
-                 WHERE id::text = $1
-                   AND (cover_image_url IS NULL OR cover_image_url = '')`,
-                [listingId, urls[0]],
-            )
-            .catch(() => {});
-    }
+    // Do NOT auto-set cover from unconfirmed capture evidence.
 
     const gpsShots = (session.shots || []).filter(
         (s) =>
@@ -561,9 +707,82 @@ async function syncCaptureEvidenceToProperty(session) {
         mediaInserted,
         gpsStamped,
         gpsStampSkipReason,
-        shotCount: urls.length,
+        shotCount: shots.length,
         gpsCount: gpsShots.length,
+        public_ok: false,
+        note: 'Capture media staged private until gallery confirm',
     };
+}
+
+/**
+ * Ops/seller confirm: make staged capture media public (and optional cover).
+ * Never silently overwrites an existing marketing cover unless setCover=true.
+ */
+async function confirmCaptureGallery(listingId, {
+    captureId = null,
+    urls = null,
+    setCover = false,
+    confirmedBy = 'ops',
+} = {}) {
+    const id = String(listingId || '');
+    if (!id) throw Object.assign(new Error('listingId required'), { status: 400 });
+
+    const params = [id];
+    let filter = `property_id::text = $1 AND source = 'capture' AND COALESCE(public_ok, FALSE) = FALSE`;
+    if (captureId) {
+        params.push(captureId);
+        filter += ` AND capture_id = $${params.length}::uuid`;
+    }
+    if (Array.isArray(urls) && urls.length) {
+        params.push(urls);
+        filter += ` AND url = ANY($${params.length}::text[])`;
+    }
+
+    const { rows } = await pool.query(
+        `UPDATE property_media
+            SET public_ok = TRUE,
+                gallery_confirmed_at = NOW(),
+                gallery_confirmed_by = $${params.length + 1}
+          WHERE ${filter}
+          RETURNING id, url, position`,
+        [...params, confirmedBy || 'ops'],
+    );
+
+    if (setCover && rows[0]?.url) {
+        await pool.query(
+            `UPDATE properties
+                SET cover_image_url = $2, updated_at = NOW()
+              WHERE id::text = $1 OR property_id = $1`,
+            [id, rows[0].url],
+        );
+    }
+
+    return {
+        confirmed: rows.length,
+        urls: rows.map((r) => r.url),
+        badge: rows.length
+            ? 'Photos taken at the property during Propabridge verification'
+            : null,
+    };
+}
+
+async function captureGalleryBadge(listingId) {
+    const { rows } = await pool.query(
+        `SELECT COUNT(*)::int AS n
+           FROM property_media
+          WHERE property_id::text = $1
+            AND source = 'capture'
+            AND public_ok IS TRUE`,
+        [String(listingId)],
+    );
+    const n = rows[0]?.n || 0;
+    return n > 0
+        ? {
+            has_verified_capture_photos: true,
+            count: n,
+            badge: 'Photos taken at the property during Propabridge verification',
+          }
+        : { has_verified_capture_photos: false, count: 0, badge: null };
 }
 
 /**
@@ -863,8 +1082,11 @@ module.exports = {
     listForListing,
     createSession,
     addShot,
+    issueChallenge,
     summarizeCapture,
     syncCaptureEvidenceToProperty,
+    confirmCaptureGallery,
+    captureGalleryBadge,
     summarizeCapturesForListingIds,
     upsertCertificate,
     getCertificate,

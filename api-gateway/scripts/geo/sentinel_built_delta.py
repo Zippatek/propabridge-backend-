@@ -151,7 +151,8 @@ def compute(lat: float, lng: float, listing_id: str | None = None) -> dict:
         "source": "sentinel-2-ndbi-delta",
         "note": (
             "Positive built_delta suggests more built / less vegetation between dates; "
-            "cloud-sensitive; not duplex-level change detection."
+            "cloud-sensitive; not duplex-level change detection. "
+            "Production persists RGB chips to GCS via api-gateway."
         ),
     }
 

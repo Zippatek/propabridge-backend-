@@ -35,6 +35,8 @@ const OBJECT_PREFIXES = [
     'blogs/',
     'authenticated-captures/',
     'field-jobs/',
+    'geo/',
+    'neighborhoods/',
 ];
 
 function isBlockedMediaUrl(url) {

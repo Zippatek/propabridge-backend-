@@ -16,8 +16,9 @@
  *      untrainable: the live verification row keeps moving, so six months later
  *      you cannot tell what we actually claimed at the time.
  *
- * Nothing reads this table for scoring. That is deliberate — it accumulates
- * first, and a model comes only when the labels justify one.
+ * Scoring reads this table via a small documented weight table in
+ * `computeTrustScore` (outcomeScoreAdjustment). Frozen snapshots still make
+ * future calibration / model training possible — do not drop the freeze.
  */
 
 const OUTCOME_LABELS = new Set([

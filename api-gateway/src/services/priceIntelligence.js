@@ -19,6 +19,7 @@
 
 const { normalizePropertyType } = require('../utils/normalizePropertyType');
 const { normalizeListingType } = require('../utils/normalizeListingType');
+const { cityForComps } = require('./normalizeLocation');
 
 const MIN_SAMPLE = Math.max(3, Number(process.env.PRICE_COMPS_MIN_SAMPLE) || 5);
 const HIGH_MULT = Number(process.env.PRICE_HIGH_MULT) || 1.5;
@@ -116,7 +117,7 @@ async function fetchComps(client, {
     excludeListingIds = [],
     limit = 80,
 }) {
-    const cityNorm = String(city || '').trim();
+    const cityNorm = cityForComps(city, null) || String(city || '').trim();
     if (!cityNorm || !propertyType || !listingType) {
         return { prices: [], scope: null, sample_size: 0 };
     }
@@ -141,7 +142,11 @@ async function fetchComps(client, {
       FROM properties p
       WHERE p.deleted_at IS NULL
         AND COALESCE(p.status, '') NOT IN ('deleted', 'archived', 'withdrawn')
-        AND LOWER(TRIM(COALESCE(p.city, ''))) = LOWER(TRIM($1))
+        AND (
+          LOWER(TRIM(COALESCE(p.city, ''))) = LOWER(TRIM($1))
+          OR LOWER(TRIM(COALESCE(p.city, ''))) LIKE '%,' || LOWER(TRIM($1))
+          OR LOWER(TRIM(COALESCE(p.city, ''))) LIKE '% ' || LOWER(TRIM($1))
+        )
         AND (
           LOWER(TRIM(COALESCE(p.property_type, ''))) = LOWER(TRIM($2))
           OR LOWER(REPLACE(TRIM(COALESCE(p.property_type, '')), ' ', '_')) = LOWER(REPLACE(TRIM($2), ' ', '_'))
@@ -241,7 +246,7 @@ async function fetchComps(client, {
  */
 async function evaluateAskingPrice(client, input = {}) {
     const asking = parsePriceNg(input.asking_price_ngn ?? input.price);
-    const city = String(input.city || '').trim();
+    const city = cityForComps(input.city, input.address_line || input.address) || String(input.city || '').trim();
     const propertyType = normalizePropertyType(input.property_type) || String(input.property_type || '').trim();
     const bedrooms = parseIntMaybe(input.bedrooms);
     const neighborhood =

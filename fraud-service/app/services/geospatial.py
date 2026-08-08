@@ -14,7 +14,14 @@ status='unavailable' with model_confidence=0. The admin queue is responsible
 for surfacing that — we never invent footprints. Faking the moat would
 poison the data going to reviewers and destroy the whole point of the gate.
 
-Wire-up:
+Production existence checks do **not** use this U-Net path. They use
+multi-source PostGIS footprints (Open Buildings + Microsoft GlobalML +
+Overture + OSM) merged via `mergeFootprints` / `runOpenBuildingsCheck`
+(~4M rows). Training a custom U-Net would be a multi-week ML project that
+will not beat that stack for Nigeria plot existence at our cost/scale.
+Keep this stub `unavailable` unless leadership explicitly funds model work.
+
+Wire-up (only if ever funded):
   - GEE_SERVICE_ACCOUNT_KEY  (path or JSON content) for imagery ingest
   - UNET_MODEL_PATH          (local file or GCS URI) for inference
   - When neither is set, run() returns {'status': 'unavailable', ...}

@@ -104,14 +104,19 @@ async function resolvePropertyMedia(properties) {
     if (ids.length === 0) return properties;
 
     // property_id is INTEGER in production Cloud SQL; compare as text for UUID/INT compatibility.
+    // Public gallery: hide unconfirmed capture evidence (public_ok=false).
+    // Legacy rows with NULL public_ok remain visible.
     const { rows } = await pool.query(
-        `SELECT property_id, url FROM property_media 
-         WHERE property_id::text = ANY($1::text[]) 
-         ORDER BY property_id, position ASC`,
+        `SELECT property_id, url, source, public_ok
+           FROM property_media 
+          WHERE property_id::text = ANY($1::text[])
+            AND COALESCE(public_ok, TRUE) = TRUE
+          ORDER BY property_id, position ASC`,
         [ids]
     );
 
     const map = {};
+    const badgeMap = {};
     rows.forEach(r => {
         const key = mediaMapKey(r.property_id);
         if (!key) return;
@@ -119,6 +124,9 @@ async function resolvePropertyMedia(properties) {
         // Strict runtime filtering to guarantee the contract
         if (typeof r.url === 'string' && r.url.startsWith('https://')) {
             map[key].push(r.url);
+        }
+        if (r.source === 'capture' && r.public_ok === true) {
+            badgeMap[key] = true;
         }
     });
 
@@ -131,6 +139,11 @@ async function resolvePropertyMedia(properties) {
         applyGalleryAndCover(p);
         p.images = filterCspSafeUrls(p.images);
         p.cover_image_url = toCspSafePublicUrl(p.cover_image_url) || null;
+        const key = mediaMapKey(p.id);
+        if (badgeMap[key]) {
+            p.capture_verified_photos = true;
+            p.capture_photo_badge = 'Photos taken at the property during Propabridge verification';
+        }
     }
 
     assertValidImages(list);

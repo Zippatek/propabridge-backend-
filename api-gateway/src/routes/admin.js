@@ -675,6 +675,89 @@ router.post('/verifications-coverage/sweep-outcomes', verifyAdminRole, async (re
     }
 });
 
+// Bulk geo recheck for pinned provisional / missing-coverage listings.
+// Safe rate limits; also runs on an hourly scheduler + boot delay.
+router.post('/verifications/geo-checks/batch', verifyAdminRole, async (req, res) => {
+    try {
+        const { runProvisionalGeoBatch, isBatchRunning } = require('../services/geoRecheckBatch');
+        if (isBatchRunning()) {
+            return res.status(409).json({ error: 'A geo batch is already running' });
+        }
+        const limit = Math.min(50, Math.max(1, parseInt(req.body?.limit, 10) || 12));
+        const result = await runProvisionalGeoBatch(pool, {
+            limit,
+            concurrency: 1,
+            gapMs: Number(req.body?.gap_ms) || 1500,
+        });
+        res.json(result);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// Heal polluted properties.city values (full address → known city token).
+router.post('/verifications/heal-cities', verifyAdminRole, async (req, res) => {
+    try {
+        const { healPropertyCities } = require('../services/normalizeLocation');
+        const result = await healPropertyCities(pool, {
+            limit: Math.min(2000, Math.max(1, parseInt(req.body?.limit, 10) || 500)),
+        });
+        res.json(result);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// Document OCR → findings (no government registry claim).
+router.post('/verifications/:listingId/documents/ocr', verifyAdminRole, async (req, res) => {
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        const listingId = await resolveListingIdForVerificationParam(client, req.params.listingId);
+        if (!listingId) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ error: 'Property not found' });
+        }
+        const verificationId = await verification.ensureVerificationRow(client, listingId);
+        const documentUrl = req.body?.document_url || req.body?.url;
+        if (!documentUrl) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({ error: 'document_url required' });
+        }
+        const { runDocumentOcrCheck } = require('../services/documentOcr');
+        const result = await runDocumentOcrCheck(client, verificationId, {
+            documentUrl,
+            documentKind: req.body?.document_kind || req.body?.kind || null,
+            uploadedBy: req.body?.uploaded_by || 'admin',
+        });
+        const trust = await verification.computeTrustScore(client, verificationId);
+        await client.query('COMMIT');
+        res.json({ ...result, trust });
+    } catch (err) {
+        try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+        res.status(500).json({ error: err.message });
+    } finally {
+        client.release();
+    }
+});
+
+// Confirm staged capture media into the public listing gallery.
+router.post('/verifications/:listingId/capture-gallery/confirm', verifyAdminRole, async (req, res) => {
+    try {
+        const captures = require('../services/authenticatedCaptures');
+        const listingId = req.params.listingId;
+        const result = await captures.confirmCaptureGallery(listingId, {
+            captureId: req.body?.capture_id || null,
+            urls: Array.isArray(req.body?.urls) ? req.body.urls : null,
+            setCover: !!req.body?.set_cover,
+            confirmedBy: req.body?.confirmed_by || 'ops',
+        });
+        res.json(result);
+    } catch (err) {
+        res.status(err.status || 500).json({ error: err.message });
+    }
+});
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Verification queue
 // ─────────────────────────────────────────────────────────────────────────────
@@ -862,9 +945,9 @@ router.get('/verifications/:listingId', verifyAdminRole, async (req, res) => {
     }
 });
 
-// Run the §10 geospatial cross-check (U-Net + Sentinel-2). Returns the model
-// output and writes findings. If the model isn't deployed, returns
-// {status:'unavailable'} — by design, never fabricated.
+// Run the §10 geospatial cross-check (legacy fraud-service U-Net stub).
+// Production existence uses PostGIS multi-source footprints, not U-Net.
+// Stub correctly returns {status:'unavailable'} — by design, never fabricated.
 router.post('/verifications/:listingId/geospatial-recheck', verifyAdminRole, async (req, res) => {
     const client = await pool.connect();
     try {

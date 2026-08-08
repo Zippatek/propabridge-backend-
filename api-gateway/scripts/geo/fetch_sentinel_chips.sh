@@ -120,7 +120,8 @@ meta = {
 (out / "built_delta.json").write_text(json.dumps(meta, indent=2))
 print(json.dumps(meta, indent=2))
 print(f'Wrote {out / "built_delta.json"}')
-# Thumbnail URLs only (store derived scalar; download thumbs manually if needed)
+# Thumbnail URLs — production downloads these into GCS via api-gateway.
+# Local ops: URLs written for manual download; prefer Queue Recheck in prod.
 for name, img in [("t0", t0), ("t1", t1)]:
     url = img.getThumbURL(
         {
@@ -132,7 +133,7 @@ for name, img in [("t0", t0), ("t1", t1)]:
         }
     )
     (out / f"{name}_thumb_url.txt").write_text(url + "\n")
-print("Thumb URLs written (download manually if needed; prefer storing built_delta scalar only).")
+print("Thumb URLs written. Production persists chips to gs://…/geo/sentinel/{id}/.")
 PY
 ee_status=$?
 set -e

@@ -163,6 +163,14 @@ publicRouter.get('/:token', async (req, res) => {
     try {
         const session = await captures.getByToken(req.params.token);
         if (!session) return res.status(404).json({ error: 'Capture session not found' });
+        let challenge = null;
+        if (session.status !== 'complete' && session.status !== 'expired') {
+            try {
+                challenge = await captures.issueChallenge(req.params.token);
+            } catch (e) {
+                console.warn('[captures] challenge issue skipped:', e.message);
+            }
+        }
         res.json({
             token: session.token,
             listingId: session.listingId,
@@ -180,7 +188,17 @@ publicRouter.get('/:token', async (req, res) => {
             remaining: session.requiredShots.filter(
                 (k) => !session.shots.some((s) => s.kind === k),
             ),
+            challenge,
         });
+    } catch (err) {
+        res.status(errStatus(err)).json({ error: err.message });
+    }
+});
+
+publicRouter.post('/:token/challenge', async (req, res) => {
+    try {
+        const challenge = await captures.issueChallenge(req.params.token);
+        res.json(challenge);
     } catch (err) {
         res.status(errStatus(err)).json({ error: err.message });
     }
@@ -198,13 +216,21 @@ publicRouter.post('/:token/shots', async (req, res) => {
             heading: body.heading,
             pictureOfPicture: body.pictureOfPicture,
             livenessOk: body.livenessOk,
+            nonce: body.nonce || body.challenge_nonce || null,
         });
+        let nextChallenge = null;
+        if (!result.complete) {
+            try {
+                nextChallenge = await captures.issueChallenge(req.params.token);
+            } catch { /* ignore */ }
+        }
         res.status(201).json({
             ok: true,
             antiSpoofOk: result.antiSpoofOk,
             geofenceOk: result.geofenceOk,
             complete: result.complete,
             remaining: result.remaining,
+            challenge: nextChallenge,
             session: {
                 token: result.session.token,
                 listingId: result.session.listingId,
