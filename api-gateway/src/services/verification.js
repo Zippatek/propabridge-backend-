@@ -231,7 +231,7 @@ async function checkPriceReasonableness(client, v) {
     let extra = {};
     try {
         const { rows } = await client.query(
-            `SELECT neighborhood, neighbourhood, location, area, bedrooms, bathrooms,
+            `SELECT neighborhood, location, area, bedrooms, bathrooms,
                     listing_type, intent, property_type, city, property_id,
                     id::text AS prop_id, latitude, longitude, size_sqm, built_up_area_sqm,
                     is_estate_unit, estate_name, address, price
@@ -244,7 +244,6 @@ async function checkPriceReasonableness(client, v) {
             const p = rows[0];
             neighborhood =
                 (p.neighborhood && String(p.neighborhood).trim()) ||
-                (p.neighbourhood && String(p.neighbourhood).trim()) ||
                 (p.area && String(p.area).trim()) ||
                 (p.location && String(p.location).trim()) ||
                 null;

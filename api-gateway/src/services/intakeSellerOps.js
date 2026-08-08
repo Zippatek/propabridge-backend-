@@ -960,7 +960,7 @@ async function suggestMarketPriceForListing({
     const opinion = await computePriceOpinion(pool, {
         asking_price_ngn: asking,
         city: p.city,
-        neighborhood: p.neighborhood || p.neighbourhood || p.area || p.location,
+        neighborhood: p.neighborhood || p.area || p.location,
         property_type: p.property_type,
         bedrooms: p.bedrooms,
         bathrooms: p.bathrooms,

@@ -168,7 +168,6 @@ const COMP_SELECT = `
   )::numeric AS price_ngn,
   COALESCE(
     NULLIF(TRIM(p.neighborhood), ''),
-    NULLIF(TRIM(p.neighbourhood), ''),
     NULLIF(TRIM(p.area), ''),
     NULLIF(TRIM(p.location), '')
   ) AS area_name,
@@ -180,7 +179,6 @@ const COMP_SELECT = `
   NULLIF(regexp_replace(COALESCE(p.size_sqm::text, ''), '[^0-9.]', '', 'g'), '')::numeric AS size_sqm,
   p.built_up_area_sqm,
   p.verification_status,
-  p.verified,
   p.details,
   p.latitude,
   p.longitude,
@@ -204,9 +202,11 @@ const COMP_BASE_WHERE = `
 `;
 
 function cityMatchSql(paramIdx) {
-    // Match normalised city OR polluted city ending with city token OR area/location containing city
+    // Match normalised city, "Abuja FCT", polluted address blobs, location text.
     return `(
       LOWER(TRIM(COALESCE(p.city, ''))) = LOWER(TRIM($${paramIdx}))
+      OR LOWER(TRIM(COALESCE(p.city, ''))) LIKE LOWER(TRIM($${paramIdx})) || ' %'
+      OR LOWER(TRIM(COALESCE(p.city, ''))) LIKE LOWER(TRIM($${paramIdx})) || ',%'
       OR LOWER(TRIM(COALESCE(p.city, ''))) LIKE '%,' || LOWER(TRIM($${paramIdx}))
       OR LOWER(TRIM(COALESCE(p.city, ''))) LIKE '% ' || LOWER(TRIM($${paramIdx}))
       OR LOWER(COALESCE(p.location, '')) LIKE '%' || LOWER(TRIM($${paramIdx})) || '%'
@@ -253,7 +253,6 @@ function mapCompRow(r, source) {
         parseNumMaybe(r.built_up_area_sqm) ||
         null;
     const verified =
-        r.verified === true ||
         ['verified', 'field_verified', 'trust_verified'].includes(
             String(r.verification_status || '').toLowerCase(),
         );
@@ -318,7 +317,6 @@ async function fetchAttributeComps(client, {
                 AND ${excludeSql(4)}
                 AND (
                   LOWER(COALESCE(p.neighborhood, '')) = LOWER($5)
-                  OR LOWER(COALESCE(p.neighbourhood, '')) = LOWER($5)
                   OR LOWER(COALESCE(p.area, '')) = LOWER($5)
                   OR LOWER(COALESCE(p.location, '')) LIKE '%' || LOWER($5) || '%'
                   OR LOWER(COALESCE(p.estate_name, '')) LIKE '%' || LOWER($5) || '%'
@@ -345,7 +343,6 @@ async function fetchAttributeComps(client, {
                 AND ${excludeSql(4)}
                 AND (
                   LOWER(COALESCE(p.neighborhood, '')) = LOWER($5)
-                  OR LOWER(COALESCE(p.neighbourhood, '')) = LOWER($5)
                   OR LOWER(COALESCE(p.area, '')) = LOWER($5)
                   OR LOWER(COALESCE(p.location, '')) LIKE '%' || LOWER($5) || '%'
                   OR LOWER(COALESCE(p.estate_name, '')) LIKE '%' || LOWER($5) || '%'
@@ -860,35 +857,33 @@ async function computePriceOpinion(client, input = {}) {
     if (input.property_id) exclude.push(String(input.property_id));
     if (Array.isArray(input.excludeListingIds)) exclude.push(...input.excludeListingIds);
 
-    const [attr, spatial, booked, closed] = await Promise.all([
-        fetchAttributeComps(client, {
-            city: loc.city,
-            neighborhood: loc.neighborhood,
-            propertyType,
-            bedrooms,
-            listingType,
-            excludeListingIds: exclude,
-        }),
-        fetchSpatialComps(client, {
-            lat,
-            lng,
-            propertyType,
-            listingType,
-            excludeListingIds: exclude,
-        }),
-        fetchInspectionBookedComps(client, {
-            city: loc.city,
-            propertyType,
-            listingType,
-            excludeListingIds: exclude,
-        }),
-        fetchClosedDealComps(client, {
-            city: loc.city,
-            propertyType,
-            listingType,
-            excludeListingIds: exclude,
-        }),
-    ]);
+    const attr = await fetchAttributeComps(client, {
+        city: loc.city,
+        neighborhood: loc.neighborhood,
+        propertyType,
+        bedrooms,
+        listingType,
+        excludeListingIds: exclude,
+    });
+    const spatial = await fetchSpatialComps(client, {
+        lat,
+        lng,
+        propertyType,
+        listingType,
+        excludeListingIds: exclude,
+    });
+    const booked = await fetchInspectionBookedComps(client, {
+        city: loc.city,
+        propertyType,
+        listingType,
+        excludeListingIds: exclude,
+    });
+    const closed = await fetchClosedDealComps(client, {
+        city: loc.city,
+        propertyType,
+        listingType,
+        excludeListingIds: exclude,
+    });
 
     const merged = mergeComps([
         { comps: closed.comps },

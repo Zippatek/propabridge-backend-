@@ -198,7 +198,7 @@ async function healPropertyCities(pool, { limit = 500 } = {}) {
     const stats = { scanned: 0, updated: 0, skipped: 0 };
     try {
         const { rows } = await client.query(
-            `SELECT id, property_id, city, address, area, neighborhood, neighbourhood, location
+            `SELECT id, property_id, city, address, area, neighborhood, location
                FROM properties
               WHERE deleted_at IS NULL
                 AND city IS NOT NULL
@@ -222,7 +222,7 @@ async function healPropertyCities(pool, { limit = 500 } = {}) {
         for (const row of rows) {
             const parsed = parseCityAndAddress(
                 row.city,
-                [row.address, row.location, row.area, row.neighborhood, row.neighbourhood]
+                [row.address, row.location, row.area, row.neighborhood]
                     .filter(Boolean)
                     .join(', '),
             );
@@ -230,7 +230,6 @@ async function healPropertyCities(pool, { limit = 500 } = {}) {
             const needHood =
                 parsed.neighbourhood &&
                 !String(row.neighborhood || '').trim() &&
-                !String(row.neighbourhood || '').trim() &&
                 !String(row.area || '').trim();
 
             if (!cityClean && !needHood) {
@@ -245,7 +244,6 @@ async function healPropertyCities(pool, { limit = 500 } = {}) {
                 : parsed.neighbourhood;
             const nextNeighborhood =
                 (row.neighborhood && String(row.neighborhood).trim()) ||
-                (row.neighbourhood && String(row.neighbourhood).trim()) ||
                 parsed.neighbourhood ||
                 null;
 
@@ -255,7 +253,6 @@ async function healPropertyCities(pool, { limit = 500 } = {}) {
                         address = COALESCE($3, address),
                         area = COALESCE($4, area),
                         neighborhood = COALESCE($5, neighborhood),
-                        neighbourhood = COALESCE($5, neighbourhood),
                         updated_at = NOW()
                   WHERE id = $1`,
                 [

@@ -729,7 +729,7 @@ router.post('/price-opinion', verifyAdminRole, async (req, res) => {
             );
             if (!lid) return res.status(404).json({ error: 'Listing not found' });
             const { rows } = await pool.query(
-                `SELECT id::text AS id, property_id, city, neighborhood, neighbourhood, area,
+                `SELECT id::text AS id, property_id, city, neighborhood, area,
                         location, address, property_type, bedrooms, bathrooms, listing_type,
                         intent, price, latitude, longitude, size_sqm, built_up_area_sqm,
                         is_estate_unit, estate_name
@@ -743,7 +743,7 @@ router.post('/price-opinion', verifyAdminRole, async (req, res) => {
             input = {
                 asking_price_ngn: body.asking_price_ngn ?? p.price,
                 city: body.city ?? p.city,
-                neighborhood: body.neighborhood ?? p.neighborhood ?? p.neighbourhood ?? p.area ?? p.location,
+                neighborhood: body.neighborhood ?? p.neighborhood ?? p.area ?? p.location,
                 property_type: body.property_type ?? p.property_type,
                 bedrooms: body.bedrooms ?? p.bedrooms,
                 bathrooms: body.bathrooms ?? p.bathrooms,
