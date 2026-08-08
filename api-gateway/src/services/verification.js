@@ -1756,10 +1756,12 @@ async function runSentinelTemporalCheck(client, verificationId, { force = false 
     const cachedAt = row.sentinel_temporal_at ? new Date(row.sentinel_temporal_at).getTime() : 0;
     const fresh = !force && cached && cachedAt && (Date.now() - cachedAt) < SENTINEL_CACHE_MS;
 
-    if (!needed && !cached) {
+    // Auto-run only for land/off-plan/vacant-looking. Recheck (force) always refreshes
+    // when coordinates exist so ops can compare residential vs land deltas.
+    if (!force && !needed && !cached) {
         return { status: 'skipped', note: 'Sentinel temporal not required for this listing type' };
     }
-    if (!needed && cached && !force) {
+    if (!force && !needed && cached) {
         return {
             status: 'complete',
             cached: true,
