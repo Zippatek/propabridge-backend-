@@ -53,12 +53,38 @@ Rows land in existing `building_footprints_abuja` distinguished by `source_versi
 
 ## Sentinel-2 (land / off-plan)
 
+Uses Google Earth Engine (`COPERNICUS/S2_SR_HARMONIZED`) via a **service
+account** — not `earthengine authenticate` (Google blocks that desktop OAuth
+client with “This app is blocked”).
+
+### One-time setup (already done on founder Mac)
+
+1. GCP project `studio-6084005125-75144` registered for commercial EE (**Limited**).
+2. Service account: `earthengine-vos@studio-6084005125-75144.iam.gserviceaccount.com`
+   with `roles/earthengine.writer` + `roles/serviceusage.serviceUsageConsumer`.
+3. Key JSON **outside the repo** (never commit):
+   `~/.config/earthengine/propabridge-ee.json`
+4. Local env helper (also outside repo):
+   `~/.config/earthengine/env.sh`
+
 ```bash
-bash api-gateway/scripts/geo/fetch_sentinel_chips.sh --lat 9.07 --lng 7.49 --listing-id demo
+source ~/.config/earthengine/env.sh
+# sets GOOGLE_APPLICATION_CREDENTIALS + EARTHENGINE_PROJECT + geo .venv on PATH
+
+bash api-gateway/scripts/geo/fetch_sentinel_chips.sh \
+  --lat 9.0324992 --lng 7.3894772 --listing-id PB-ABJ-44317
 ```
 
-If Earth Engine is not authenticated, the script exits with the single founder
-click (`earthengine authenticate`) — no new paid accounts.
+Writes `data/geo/sentinel/<listing_id>/built_delta.json` plus `t0`/`t1` thumb
+URL text files. Script does **not** upload to GCS by default (stores derived
+`built_delta` scalar locally).
+
+### Not wired into live Verification Queue yet
+
+`fetch_sentinel_chips.sh` is an ops script only. Live Queue temporal findings
+still come from Gemini satellite vision via `geoDeepen.temporalFromSatelliteAnalysis`
+(key mismatch noted in VERIFICATION_DATA_MOAT). Fraud-service U-Net path stays
+`unavailable` until `GEE_SERVICE_ACCOUNT_KEY` + `UNET_MODEL_PATH` are set.
 
 ## Licenses
 
