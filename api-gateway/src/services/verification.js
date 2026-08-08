@@ -1629,9 +1629,9 @@ function plainEnglishSentinel(meta, isLand) {
 function spawnSentinelPython(lat, lng, listingId) {
     return new Promise((resolve) => {
         const pyCandidates = [
-            path.join(__dirname, '../../scripts/geo/.venv/bin/python'),
             process.env.EE_PYTHON,
             'python3',
+            path.join(__dirname, '../../scripts/geo/.venv/bin/python'),
         ].filter(Boolean);
 
         const env = {
@@ -1640,11 +1640,18 @@ function spawnSentinelPython(lat, lng, listingId) {
                 process.env.EARTHENGINE_PROJECT ||
                 process.env.GOOGLE_CLOUD_PROJECT ||
                 'studio-6084005125-75144',
+            // Prefer file mount; also allow inline JSON secret if present.
+            PYTHONUNBUFFERED: '1',
         };
 
         const tryOne = (i) => {
             if (i >= pyCandidates.length) {
-                resolve({ ok: false, error: 'no_python', status: 'unavailable' });
+                resolve({
+                    ok: false,
+                    error: 'no_python',
+                    status: 'unavailable',
+                    tried: pyCandidates,
+                });
                 return;
             }
             const bin = pyCandidates[i];
@@ -1660,7 +1667,7 @@ function spawnSentinelPython(lat, lng, listingId) {
             let proc;
             try {
                 proc = spawn(bin, args, { env });
-            } catch {
+            } catch (e) {
                 tryOne(i + 1);
                 return;
             }
@@ -1671,11 +1678,20 @@ function spawnSentinelPython(lat, lng, listingId) {
 
             proc.stdout.on('data', (d) => { stdout += d.toString(); });
             proc.stderr.on('data', (d) => { stderr += d.toString(); });
-            proc.on('error', () => {
+            proc.on('error', (err) => {
                 clearTimeout(timer);
-                tryOne(i + 1);
+                if (err && (err.code === 'ENOENT' || /ENOENT/i.test(String(err)))) {
+                    tryOne(i + 1);
+                    return;
+                }
+                resolve({
+                    ok: false,
+                    status: 'error',
+                    error: `spawn_error:${err && err.message}`,
+                    bin,
+                });
             });
-            proc.on('close', (code) => {
+            proc.on('close', (code, signal) => {
                 clearTimeout(timer);
                 const line = stdout.trim().split('\n').filter(Boolean).pop() || '';
                 try {
@@ -1689,7 +1705,10 @@ function spawnSentinelPython(lat, lng, listingId) {
                     resolve({
                         ok: false,
                         status: 'error',
-                        error: stderr.slice(0, 400) || `exit_${code}`,
+                        error: (stderr || stdout || `exit_${code}_signal_${signal}`).slice(0, 600),
+                        bin,
+                        code,
+                        signal,
                     });
                 }
             });

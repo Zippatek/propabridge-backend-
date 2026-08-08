@@ -91,7 +91,9 @@ const publicLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'Too many requests, please try again later.' },
-  validate: { xForwardedForHeader: false, trustProxy: false },
+  // Cloud Run / Express 5: disable IPv6 keyGenerator validation that aborts boot
+  // on express-rate-limit ≥8.2 when using a custom req.ip key.
+  validate: { xForwardedForHeader: false, trustProxy: false, keyGeneratorIpFallback: false },
   keyGenerator: (req) => req.ip || 'anonymous',
 });
 
