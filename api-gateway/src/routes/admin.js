@@ -708,6 +708,84 @@ router.post('/verifications/heal-cities', verifyAdminRole, async (req, res) => {
     }
 });
 
+/**
+ * Propabridge Price Opinion — run evaluator on a listing or ad-hoc subject.
+ * POST /admin/price-opinion
+ * Body: { listingId } OR subject fields (city, property_type, bedrooms, asking_price_ngn, …)
+ */
+router.post('/price-opinion', verifyAdminRole, async (req, res) => {
+    try {
+        const {
+            computePriceOpinion,
+            persistPriceOpinion,
+        } = require('../services/priceIntelligence');
+        const body = req.body || {};
+        let input = { ...body, computed_by: 'admin_tools' };
+
+        if (body.listingId || body.listing_id) {
+            const lid = await resolveListingIdForVerificationParam(
+                pool,
+                body.listingId || body.listing_id,
+            );
+            if (!lid) return res.status(404).json({ error: 'Listing not found' });
+            const { rows } = await pool.query(
+                `SELECT id::text AS id, property_id, city, neighborhood, neighbourhood, area,
+                        location, address, property_type, bedrooms, bathrooms, listing_type,
+                        intent, price, latitude, longitude, size_sqm, built_up_area_sqm,
+                        is_estate_unit, estate_name
+                   FROM properties
+                  WHERE id::text = $1
+                  LIMIT 1`,
+                [lid],
+            );
+            const p = rows[0];
+            if (!p) return res.status(404).json({ error: 'Listing not found' });
+            input = {
+                asking_price_ngn: body.asking_price_ngn ?? p.price,
+                city: body.city ?? p.city,
+                neighborhood: body.neighborhood ?? p.neighborhood ?? p.neighbourhood ?? p.area ?? p.location,
+                property_type: body.property_type ?? p.property_type,
+                bedrooms: body.bedrooms ?? p.bedrooms,
+                bathrooms: body.bathrooms ?? p.bathrooms,
+                listing_type: body.listing_type ?? p.listing_type,
+                intent: body.intent ?? p.intent,
+                listing_id: p.id,
+                property_id: p.property_id,
+                latitude: body.latitude ?? body.lat ?? p.latitude,
+                longitude: body.longitude ?? body.lng ?? p.longitude,
+                size_sqm: body.size_sqm ?? p.size_sqm,
+                built_up_area_sqm: body.built_up_area_sqm ?? p.built_up_area_sqm,
+                is_estate_unit: body.is_estate_unit ?? p.is_estate_unit,
+                estate_name: body.estate_name ?? p.estate_name,
+                address: p.address || p.location,
+                computed_by: 'admin_tools',
+            };
+        }
+
+        const opinion = await computePriceOpinion(pool, input);
+        const saved = await persistPriceOpinion(pool, opinion, {
+            listing_id: input.listing_id || null,
+            computed_by: 'admin_tools',
+        });
+        res.json({ ok: true, opinion, saved });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+/** Latest persisted opinion for a listing. */
+router.get('/price-opinion/:listingId', verifyAdminRole, async (req, res) => {
+    try {
+        const { getLatestPriceOpinion } = require('../services/priceIntelligence');
+        const lid = await resolveListingIdForVerificationParam(pool, req.params.listingId);
+        if (!lid) return res.status(404).json({ error: 'Listing not found' });
+        const row = await getLatestPriceOpinion(pool, lid);
+        res.json({ ok: true, listingId: lid, opinion: row });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
 // Document OCR → findings (no government registry claim).
 router.post('/verifications/:listingId/documents/ocr', verifyAdminRole, async (req, res) => {
     const client = await pool.connect();
@@ -939,7 +1017,15 @@ router.get('/verifications/:listingId', verifyAdminRole, async (req, res) => {
             documents = dr.rows;
         }
 
-        res.json({ listing, verification: verificationRow, findings, documents });
+        let price_opinion = null;
+        try {
+            const { getLatestPriceOpinion } = require('../services/priceIntelligence');
+            price_opinion = await getLatestPriceOpinion(pool, listingId);
+        } catch {
+            /* table may not exist pre-migration */
+        }
+
+        res.json({ listing, verification: verificationRow, findings, documents, price_opinion });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }

@@ -29,10 +29,7 @@ const os = require('os');
 const { spawn } = require('child_process');
 const { normalizePropertyType: canonicalPropertyType } = require('../utils/normalizePropertyType');
 const { normalizeListingType } = require('../utils/normalizeListingType');
-const {
-    evaluateAskingPrice,
-    isPriceFindingCode,
-} = require('./priceIntelligence');
+const { isPriceFindingCode } = require('./priceIntelligence');
 
 const FIELDS = [
     'submitted_by_agency_id', 'submitted_by_user_id', 'submission_channel', 'intent',
@@ -219,20 +216,25 @@ async function checkNeighborhoodCatalog(client, v) {
 }
 
 /**
- * Soft market-price reasonableness vs live inventory comps
- * (city / area / type / beds / sale-vs-rent). Soft flag only — never blocks.
- * Emits PRICE_ABOVE_MARKET | PRICE_BELOW_MARKET | PRICE_INSUFFICIENT_COMPS.
+ * Propabridge Price Opinion vs inventory comps (attribute + spatial + booked).
+ * Soft flag only when gap is material — never blocks publish.
+ * Always persists an opinion row; emits PRICE_* only when warranted.
  */
 async function checkPriceReasonableness(client, v) {
+    const { computePriceOpinion, persistPriceOpinion } = require('./priceIntelligence');
     let neighborhood = null;
     let listingType = null;
     let bedrooms = v.bedrooms;
+    let bathrooms = v.bathrooms;
     let propertyType = v.property_type;
     let city = v.city;
+    let extra = {};
     try {
         const { rows } = await client.query(
-            `SELECT neighborhood, neighbourhood, location, bedrooms, listing_type,
-                    intent, property_type, city, property_id, id::text AS prop_id
+            `SELECT neighborhood, neighbourhood, location, area, bedrooms, bathrooms,
+                    listing_type, intent, property_type, city, property_id,
+                    id::text AS prop_id, latitude, longitude, size_sqm, built_up_area_sqm,
+                    is_estate_unit, estate_name, address, price
              FROM properties
              WHERE id::text = $1 OR property_id = $1
              LIMIT 1`,
@@ -243,38 +245,52 @@ async function checkPriceReasonableness(client, v) {
             neighborhood =
                 (p.neighborhood && String(p.neighborhood).trim()) ||
                 (p.neighbourhood && String(p.neighbourhood).trim()) ||
+                (p.area && String(p.area).trim()) ||
                 (p.location && String(p.location).trim()) ||
                 null;
             listingType = normalizeListingType(p.listing_type) || null;
             if (bedrooms == null) bedrooms = p.bedrooms;
+            if (bathrooms == null) bathrooms = p.bathrooms;
             if (!propertyType) propertyType = p.property_type;
             if (!city) city = p.city;
-            return evaluateAskingPrice(client, {
-                asking_price_ngn: v.asking_price_ngn,
-                city,
-                neighborhood,
-                property_type: propertyType,
-                bedrooms,
-                intent: v.intent || p.intent,
-                listing_type: listingType,
+            extra = {
+                latitude: p.latitude,
+                longitude: p.longitude,
+                size_sqm: p.size_sqm,
+                built_up_area_sqm: p.built_up_area_sqm,
+                is_estate_unit: p.is_estate_unit,
+                estate_name: p.estate_name,
+                address: p.address || p.location,
                 listing_id: p.prop_id || v.listing_id,
                 property_id: p.property_id || null,
-            });
+                intent: v.intent || p.intent,
+                listing_type: listingType,
+            };
         }
     } catch (err) {
         console.warn('[anomaly] checkPriceReasonableness property join failed:', err.message);
     }
 
-    return evaluateAskingPrice(client, {
+    const opinion = await computePriceOpinion(client, {
         asking_price_ngn: v.asking_price_ngn,
         city,
         neighborhood,
         property_type: propertyType,
         bedrooms,
-        intent: v.intent,
-        listing_type: listingType,
-        listing_id: v.listing_id,
+        bathrooms,
+        intent: v.intent || extra.intent,
+        listing_type: listingType || extra.listing_type,
+        listing_id: extra.listing_id || v.listing_id,
+        property_id: extra.property_id || null,
+        verification_id: v.id || null,
+        ...extra,
     });
+    await persistPriceOpinion(client, opinion, {
+        listing_id: String(extra.listing_id || v.listing_id || ''),
+        verification_id: v.id || null,
+        computed_by: 'anomaly_check',
+    });
+    return opinion.finding;
 }
 
 /**

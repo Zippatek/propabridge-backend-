@@ -79,8 +79,9 @@ function buildAgencyInviteMessage({ agencyName, listingCount, inviteUrl }) {
 }
 
 /**
- * Non-accusatory market-price suggestion for sellers.
+ * Non-accusatory Propabridge Price Opinion for sellers.
  * Admin-triggered only — never auto-spam.
+ * Includes band + plain-English reason (comps), never claims Red Book status.
  */
 function buildPriceSuggestionMessage({
     listingTitle,
@@ -89,23 +90,44 @@ function buildPriceSuggestionMessage({
     suggestedRangeLabel,
     sampleSize,
     periodHint,
+    reasonLine,
+    gapPct,
+    direction,
+    confidence,
 }) {
     const where = listingTitle || location || 'your listing';
     const ask = askingLabel || 'your current ask';
     const range = suggestedRangeLabel || 'a tighter band for that area';
     const sampleBit =
         sampleSize != null && Number(sampleSize) > 0
-            ? ` (based on ${sampleSize} similar listing${Number(sampleSize) === 1 ? '' : 's'} on Propabridge)`
+            ? ` (${sampleSize} similar listing${Number(sampleSize) === 1 ? '' : 's'} on Propabridge)`
             : '';
     const period = periodHint ? ` ${periodHint}` : '';
+    const confBit =
+        confidence && confidence !== 'unmeasured'
+            ? ` Our confidence in this read is ${confidence}.`
+            : '';
+    const gapBit =
+        gapPct != null && direction === 'above'
+            ? ` That puts the ask about ${Math.abs(gapPct)}% above our mid comps.`
+            : gapPct != null && direction === 'below'
+              ? ` That puts the ask about ${Math.abs(gapPct)}% below our mid comps.`
+              : '';
+    const reason =
+        reasonLine ||
+        `Similar homes in this area typically ask around ${range}${period}${sampleBit}.`;
+
     return [
-        'Propabridge — quick price check',
+        'Propabridge — price opinion',
         '',
-        `For ${where}, buyers in this area are usually looking around ${range}${period}${sampleBit}.`,
+        `For ${where}:`,
+        reason,
         '',
-        `Your current ask is ${ask}. If you can adjust closer to that range, the listing tends to get more serious enquiries.`,
+        `Our read: ${range}${period}.${confBit}${gapBit}`,
         '',
-        'No pressure — reply with a new ask if you want us to update it, or tell us if the price is firm (e.g. unit rate, short-let, or special terms).',
+        `Your current ask is ${ask}. If you can move closer to that band, listings tend to get more serious enquiries.`,
+        '',
+        'This is a Propabridge Price Opinion (comparable-based), not a formal surveyor valuation. Reply with a new ask if you want us to update it, or tell us if the price is firm (unit rate, short-let, or special terms).',
         '',
         '— Propabridge Ops (notification only; not Propa AI)',
     ].join('\n');
