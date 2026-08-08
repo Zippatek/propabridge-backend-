@@ -23,6 +23,10 @@
 
 'use strict';
 
+const path = require('path');
+const fs = require('fs');
+const os = require('os');
+const { spawn } = require('child_process');
 const { normalizePropertyType: canonicalPropertyType } = require('../utils/normalizePropertyType');
 const { normalizeListingType } = require('../utils/normalizeListingType');
 const {
@@ -1583,6 +1587,293 @@ async function runSatelliteVisionCheck(client, verificationId) {
     return persistSatelliteVisionResult(client, verificationId, analysed);
 }
 
+// ── Sentinel-2 temporal (Earth Engine) ───────────────────────────────────────
+const SENTINEL_CACHE_MS = 30 * 24 * 60 * 60 * 1000;
+const SENTINEL_SCRIPT = path.join(__dirname, '../../scripts/geo/sentinel_built_delta.py');
+
+function needsSentinelTemporal({ propertyType, constructionStatus, listingType, satelliteAnalysis }) {
+    const pt = String(propertyType || '').toLowerCase();
+    const cs = String(constructionStatus || '').toLowerCase().replace(/[\s-]+/g, '_');
+    const lt = String(listingType || '').toLowerCase();
+    if (['land', 'plots', 'plot'].includes(pt)) return true;
+    if (['off_plan', 'under_construction', 'vacant', 'foundation_only', 'shell'].includes(cs)) return true;
+    if (/\boff[_\s-]?plan\b/.test(lt) || /\bland\b/.test(lt)) return true;
+    const stage = satelliteAnalysis && satelliteAnalysis.construction_stage;
+    if (stage === 'vacant_land' || stage === 'foundation_only') return true;
+    return false;
+}
+
+function plainEnglishSentinel(meta, isLand) {
+    if (!meta || !meta.coverage) {
+        return 'Satellite change check could not run (clouds or missing scenes).';
+    }
+    const delta = meta.built_delta_mean;
+    const present = meta.structure_present;
+    const changed = meta.change_detected;
+    const deltaTxt = typeof delta === 'number' ? delta.toFixed(3) : 'n/a';
+    if (present === true && changed) {
+        return `Sentinel shows a structure here, and the site looks more built since 2023 (delta ${deltaTxt}).`;
+    }
+    if (present === true) {
+        return `Sentinel shows built signal at this pin (recent NDBI). Delta since 2023: ${deltaTxt}.`;
+    }
+    if (present === false && isLand) {
+        return `Sentinel looks like vacant / low-built land — consistent with a land listing (delta ${deltaTxt}).`;
+    }
+    if (present === false) {
+        return `Sentinel shows little built signal at this pin — check for a ghost plot (delta ${deltaTxt}).`;
+    }
+    return `Sentinel temporal check ran (delta ${deltaTxt}) but structure signal is unclear.`;
+}
+
+function spawnSentinelPython(lat, lng, listingId) {
+    return new Promise((resolve) => {
+        const pyCandidates = [
+            path.join(__dirname, '../../scripts/geo/.venv/bin/python'),
+            process.env.EE_PYTHON,
+            'python3',
+        ].filter(Boolean);
+
+        const env = {
+            ...process.env,
+            EARTHENGINE_PROJECT:
+                process.env.EARTHENGINE_PROJECT ||
+                process.env.GOOGLE_CLOUD_PROJECT ||
+                'studio-6084005125-75144',
+        };
+
+        const tryOne = (i) => {
+            if (i >= pyCandidates.length) {
+                resolve({ ok: false, error: 'no_python', status: 'unavailable' });
+                return;
+            }
+            const bin = pyCandidates[i];
+            const args = [
+                SENTINEL_SCRIPT,
+                '--lat', String(lat),
+                '--lng', String(lng),
+            ];
+            if (listingId) args.push('--listing-id', String(listingId));
+
+            let stdout = '';
+            let stderr = '';
+            let proc;
+            try {
+                proc = spawn(bin, args, { env });
+            } catch {
+                tryOne(i + 1);
+                return;
+            }
+
+            const timer = setTimeout(() => {
+                try { proc.kill('SIGKILL'); } catch { /* ignore */ }
+            }, 110000);
+
+            proc.stdout.on('data', (d) => { stdout += d.toString(); });
+            proc.stderr.on('data', (d) => { stderr += d.toString(); });
+            proc.on('error', () => {
+                clearTimeout(timer);
+                tryOne(i + 1);
+            });
+            proc.on('close', (code) => {
+                clearTimeout(timer);
+                const line = stdout.trim().split('\n').filter(Boolean).pop() || '';
+                try {
+                    const parsed = JSON.parse(line);
+                    resolve(parsed);
+                } catch {
+                    if (code === 127 || /No such file|ENOENT/i.test(stderr)) {
+                        tryOne(i + 1);
+                        return;
+                    }
+                    resolve({
+                        ok: false,
+                        status: 'error',
+                        error: stderr.slice(0, 400) || `exit_${code}`,
+                    });
+                }
+            });
+        };
+        tryOne(0);
+    });
+}
+
+/**
+ * Run Sentinel bare-vs-built when needed; persist JSON cache + geo.temporal_* findings.
+ * Idempotent 30-day cache unless force=true.
+ */
+async function runSentinelTemporalCheck(client, verificationId, { force = false } = {}) {
+    const { rows } = await client.query(
+        `SELECT lv.id, lv.listing_id, lv.property_type, lv.construction_status,
+                lv.satellite_vision_result, lv.sentinel_temporal_result, lv.sentinel_temporal_at,
+                p.latitude, p.longitude, p.property_type AS p_property_type,
+                p.listing_type, p.construction_status AS p_construction_status
+         FROM listing_verifications lv
+         LEFT JOIN properties p ON p.property_id = lv.listing_id OR p.id::text = lv.listing_id::text
+         WHERE lv.id = $1`,
+        [verificationId]
+    );
+    const row = rows[0];
+    if (!row) return { status: 'missing_verification' };
+
+    const lat = row.latitude != null ? Number(row.latitude) : null;
+    const lng = row.longitude != null ? Number(row.longitude) : null;
+    if (lat == null || lng == null || !Number.isFinite(lat) || !Number.isFinite(lng)) {
+        return { status: 'no_geometry', note: 'No coordinates for Sentinel check' };
+    }
+
+    const propertyType = row.property_type || row.p_property_type;
+    const constructionStatus = row.construction_status || row.p_construction_status;
+    const listingType = row.listing_type;
+    const sat = row.satellite_vision_result;
+    const needed = needsSentinelTemporal({
+        propertyType,
+        constructionStatus,
+        listingType,
+        satelliteAnalysis: sat,
+    });
+
+    const cached = row.sentinel_temporal_result;
+    const cachedAt = row.sentinel_temporal_at ? new Date(row.sentinel_temporal_at).getTime() : 0;
+    const fresh = !force && cached && cachedAt && (Date.now() - cachedAt) < SENTINEL_CACHE_MS;
+
+    if (!needed && !cached) {
+        return { status: 'skipped', note: 'Sentinel temporal not required for this listing type' };
+    }
+    if (!needed && cached && !force) {
+        return {
+            status: 'complete',
+            cached: true,
+            skipped_refresh: true,
+            analysis: cached,
+            checked_at: row.sentinel_temporal_at,
+            findings: [],
+        };
+    }
+    if (fresh) {
+        return {
+            status: 'complete',
+            cached: true,
+            analysis: cached,
+            checked_at: row.sentinel_temporal_at,
+            findings: Array.isArray(cached.findings) ? cached.findings : [],
+        };
+    }
+
+    const defaultKey = path.join(os.homedir(), '.config/earthengine/propabridge-ee.json');
+    const hasCreds = !!(
+        process.env.EARTHENGINE_SA_KEY_JSON ||
+        (process.env.GOOGLE_APPLICATION_CREDENTIALS &&
+            fs.existsSync(process.env.GOOGLE_APPLICATION_CREDENTIALS)) ||
+        fs.existsSync(defaultKey)
+    );
+    if (!hasCreds) {
+        return {
+            status: 'unavailable',
+            note: 'Earth Engine SA credentials not mounted (EARTHENGINE_SA_KEY / GOOGLE_APPLICATION_CREDENTIALS)',
+        };
+    }
+
+    const raw = await spawnSentinelPython(lat, lng, row.listing_id);
+    if (!raw || raw.ok === false) {
+        const analysis = {
+            ...raw,
+            source: 'sentinel-2-ndbi-delta',
+            plain_english: plainEnglishSentinel(raw, ['land', 'plots', 'plot'].includes(String(propertyType || '').toLowerCase())),
+        };
+        try {
+            await withSavepoint(client, 'sp_sentinel_cache_fail', () =>
+                client.query(
+                    `UPDATE listing_verifications
+                     SET sentinel_temporal_result = $1::jsonb,
+                         sentinel_temporal_at = NOW(),
+                         updated_at = NOW()
+                     WHERE id = $2`,
+                    [JSON.stringify(analysis), verificationId]
+                )
+            );
+        } catch (e) {
+            console.warn('[sentinel] cache write skipped:', e.message);
+        }
+        return {
+            status: raw?.error === 'insufficient_cloud_free_scenes' ? 'no_coverage' : 'error',
+            note: raw?.error || 'sentinel_failed',
+            analysis,
+        };
+    }
+
+    const isLand = ['land', 'plots', 'plot'].includes(String(propertyType || '').toLowerCase());
+    const plain = plainEnglishSentinel(raw, isLand);
+    const findings = [];
+
+    if (raw.coverage === false) {
+        findings.push({
+            code: 'geo.temporal_structure',
+            severity: 'info',
+            state: 'inconclusive',
+            message: plain,
+        });
+    } else if (raw.structure_present === false && !isLand) {
+        findings.push({
+            code: 'geo.temporal_no_structure',
+            severity: 'block',
+            state: 'fail',
+            message: plain,
+        });
+    } else {
+        findings.push({
+            code: 'geo.temporal_structure',
+            severity: 'info',
+            state: 'pass',
+            message: plain,
+        });
+    }
+
+    const analysis = {
+        ...raw,
+        plain_english: plain,
+        findings,
+        property_type: propertyType,
+    };
+
+    await syncOpenFindings(
+        client,
+        verificationId,
+        findings.map((f) => ({
+            section: 10,
+            code: f.code,
+            severity: f.severity,
+            message: f.message,
+            payload: analysis,
+        })),
+        (code) => code === 'geo.temporal_structure' || code === 'geo.temporal_no_structure'
+    );
+
+    try {
+        await withSavepoint(client, 'sp_sentinel_cache', () =>
+            client.query(
+                `UPDATE listing_verifications
+                 SET sentinel_temporal_result = $1::jsonb,
+                     sentinel_temporal_at = NOW(),
+                     imagery_source = COALESCE(imagery_source, 'sentinel_2'),
+                     updated_at = NOW()
+                 WHERE id = $2`,
+                [JSON.stringify(analysis), verificationId]
+            )
+        );
+    } catch (e) {
+        console.warn('[sentinel] cache write skipped:', e.message);
+    }
+
+    return {
+        status: 'complete',
+        cached: false,
+        analysis,
+        findings,
+        checked_at: new Date().toISOString(),
+    };
+}
+
 /**
  * computeTrustScore(client, verificationId)
  *
@@ -1853,6 +2144,8 @@ module.exports = {
     runSatelliteVisionCheck,
     analyzeSatelliteVision,
     persistSatelliteVisionResult,
+    runSentinelTemporalCheck,
+    needsSentinelTemporal,
     sanitizeVisionAnomalies,
     VISION_OUTPUT_DISCIPLINE,
     ensureVerificationRow,

@@ -1,4 +1,4 @@
-const express = require('express');
+areconst express = require('express');
 const https = require('https');
 const router = express.Router();
 const { Storage } = require('@google-cloud/storage');
@@ -989,7 +989,36 @@ router.post('/verifications/:listingId/recheck', verifyAdminRole, async (req, re
         }
     }
 
-    res.json({ findings, footprint_check: footprintResult, satellite_check: satelliteResult, trust });
+    // ── Phase 4: Sentinel temporal (EE) — force refresh on Recheck ───────────
+    let sentinelResult = null;
+    try {
+        const sentClient = await pool.connect();
+        try {
+            await sentClient.query('BEGIN');
+            sentinelResult = await withSavepoint(sentClient, 'sp_recheck_sentinel', () =>
+                verification.runSentinelTemporalCheck(sentClient, verificationId, { force: true })
+            );
+            trust = await verification.computeTrustScore(sentClient, verificationId);
+            await sentClient.query('COMMIT');
+        } catch (e) {
+            try { await sentClient.query('ROLLBACK'); } catch { /* ignore */ }
+            console.warn('[recheck] Sentinel temporal failed (non-fatal):', e.message);
+            sentinelResult = { status: 'error', note: e.message };
+        } finally {
+            sentClient.release();
+        }
+    } catch (e) {
+        console.warn('[recheck] Sentinel temporal connect failed (non-fatal):', e.message);
+        sentinelResult = { status: 'error', note: e.message };
+    }
+
+    res.json({
+        findings,
+        footprint_check: footprintResult,
+        satellite_check: satelliteResult,
+        sentinel_check: sentinelResult,
+        trust,
+    });
 });
 
 // ── POST /admin/verifications/:listingId/geo-checks ───────────────────────────
@@ -1031,6 +1060,7 @@ router.post('/verifications/:listingId/geo-checks', verifyAdminRole, async (req,
         const { rows: cacheRows } = await pool.query(
             `SELECT lv.satellite_vision_result, lv.satellite_vision_at,
                     lv.footprint_check_result, lv.footprint_check_at,
+                    lv.sentinel_temporal_result, lv.sentinel_temporal_at,
                     lv.detected_built_footprint_sqm, lv.model_confidence,
                     p.latitude, p.longitude, p.polygon_geojson, p.property_type
              FROM listing_verifications lv
@@ -1293,10 +1323,44 @@ router.post('/verifications/:listingId/geo-checks', verifyAdminRole, async (req,
             trust = await verification.computeTrustScore(pool, verificationId);
         } catch { /* non-fatal */ }
 
+        // ── Sentinel temporal (persist when needed / stale) ──────────────────
+        let sentinelResult = null;
+        let sentinelCached = false;
+        try {
+            const sentClient = await pool.connect();
+            try {
+                await sentClient.query('BEGIN');
+                sentinelResult = await withSavepoint(sentClient, 'sp_geo_checks_sentinel', () =>
+                    verification.runSentinelTemporalCheck(sentClient, verificationId, { force })
+                );
+                await sentClient.query('COMMIT');
+            } catch (e) {
+                try { await sentClient.query('ROLLBACK'); } catch { /* ignore */ }
+                console.warn('[geo-checks] sentinel failed (non-fatal):', e.message);
+                sentinelResult = { status: 'error', note: e.message };
+            } finally {
+                sentClient.release();
+            }
+            sentinelCached = !!(sentinelResult && sentinelResult.cached);
+            if (sentinelResult && sentinelResult.status === 'complete') {
+                try {
+                    trust = await verification.computeTrustScore(pool, verificationId);
+                } catch { /* non-fatal */ }
+            }
+        } catch (e) {
+            console.warn('[geo-checks] sentinel connect failed (non-fatal):', e.message);
+            sentinelResult = { status: 'error', note: e.message };
+        }
+
         res.json({
             footprint: footprintResult,
             satellite: satelliteResult,
-            cached: { footprint: footprintCached, satellite: satelliteCached },
+            sentinel: sentinelResult,
+            cached: {
+                footprint: footprintCached,
+                satellite: satelliteCached,
+                sentinel: sentinelCached,
+            },
             trust,
         });
     } catch (err) {

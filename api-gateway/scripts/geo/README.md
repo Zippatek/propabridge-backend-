@@ -71,20 +71,31 @@ client with “This app is blocked”).
 source ~/.config/earthengine/env.sh
 # sets GOOGLE_APPLICATION_CREDENTIALS + EARTHENGINE_PROJECT + geo .venv on PATH
 
+python3 api-gateway/scripts/geo/sentinel_built_delta.py \
+  --lat 9.0324992 --lng 7.3894772 --listing-id PB-ABJ-44317
+
+# Ops wrapper (same EE path; writes local chips dir):
 bash api-gateway/scripts/geo/fetch_sentinel_chips.sh \
   --lat 9.0324992 --lng 7.3894772 --listing-id PB-ABJ-44317
 ```
 
-Writes `data/geo/sentinel/<listing_id>/built_delta.json` plus `t0`/`t1` thumb
-URL text files. Script does **not** upload to GCS by default (stores derived
-`built_delta` scalar locally).
+### Production wiring (Cloud Run)
 
-### Not wired into live Verification Queue yet
+| Item | Value |
+|---|---|
+| Secret Manager | `EARTHENGINE_SA_KEY` (SA JSON) |
+| Mount | `/secrets/earthengine/key.json` |
+| Env | `GOOGLE_APPLICATION_CREDENTIALS=/secrets/earthengine/key.json` |
+| Env | `EARTHENGINE_PROJECT=studio-6084005125-75144` |
+| Hook | `POST /admin/verifications/:id/geo-checks` + Recheck |
+| Cache | `listing_verifications.sentinel_temporal_result` / `_at` (30 days) |
+| Findings | `geo.temporal_structure` / `geo.temporal_no_structure` |
 
-`fetch_sentinel_chips.sh` is an ops script only. Live Queue temporal findings
-still come from Gemini satellite vision via `geoDeepen.temporalFromSatelliteAnalysis`
-(key mismatch noted in VERIFICATION_DATA_MOAT). Fraud-service U-Net path stays
-`unavailable` until `GEE_SERVICE_ACCOUNT_KEY` + `UNET_MODEL_PATH` are set.
+Runs for land / off-plan / vacant-looking satellite stage. Durable store is the
+`built_delta` scalar + plain-English message in DB (not GCS chips).
+
+Fraud-service U-Net path stays `unavailable` on purpose — production existence
+uses multi-source PostGIS footprints (Open Buildings + MS + Overture + OSM).
 
 ## Licenses
 
