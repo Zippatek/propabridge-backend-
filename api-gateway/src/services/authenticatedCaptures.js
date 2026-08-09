@@ -1183,6 +1183,8 @@ async function notifySellerWhatsApp({
                     errorCode: result?.errorCode || null,
                     twilioStatus: result?.status || null,
                     from: result?.from || null,
+                    opsHint: result?.opsHint || null,
+                    usedTemplate: Boolean(result?.usedTemplate),
                 },
             });
             return {
@@ -1194,6 +1196,8 @@ async function notifySellerWhatsApp({
                 phone: formatted,
                 listingId: session.listingId,
                 kind,
+                opsHint: result?.opsHint || null,
+                usedTemplate: Boolean(result?.usedTemplate),
             };
         }
 

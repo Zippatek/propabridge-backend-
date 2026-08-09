@@ -677,7 +677,18 @@ async function requestMissingInfo({
     const formatted = formatNigerianPhone(pending.submitter_phone) || pending.submitter_phone;
     try {
         // Seller-facing: same Propa chat From (not OPS/UK). Poll delivery so UI doesn't lie.
-        const wa = await sendSellerWhatsApp(formatted, message);
+        const missingSummary = missingLines.slice(0, 4).join('; ').slice(0, 200) || 'more details';
+        const nextStep = captureUrl
+            ? `Open your capture link at the property: ${captureUrl}`
+            : 'Reply on WhatsApp with the missing detail.';
+        const wa = await sendSellerWhatsApp(formatted, message, {
+            templateContentSid: process.env.TWILIO_TEMPLATE_SELLER_NEEDS_INFO || null,
+            templateVariables: {
+                1: listingTitle.slice(0, 120),
+                2: missingSummary,
+                3: nextStep.slice(0, 900),
+            },
+        });
         const sid = wa?.sid ? String(wa.sid) : null;
         const isMock = Boolean(wa?.mock) || (sid && String(sid).startsWith('mock_'));
         if (!wa?.ok) {
@@ -695,6 +706,7 @@ async function requestMissingInfo({
                     error: wa?.error || 'WhatsApp undelivered',
                     errorCode: wa?.errorCode || null,
                     from: wa?.from || null,
+                    opsHint: wa?.opsHint || null,
                 },
             });
             return {
@@ -708,6 +720,8 @@ async function requestMissingInfo({
                     errorCode: wa?.errorCode || null,
                     messageId: sid,
                     phone: formatted,
+                    opsHint: wa?.opsHint || null,
+                    captureUrl,
                 },
             };
         }
@@ -1604,7 +1618,23 @@ async function notifyListingDecisionWhatsApp({
             // Fallback: local seller Twilio (same From memory) if ADK unreachable.
             via = 'local_fallback';
             try {
-                const wa = await sendSellerWhatsApp(formatted, message);
+                const nextStep = captureUrl
+                    ? `Open your capture link at the property: ${captureUrl}`
+                    : 'Reply on WhatsApp with the missing detail, or update the listing and tell us when done.';
+                const wa = await sendSellerWhatsApp(formatted, message, {
+                    templateContentSid:
+                        decisionN === 'needs_info'
+                            ? process.env.TWILIO_TEMPLATE_SELLER_NEEDS_INFO || null
+                            : null,
+                    templateVariables:
+                        decisionN === 'needs_info'
+                            ? {
+                                  1: String(listingTitle || 'your listing').slice(0, 120),
+                                  2: String(why || '').slice(0, 200),
+                                  3: nextStep.slice(0, 900),
+                              }
+                            : undefined,
+                });
                 sid = wa?.sid ? String(wa.sid) : null;
                 isMock = Boolean(wa?.mock) || (sid && String(sid).startsWith('mock_'));
                 waOk = Boolean(wa?.ok);

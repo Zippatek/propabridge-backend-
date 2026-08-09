@@ -436,9 +436,11 @@ async function sendSellerWhatsApp(phone, message, opts = {}) {
                     status: delivery?.status || 'failed',
                     errorCode: delivery?.errorCode || 63016,
                     error:
-                        delivery?.errorMessage ||
-                        `WhatsApp undelivered (Twilio ${delivery?.errorCode || 63016})`,
+                        (delivery?.errorMessage ||
+                            `WhatsApp undelivered (Twilio ${delivery?.errorCode || 63016})`) +
+                        '. Copy the link, ask them to message Propa first, then Resend.',
                     usedTemplate: true,
+                    opsHint: 'copy_link_and_ask_message_first',
                 };
             }
             return {
@@ -458,8 +460,11 @@ async function sendSellerWhatsApp(phone, message, opts = {}) {
             from,
             status: 'failed',
             errorCode: 63016,
-            error: 'WhatsApp session window closed (63016) and no template configured',
+            error:
+                'WhatsApp session window closed (63016) and no template configured. ' +
+                'Copy the capture link, ask them to message Propa first, then Resend.',
             usedTemplate: false,
+            opsHint: 'copy_link_and_ask_message_first',
         };
     }
 
@@ -496,10 +501,12 @@ async function sendSellerWhatsApp(phone, message, opts = {}) {
                     status: tDelivery?.status || delivery.status,
                     errorCode: tDelivery?.errorCode || delivery.errorCode || 63016,
                     error:
-                        tDelivery?.errorMessage ||
-                        delivery.errorMessage ||
-                        `WhatsApp undelivered (Twilio ${tDelivery?.errorCode || delivery.errorCode || 63016})`,
+                        (tDelivery?.errorMessage ||
+                            delivery.errorMessage ||
+                            `WhatsApp undelivered (Twilio ${tDelivery?.errorCode || delivery.errorCode || 63016})`) +
+                        '. Copy the link, ask them to message Propa first, then Resend.',
                     usedTemplate: true,
+                    opsHint: 'copy_link_and_ask_message_first',
                 };
             }
             return {
@@ -518,13 +525,19 @@ async function sendSellerWhatsApp(phone, message, opts = {}) {
                 from,
                 status: delivery.status,
                 errorCode: delivery.errorCode || 63016,
-                error: tplErr.message || delivery.errorMessage || 'WhatsApp template fallback failed',
+                error:
+                    (tplErr.message || delivery.errorMessage || 'WhatsApp template fallback failed') +
+                    '. Copy the link, ask them to message Propa first, then Resend.',
                 usedTemplate: false,
+                opsHint: 'copy_link_and_ask_message_first',
             };
         }
     }
 
     if (failed) {
+        const closed =
+            Number(delivery.errorCode) === 63016 ||
+            /63016|session window|outside.*window/i.test(String(delivery.errorMessage || ''));
         return {
             ok: false,
             sid: realSid,
@@ -532,11 +545,15 @@ async function sendSellerWhatsApp(phone, message, opts = {}) {
             status: delivery.status,
             errorCode: delivery.errorCode || null,
             error:
-                delivery.errorMessage ||
-                (delivery.errorCode
-                    ? `WhatsApp undelivered (Twilio ${delivery.errorCode})`
-                    : `WhatsApp ${delivery.status}`),
+                (delivery.errorMessage ||
+                    (delivery.errorCode
+                        ? `WhatsApp undelivered (Twilio ${delivery.errorCode})`
+                        : `WhatsApp ${delivery.status}`)) +
+                (closed
+                    ? '. Copy the link, ask them to message Propa first, then Resend.'
+                    : ''),
             usedTemplate: false,
+            opsHint: closed ? 'copy_link_and_ask_message_first' : null,
         };
     }
 
