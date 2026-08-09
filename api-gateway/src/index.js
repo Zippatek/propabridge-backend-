@@ -303,7 +303,7 @@ server.listen(PORT, async () => {
     console.error('[Startup] Database connection failed:', e.message);
   }
   try {
-    const { runStartupMigrations, ensurePropertiesPropertyIdColumn, ensureAgencyIdentityColumns, ensureDeveloperConsolidation, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns, ensurePropertyTextMetadataAndAuditTables, ensureOpenBuildingsInfra, ensureLandMapInfra, ensurePaymentInfra, ensurePropertyMediaUrlConstraint, ensurePropertyTypeTaxonomy, ensureListingVerificationPropertyType, ensureListingVerificationImagerySource, ensureNeighborhoodVerification, ensureListingPublishLog, ensureFieldJobsInfra, ensureAuthenticatedCapturesInfra, ensureIntakeOutreachInfra, ensurePartnerDemandOs, ensureLocationIntelColumn, ensureSatelliteVisionCacheColumns, ensureUsersStatusColumn, ensureUnifiedAccountLinks, ensureListingPricingDetails, healAppointmentLeadPhones, ensurePinProvenance, ensureFieldJobQaGate, ensureVerificationOutcomes, ensureAppointmentNoShowStatus, ensureMediaProvenanceAndGallery, verificationCoverageSnapshot } = require('./db/auto-migrate');
+    const { runStartupMigrations, ensurePropertiesPropertyIdColumn, ensureAgencyIdentityColumns, ensureDeveloperConsolidation, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns, ensurePropertyTextMetadataAndAuditTables, ensureOpenBuildingsInfra, ensureLandMapInfra, ensurePaymentInfra, ensurePropertyMediaUrlConstraint, ensurePropertyTypeTaxonomy, ensureListingVerificationPropertyType, ensureListingVerificationImagerySource, ensureListingVerificationConstructionStatus, ensureNeighborhoodVerification, ensureListingPublishLog, ensureFieldJobsInfra, ensureAuthenticatedCapturesInfra, ensureIntakeOutreachInfra, ensurePartnerDemandOs, ensureLocationIntelColumn, ensureSatelliteVisionCacheColumns, ensureUsersStatusColumn, ensureUnifiedAccountLinks, ensureListingPricingDetails, healAppointmentLeadPhones, ensurePinProvenance, ensureFieldJobQaGate, ensureVerificationOutcomes, ensureAppointmentNoShowStatus, ensureMediaProvenanceAndGallery, verificationCoverageSnapshot } = require('./db/auto-migrate');
     try {
       const r = await runStartupMigrations();
       if (r.applied > 0) {
@@ -346,6 +346,9 @@ server.listen(PORT, async () => {
     );
     await ensureListingVerificationImagerySource().catch(e =>
       console.error('[Startup] listing_verifications imagery_source safeguard failed (non-fatal):', e.message)
+    );
+    await ensureListingVerificationConstructionStatus().catch(e =>
+      console.error('[Startup] listing_verifications construction_status safeguard failed (non-fatal):', e.message)
     );
     await ensureNeighborhoodVerification().catch(e =>
       console.error('[Startup] neighborhood verification safeguard failed (non-fatal):', e.message)

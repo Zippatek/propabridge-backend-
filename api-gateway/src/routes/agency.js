@@ -714,7 +714,13 @@ router.post('/listings', verifyAgencyToken, async (req, res) => {
         res.status(201).json({ listing, verification: ver, findings });
     } catch (err) {
         await client.query('ROLLBACK');
-        res.status(500).json({ error: err.message });
+        const clientErr = verification.checkConstraintClientError(err) || err;
+        const status = clientErr.status || (err.code === '23514' ? 400 : 500);
+        res.status(status).json({
+            error: clientErr.message,
+            field: clientErr.field,
+            constraint: clientErr.constraint || err.constraint,
+        });
     } finally {
         client.release();
     }
@@ -1035,7 +1041,8 @@ router.patch('/listings/:id', verifyAgencyToken, async (req, res) => {
         }
 
         // 3. Update the verification record + re-run anomaly checks if any
-        //    verification-spec field changed.
+        //    verification-spec field changed. Enums are mapped to CHECK-safe
+        //    values (UI finished → completed, free-text utilities, etc.).
         let findings = [];
         if (touchedVerificationFields) {
             const { rows: vrows } = await client.query(
@@ -1044,21 +1051,41 @@ router.patch('/listings/:id', verifyAgencyToken, async (req, res) => {
             );
             if (vrows.length > 0) {
                 const vid = vrows[0].id;
+                const { fields: sanitized } = verification.sanitizeVerificationPatch(b);
+                const ENUM_VERIFICATION_KEYS = new Set([
+                    'construction_status', 'condition', 'title_type', 'payment_plan',
+                    'selling_entity_type', 'power_supply', 'water_supply', 'sewage',
+                    'road_access', 'property_type', 'intent', 'currency',
+                ]);
                 const vsets = [];
                 const vvals = [];
                 let vi = 1;
                 for (const key of VERIFICATION_FIELDS) {
-                    if (b[key] !== undefined) {
+                    if (b[key] === undefined) continue;
+                    if (ENUM_VERIFICATION_KEYS.has(key)) {
+                        // Skip unmappable enum junk — never write raw UI values.
+                        if (!Object.prototype.hasOwnProperty.call(sanitized, key)) continue;
                         vsets.push(`${key} = $${vi++}`);
-                        vvals.push(b[key]);
+                        vvals.push(sanitized[key]);
+                        continue;
+                    }
+                    vsets.push(`${key} = $${vi++}`);
+                    vvals.push(b[key]);
+                }
+                if (vsets.length > 0) {
+                    vsets.push('updated_at = NOW()');
+                    vvals.push(vid);
+                    try {
+                        await client.query(
+                            `UPDATE listing_verifications SET ${vsets.join(', ')} WHERE id = $${vi}`,
+                            vvals
+                        );
+                    } catch (updErr) {
+                        const clientErr = verification.checkConstraintClientError(updErr);
+                        if (clientErr) throw clientErr;
+                        throw updErr;
                     }
                 }
-                vsets.push('updated_at = NOW()');
-                vvals.push(vid);
-                await client.query(
-                    `UPDATE listing_verifications SET ${vsets.join(', ')} WHERE id = $${vi}`,
-                    vvals
-                );
                 findings = await verification.runAnomalyChecks(client, vid);
             }
         }
@@ -1076,7 +1103,13 @@ router.patch('/listings/:id', verifyAgencyToken, async (req, res) => {
         });
     } catch (err) {
         await client.query('ROLLBACK');
-        res.status(500).json({ error: err.message });
+        const clientErr = verification.checkConstraintClientError(err) || err;
+        const status = clientErr.status || (err.code === '23514' ? 400 : 500);
+        res.status(status).json({
+            error: clientErr.message,
+            field: clientErr.field,
+            constraint: clientErr.constraint || err.constraint,
+        });
     } finally {
         client.release();
     }

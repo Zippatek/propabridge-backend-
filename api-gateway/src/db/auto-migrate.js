@@ -869,6 +869,41 @@ async function ensureListingVerificationImagerySource() {
     }
 }
 
+/**
+ * Agency / WhatsApp UI taxonomy (finished, semi_finished, …) must not 500 when a
+ * write path forgets to map to physical stages. Accept both sets; app code still
+ * maps UI → physical for fraud / geospatial consumers.
+ */
+async function ensureListingVerificationConstructionStatus() {
+    const client = await pool.connect();
+    try {
+        await client.query(
+            `ALTER TABLE IF EXISTS listing_verifications
+                DROP CONSTRAINT IF EXISTS listing_verifications_construction_status_check;`
+        ).catch(() => {});
+
+        await client.query(`
+            ALTER TABLE IF EXISTS listing_verifications
+                ADD CONSTRAINT listing_verifications_construction_status_check
+                CHECK (
+                    construction_status IS NULL OR construction_status IN (
+                        'bare_land', 'excavation', 'foundation', 'walling',
+                        'roofing', 'finishing', 'completed',
+                        'finished', 'semi_finished', 'under_construction',
+                        'off_plan', 'plots'
+                    )
+                );
+        `).catch((e) =>
+            console.error(
+                '[Startup] listing_verifications construction_status_check skipped (non-fatal):',
+                e.message,
+            )
+        );
+    } finally {
+        client.release();
+    }
+}
+
 async function ensureListingPublishLog() {
     const client = await pool.connect();
     try {
@@ -1915,6 +1950,7 @@ module.exports = {
     ensurePropertyTypeTaxonomy,
     ensureListingVerificationPropertyType,
     ensureListingVerificationImagerySource,
+    ensureListingVerificationConstructionStatus,
     ensureNeighborhoodVerification,
     ensurePropertiesPropertyIdColumn,
     ensureAgencyIdentityColumns,

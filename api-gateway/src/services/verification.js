@@ -27,8 +27,21 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const { spawn } = require('child_process');
-const { normalizePropertyType: canonicalPropertyType } = require('../utils/normalizePropertyType');
 const { normalizeListingType } = require('../utils/normalizeListingType');
+const {
+    normalizeConstructionStatus,
+    normalizeIntent,
+    normalizeTitleType,
+    normalizeCondition,
+    normalizePaymentPlan,
+    normalizeCurrency,
+    normalizeSellingEntityType,
+    normalizeSupply,
+    verificationPropertyType,
+    setNormalizedField,
+    sanitizeVerificationPatch,
+    checkConstraintClientError,
+} = require('../utils/normalizeVerificationEnums');
 const { isPriceFindingCode } = require('./priceIntelligence');
 
 const FIELDS = [
@@ -97,13 +110,19 @@ async function insertVerification(client, listingId, fields) {
         if (JSONB_FIELDS.has(k) && v != null) return JSON.stringify(v);
         return v;
     })];
-    const { rows } = await client.query(
-        `INSERT INTO listing_verifications (${cols.join(',')})
-         VALUES (${placeholders.join(',')})
-         RETURNING *`,
-        values
-    );
-    return rows[0];
+    try {
+        const { rows } = await client.query(
+            `INSERT INTO listing_verifications (${cols.join(',')})
+             VALUES (${placeholders.join(',')})
+             RETURNING *`,
+            values
+        );
+        return rows[0];
+    } catch (err) {
+        const clientErr = checkConstraintClientError(err);
+        if (clientErr) throw clientErr;
+        throw err;
+    }
 }
 
 // ── Anomaly checks ───────────────────────────────────────────────────────────
@@ -829,40 +848,12 @@ function parseIntMaybe(v) {
     return Number.isFinite(n) ? n : null;
 }
 
-function normalizeIntent(intent) {
-    const allowed = new Set(['for_sale', 'for_rent', 'off_plan']);
-    if (!intent) return 'for_sale';
-    const k = String(intent).trim().toLowerCase().replace(/\s+/g, '_');
-    return allowed.has(k) ? k : 'for_sale';
-}
-
-const CONSTRUCTION_UI_MAP = {
-    finished: 'completed',
-    semi_finished: 'finishing',
-    under_construction: 'walling',
-    off_plan: 'bare_land',
-    plots: 'bare_land',
-};
-
-function verificationPropertyType(raw) {
-    if (raw === undefined || raw === null || raw === '') return undefined;
-    return canonicalPropertyType(raw);
-}
-
-function setNormalizedField(fields, key, value) {
-    if (value === undefined || value === null || value === '') {
-        delete fields[key];
-    } else {
-        fields[key] = value;
-    }
-}
-
 /**
  * Normalize agency/admin submission bodies before INSERT into listing_verifications.
  * Drops values that would violate CHECK constraints instead of failing the whole request.
  */
 function sanitizeSubmissionFields(body) {
-    const fields = pickFields(body);
+    const fields = pickFields(body || {});
 
     if (!fields.intent && (body.type || body.transaction_type || body.listing_type)) {
         const lt = normalizeListingType(body.type || body.transaction_type || body.listing_type);
@@ -937,66 +928,6 @@ function sanitizeSubmissionFields(body) {
     return fields;
 }
 
-function normalizePropertyType(pt) {
-    if (pt === undefined || pt === null || pt === '') return undefined;
-    return canonicalPropertyType(pt);
-}
-
-function normalizeTitleType(tt) {
-    if (!tt || typeof tt !== 'string') return undefined;
-    const allowed = new Set(['c_of_o', 'r_of_o', 'governors_consent', 'deed_of_assignment', 'customary', 'allocation_letter']);
-    const k = tt.trim().toLowerCase().replace(/[\s-]+/g, '_');
-    return allowed.has(k) ? k : undefined;
-}
-
-function normalizeConstructionStatus(cs) {
-    if (!cs || typeof cs !== 'string') return undefined;
-    const k = cs.trim().toLowerCase().replace(/\s+/g, '_');
-    if (CONSTRUCTION_UI_MAP[k]) return CONSTRUCTION_UI_MAP[k];
-    const allowed = new Set(['bare_land', 'excavation', 'foundation', 'walling', 'roofing', 'finishing', 'completed']);
-    return allowed.has(k) ? k : undefined;
-}
-
-function normalizeSellingEntityType(t) {
-    if (!t || typeof t !== 'string') return undefined;
-    const allowed = new Set(['developer', 'agent', 'owner_direct', 'cooperative', 'subsidiary']);
-    const k = t.trim().toLowerCase().replace(/\s+/g, '_');
-    return allowed.has(k) ? k : undefined;
-}
-
-function normalizeCondition(c) {
-    if (!c || typeof c !== 'string') return undefined;
-    const allowed = new Set(['new', 'renovated', 'existing']);
-    const k = c.trim().toLowerCase();
-    return allowed.has(k) ? k : undefined;
-}
-
-function normalizeCurrency(cur) {
-    if (!cur || typeof cur !== 'string') return 'NGN';
-    const k = cur.trim().toUpperCase();
-    return k === 'USD' ? 'USD' : 'NGN';
-}
-
-function normalizePaymentPlan(pp) {
-    if (!pp || typeof pp !== 'string') return undefined;
-    const allowed = new Set(['outright', 'installment', 'mortgage', 'off_plan_milestones']);
-    const k = pp.trim().toLowerCase().replace(/\s+/g, '_');
-    return allowed.has(k) ? k : undefined;
-}
-
-function normalizeSupply(field, val) {
-    if (!val || typeof val !== 'string') return undefined;
-    const maps = {
-        power_supply: new Set(['grid', 'grid_inverter', 'solar', 'generator_only', 'none']),
-        water_supply: new Set(['mains', 'borehole', 'none']),
-        sewage: new Set(['mains', 'septic', 'soakaway']),
-        road_access: new Set(['tarred', 'graded', 'untarred', 'seasonal']),
-    };
-    const k = val.trim().toLowerCase().replace(/\s+/g, '_');
-    const allow = maps[field];
-    return allow && allow.has(k) ? k : undefined;
-}
-
 /** Best-effort body for pickFields when backfilling a verification row from `properties`. */
 function bootstrapVerificationFieldsFromProperty(p) {
     const address_line = coalesceStr(p.address, p.location, p.title && `Listing ${p.title}`);
@@ -1009,7 +940,7 @@ function bootstrapVerificationFieldsFromProperty(p) {
         asking_price_ngn: parsePriceNg(p.price),
         currency: normalizeCurrency(p.currency),
         payment_plan: normalizePaymentPlan(p.payment_plan),
-        property_type: normalizePropertyType(p.property_type),
+        property_type: verificationPropertyType(p.property_type),
         bedrooms: parseIntMaybe(p.bedrooms),
         bathrooms: parseIntMaybe(p.bathrooms),
         toilets: parseIntMaybe(p.toilets),
@@ -2577,4 +2508,8 @@ module.exports = {
     checkNearDuplicatePin,
     checkLocationConsistency,
     isPriceFindingCode,
+    sanitizeSubmissionFields,
+    sanitizeVerificationPatch,
+    checkConstraintClientError,
+    normalizeConstructionStatus,
 };
