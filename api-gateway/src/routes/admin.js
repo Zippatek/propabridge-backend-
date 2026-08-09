@@ -1130,10 +1130,10 @@ router.post('/verifications/:listingId/recheck', verifyAdminRole, async (req, re
     client.release();
 
     // ── Phase 2: satellite + Street View vision, no DB connection held ───────
-    let satelliteResult = null;
-    try {
+        let satelliteResult = null;
+        try {
         satelliteResult = await verification.analyzeSatelliteVision(pool, verificationId);
-    } catch (e) {
+        } catch (e) {
         console.warn('[recheck] Satellite vision analysis failed (non-fatal):', e.message);
         satelliteResult = { status: 'error', note: e.message };
     }
@@ -1181,12 +1181,33 @@ router.post('/verifications/:listingId/recheck', verifyAdminRole, async (req, re
         sentinelResult = { status: 'error', note: e.message };
     }
 
+    // Soft AI auto-notify lister when checks raise clear blocks (never blocks recheck).
+    let autoWhatsapp = null;
+    try {
+        const listingIdForNotify = await resolveListingIdForVerificationParam(
+            pool,
+            req.params.listingId,
+        );
+        if (listingIdForNotify && verificationId) {
+            const ops = require('../services/intakeSellerOps');
+            autoWhatsapp = await ops.maybeAutoNotifyVerificationProblems({
+                listingId: listingIdForNotify,
+                verificationId,
+                trigger: 'recheck',
+            });
+        }
+    } catch (waErr) {
+        console.warn('[recheck] auto WhatsApp soft-fail:', waErr.message);
+        autoWhatsapp = { ok: false, skipped: false, error: waErr.message };
+    }
+
     res.json({
         findings,
         footprint_check: footprintResult,
         satellite_check: satelliteResult,
         sentinel_check: sentinelResult,
         trust,
+        auto_whatsapp: autoWhatsapp,
     });
 });
 
@@ -1521,6 +1542,22 @@ router.post('/verifications/:listingId/geo-checks', verifyAdminRole, async (req,
             sentinelResult = { status: 'error', note: e.message };
         }
 
+        // Soft AI auto-notify when geo/AI vision raised clear problems (never blocks).
+        let autoWhatsapp = null;
+        try {
+            if (listingId && verificationId) {
+                const ops = require('../services/intakeSellerOps');
+                autoWhatsapp = await ops.maybeAutoNotifyVerificationProblems({
+                    listingId,
+                    verificationId,
+                    trigger: force ? 'geo_checks_force' : 'geo_checks',
+                });
+            }
+        } catch (waErr) {
+            console.warn('[geo-checks] auto WhatsApp soft-fail:', waErr.message);
+            autoWhatsapp = { ok: false, skipped: false, error: waErr.message };
+        }
+
         res.json({
             footprint: footprintResult,
             satellite: satelliteResult,
@@ -1531,6 +1568,7 @@ router.post('/verifications/:listingId/geo-checks', verifyAdminRole, async (req,
                 sentinel: sentinelCached,
             },
             trust,
+            auto_whatsapp: autoWhatsapp,
         });
     } catch (err) {
         console.error('[geo-checks]', err.message);
@@ -1601,19 +1639,32 @@ router.patch('/findings/:findingId', verifyAdminRole, async (req, res) => {
 });
 
 // The decision endpoint. The single function that flips a listing from
-// 'submitted' to 'verified' (or 'rejected'). Refuses to verify while any
-// 'block' finding is still open — the rule lives here, not in the UI.
+// 'submitted' to 'verified' (or 'rejected' / 'needs_info'). Refuses to verify
+// while any 'block' finding is still open — the rule lives here, not in the UI.
+// Needs info / Rejected soft-notify the lister on WhatsApp (never blocks status).
 router.post('/verifications/:listingId/decision', verifyAdminRole, async (req, res) => {
-    const { decision, reason, reviewer_user_id } = req.body || {};
+    const { decision, reason, reviewer_user_id, notify_whatsapp } = req.body || {};
     if (!['verified', 'rejected', 'needs_info'].includes(decision)) {
         return res.status(400).json({ error: "decision must be 'verified','rejected', or 'needs_info'" });
     }
 
+    const reasonText = reason == null ? '' : String(reason).trim();
+    if ((decision === 'rejected' || decision === 'needs_info') && !reasonText) {
+        return res.status(400).json({
+            error: decision === 'rejected'
+                ? 'A rejection reason is required'
+                : 'A needs-info reason is required',
+        });
+    }
+
     const client = await pool.connect();
+    let listingId = null;
+    let listingRow = null;
+    let trust = null;
     try {
         await client.query('BEGIN');
 
-        const listingId = await resolveListingIdForVerificationParam(client, req.params.listingId);
+        listingId = await resolveListingIdForVerificationParam(client, req.params.listingId);
         if (!listingId) {
             await client.query('ROLLBACK');
             return res.status(404).json({ error: 'Property not found' });
@@ -1640,7 +1691,8 @@ router.post('/verifications/:listingId/decision', verifyAdminRole, async (req, r
             }
             await client.query(
                 `UPDATE listing_verifications
-                 SET verified_by_user_id = $1, verified_at = NOW(), updated_at = NOW()
+                 SET verified_by_user_id = $1, verified_at = NOW(),
+                     rejection_reason = NULL, updated_at = NOW()
                  WHERE id = $2`,
                 [reviewer_user_id || null, verificationId]
             );
@@ -1648,32 +1700,33 @@ router.post('/verifications/:listingId/decision', verifyAdminRole, async (req, r
             // Promote to structured property_id PB-string on verification if not already present.
             // Never fail the verify decision if ID generation errors — visibility flip is the priority.
             try {
-                const { rows: propData } = await client.query(
-                    `SELECT property_id, city, location FROM properties WHERE id::text = $1`,
-                    [listingId]
-                );
-                if (propData.length > 0 && !propData[0].property_id) {
+            const { rows: propData } = await client.query(
+                `SELECT property_id, city, location FROM properties WHERE id::text = $1`,
+                [listingId]
+            );
+            if (propData.length > 0 && !propData[0].property_id) {
                     const cityCode = getCityCode(propData[0].city || propData[0].location || '') || 'ABJ';
                     const generatedId = await generatePropertyId(cityCode);
-
-                    await client.query(
-                        `UPDATE properties SET property_id = $1, updated_at = NOW() WHERE id::text = $2`,
-                        [generatedId, listingId]
-                    );
-
-                    await client.query(
-                        `UPDATE listing_verifications SET listing_id = $1, updated_at = NOW() WHERE listing_id::text = $2`,
-                        [generatedId, listingId]
-                    );
+                
+                await client.query(
+                    `UPDATE properties SET property_id = $1, updated_at = NOW() WHERE id::text = $2`,
+                    [generatedId, listingId]
+                );
+                
+                await client.query(
+                    `UPDATE listing_verifications SET listing_id = $1, updated_at = NOW() WHERE listing_id::text = $2`,
+                    [generatedId, listingId]
+                );
                 }
             } catch (idErr) {
                 console.error('[POST /admin/verifications/:id/decision] property_id promote skipped:', idErr.message);
             }
-        } else if (decision === 'rejected') {
+        } else if (decision === 'rejected' || decision === 'needs_info') {
+            // Store ops reason for both rejected and needs_info (agency portal + WA copy).
             await client.query(
                 `UPDATE listing_verifications SET rejection_reason = $1, updated_at = NOW()
                  WHERE id = $2`,
-                [reason || null, verificationId]
+                [reasonText, verificationId]
             );
         }
 
@@ -1697,16 +1750,48 @@ router.post('/verifications/:listingId/decision', verifyAdminRole, async (req, r
         // Legacy auto-agency-from-owner path removed: properties.owner_id does not
         // exist in production. Agency ownership is set at listing create/edit time.
 
-        const trust = await verification.computeTrustScore(client, verificationId);
+        trust = await verification.computeTrustScore(client, verificationId);
+        listingRow = lrows[0];
 
         await client.query('COMMIT');
-        res.json({ listing: lrows[0], trust });
     } catch (err) {
         await client.query('ROLLBACK');
-        res.status(500).json({ error: err.message });
+        return res.status(500).json({ error: err.message });
     } finally {
         client.release();
     }
+
+    // Soft WhatsApp after commit — never roll back status if Twilio fails.
+    let whatsapp = null;
+    const shouldNotify =
+        (decision === 'rejected' || decision === 'needs_info') &&
+        notify_whatsapp !== false &&
+        notify_whatsapp !== 'false';
+    if (shouldNotify && listingId) {
+        try {
+            const ops = require('../services/intakeSellerOps');
+            whatsapp = await ops.notifyListingDecisionWhatsApp({
+                listingId,
+                decision,
+                reason: reasonText,
+                source: 'ops',
+                // Ops explicitly acted — allow re-send even if AI already messaged.
+                skipDedupe: true,
+            });
+        } catch (waErr) {
+            console.warn(
+                '[POST /admin/verifications/:id/decision] WhatsApp soft-fail:',
+                waErr.message,
+            );
+            whatsapp = {
+                ok: false,
+                error: waErr.message || 'WhatsApp failed',
+                skipped: false,
+            };
+        }
+    }
+
+    res.json({ listing: listingRow, trust, whatsapp });
 });
 
 // ─────────────────────────────────────────────────────────────────────────────

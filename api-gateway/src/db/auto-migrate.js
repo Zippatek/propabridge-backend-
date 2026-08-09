@@ -1147,6 +1147,27 @@ async function ensureIntakeOutreachInfra() {
             CREATE INDEX IF NOT EXISTS idx_wa_inbound_receipts_received
                 ON wa_inbound_receipts (last_received_at DESC);
         `).catch(() => {});
+        // Widen kind CHECK for VOS decision + AI auto-notify (idempotent).
+        await client.query(`
+            ALTER TABLE intake_outreach_events
+                DROP CONSTRAINT IF EXISTS intake_outreach_events_kind_check;
+        `).catch(() => {});
+        await client.query(`
+            ALTER TABLE intake_outreach_events
+                ADD CONSTRAINT intake_outreach_events_kind_check
+                CHECK (kind IN (
+                    'capture_request',
+                    'missing_info',
+                    'capture_nudge',
+                    'price_suggest',
+                    'agency_invite',
+                    'needs_info_decision',
+                    'rejected_decision',
+                    'ai_needs_info'
+                ));
+        `).catch((e) => {
+            console.warn('[Startup] outreach kind CHECK widen skipped:', e.message);
+        });
         await client.query('COMMIT');
     } catch (e) {
         await client.query('ROLLBACK').catch(() => {});

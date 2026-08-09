@@ -163,6 +163,18 @@ async function recheckOne(pool, row) {
         out.sentinel = { status: 'error', note: e.message };
     }
 
+    // Soft AI auto-notify — never fail the batch on Twilio.
+    try {
+        const ops = require('./intakeSellerOps');
+        out.auto_whatsapp = await ops.maybeAutoNotifyVerificationProblems({
+            listingId,
+            verificationId,
+            trigger: 'geo_batch',
+        });
+    } catch (e) {
+        out.auto_whatsapp = { ok: false, skipped: false, error: e.message };
+    }
+
     return out;
 }
 

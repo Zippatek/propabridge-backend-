@@ -445,6 +445,11 @@ const AGENCY_LISTING_SELECT = `
          OR lv.listing_id = l.id::text
       ORDER BY lv.updated_at DESC NULLS LAST
       LIMIT 1) AS trust_score_band,
+    (SELECT lv.rejection_reason FROM listing_verifications lv
+      WHERE lv.listing_id = COALESCE(l.property_id, l.id::text)
+         OR lv.listing_id = l.id::text
+      ORDER BY lv.updated_at DESC NULLS LAST
+      LIMIT 1) AS rejection_reason,
     (SELECT c.tier FROM verification_os_certificates c
       WHERE c.listing_id = COALESCE(l.property_id, l.id::text)
          OR c.listing_id = l.id::text

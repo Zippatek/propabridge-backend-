@@ -7,7 +7,7 @@ const crypto = require('crypto');
 const { Storage } = require('@google-cloud/storage');
 const { v4: uuidv4 } = require('uuid');
 const { pool } = require('../config/database');
-const { sendWhatsApp, formatNigerianPhone } = require('./twilio');
+const { formatNigerianPhone } = require('./twilio');
 const { resolvePublicBase } = require('./fieldJobs');
 const { stampPropertyPin } = require('./pinProvenance');
 const {
@@ -951,14 +951,48 @@ async function notifySellerWhatsApp({
     }
 
     try {
-        const result = await sendWhatsApp(formatted, message);
-        const sid =
-            typeof result === 'string'
-                ? result
-                : result && result.sid
-                  ? String(result.sid)
-                  : null;
-        const isMock = Boolean(result && result.mock) || (sid && String(sid).startsWith('mock_'));
+        const { sendSellerWhatsApp } = require('./twilio');
+        const listingLabel = [listingTitle, location].filter(Boolean).join(' — ').slice(0, 120) || 'your listing';
+        const result = await sendSellerWhatsApp(formatted, message, {
+            templateContentSid: process.env.TWILIO_TEMPLATE_SELLER_CAPTURE || null,
+            templateVariables: {
+                1: listingLabel,
+                2: captureUrl,
+            },
+        });
+        const sid = result?.sid ? String(result.sid) : null;
+        const isMock = Boolean(result?.mock) || (sid && String(sid).startsWith('mock_'));
+
+        if (!result?.ok) {
+            await outreach.recordOutreachEvent({
+                pendingListingId: resolvedPendingId,
+                listingId: session.listingId,
+                captureToken: token,
+                phone: formatted,
+                kind: outreach.mapNotifyKind(kind),
+                status: 'failed',
+                messageSid: sid,
+                messagePreview: message,
+                metadata: {
+                    captureUrl,
+                    notifyKind: kind,
+                    error: result?.error || 'WhatsApp undelivered',
+                    errorCode: result?.errorCode || null,
+                    twilioStatus: result?.status || null,
+                    from: result?.from || null,
+                },
+            });
+            return {
+                ok: false,
+                error: result?.error || 'WhatsApp undelivered',
+                errorCode: result?.errorCode || null,
+                messageId: sid,
+                captureUrl,
+                phone: formatted,
+                listingId: session.listingId,
+                kind,
+            };
+        }
 
         // Stamp invite / nudge + seller phone for 48h reminder cron (best-effort).
         try {
@@ -994,7 +1028,13 @@ async function notifySellerWhatsApp({
             status: isMock ? 'mock' : 'sent',
             messageSid: sid,
             messagePreview: message,
-            metadata: { captureUrl, notifyKind: kind },
+            metadata: {
+                captureUrl,
+                notifyKind: kind,
+                from: result.from || null,
+                twilioStatus: result.status || null,
+                usedTemplate: Boolean(result.usedTemplate),
+            },
         });
 
         // Persist into Propa conversation history so the AI sees the capture link.
@@ -1009,7 +1049,7 @@ async function notifySellerWhatsApp({
                 captureToken: token,
                 pendingListingId: resolvedPendingId,
                 listingId: session.listingId,
-                metadata: { notifyKind: kind, messageId: sid },
+                metadata: { notifyKind: kind, messageId: sid, from: result.from || null },
             });
         } catch (transcriptErr) {
             console.warn(
@@ -1027,6 +1067,8 @@ async function notifySellerWhatsApp({
             listingId: session.listingId,
             kind,
             transcript,
+            from: result.from || null,
+            twilioStatus: result.status || null,
             warning: isMock
                 ? 'WhatsApp mock mode — capture link ready; message was not sent.'
                 : null,

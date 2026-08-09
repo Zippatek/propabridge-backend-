@@ -44,6 +44,60 @@ function buildMissingInfoMessage({ listingTitle, location, missingLines, capture
     return body.join('\n');
 }
 
+function _decisionHeadline(listingTitle, location) {
+    const t = String(listingTitle || '').trim();
+    const a = String(location || '').trim();
+    if (t && a && !t.toLowerCase().includes(a.toLowerCase())) return `${t} — ${a}`;
+    return t || a || 'your listing';
+}
+
+/** Short VOS Needs-info WhatsApp: title · reason · next action. */
+function buildNeedsInfoDecisionMessage({
+    listingTitle,
+    location,
+    reason,
+    captureUrl,
+    nextAction,
+}) {
+    const why = String(reason || '').trim();
+    if (!why) throw new Error('reason required');
+    let action = String(nextAction || '').trim();
+    if (!action) {
+        action = captureUrl
+            ? 'Open your capture link at the property and resend what’s missing.'
+            : 'Reply on WhatsApp with the missing detail, or update the listing and tell us when done.';
+    }
+    const lines = [
+        _decisionHeadline(listingTitle, location),
+        `Needs info: ${why}`,
+        `Next: ${action}`,
+    ];
+    if (captureUrl) lines.push(String(captureUrl));
+    lines.push('— Propabridge Ops (notification only; not Propa AI)');
+    return lines.join('\n');
+}
+
+/** Short VOS Rejected WhatsApp: title · reason · closed (+ optional list-again). */
+function buildRejectedDecisionMessage({
+    listingTitle,
+    location,
+    reason,
+    allowRelist = true,
+}) {
+    const why = String(reason || '').trim();
+    if (!why) throw new Error('reason required');
+    const lines = [
+        _decisionHeadline(listingTitle, location),
+        `Not approved: ${why}`,
+        'This listing is closed.',
+    ];
+    if (allowRelist) {
+        lines.push('Want to list again with corrected details? Reply on WhatsApp.');
+    }
+    lines.push('— Propabridge Ops (notification only; not Propa AI)');
+    return lines.join('\n');
+}
+
 function buildCaptureReminderMessage({ listingTitle, location, captureUrl }) {
     const where = listingTitle || location || 'your property';
     return [
@@ -139,4 +193,6 @@ module.exports = {
     buildCaptureReminderMessage,
     buildAgencyInviteMessage,
     buildPriceSuggestionMessage,
+    buildNeedsInfoDecisionMessage,
+    buildRejectedDecisionMessage,
 };
