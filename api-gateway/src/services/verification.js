@@ -310,6 +310,100 @@ async function checkPriceReasonableness(client, v) {
 const NEAR_DUPLICATE_RADIUS_M = 30;
 const WEAK_PIN_SOURCES = new Set(['geocode', 'unknown', 'import', null, undefined, '']);
 
+function mapFootprintSourceVersion(sourceVersion) {
+    const s = String(sourceVersion || '').toLowerCase();
+    if (s.startsWith('osm')) return 'osm';
+    if (s.startsWith('microsoft') || s.startsWith('ms_') || s.includes('globalml')) return 'microsoft';
+    if (s.startsWith('overture')) return 'overture';
+    return 'open_buildings';
+}
+
+/**
+ * Location trust ladder:
+ *   city/state mismatch → block (must-fix)
+ *   area mismatch same city → flag (to-check / needs-info, never auto-reject)
+ */
+async function checkLocationConsistency(client, v) {
+    const { rows } = await client.query(
+        `SELECT lv.address_line, lv.city, lv.lga_or_area_council,
+                ST_Y(lv.centroid::geometry) AS centroid_lat,
+                ST_X(lv.centroid::geometry) AS centroid_lng,
+                p.latitude, p.longitude, p.address, p.location, p.city AS prop_city,
+                p.title, p.neighborhood, p.area
+         FROM listing_verifications lv
+         LEFT JOIN properties p
+                ON p.property_id = lv.listing_id OR p.id::text = lv.listing_id::text
+         WHERE lv.id = $1`,
+        [v.id]
+    );
+    const row = rows[0];
+    if (!row) return null;
+
+    const lat = row.latitude != null ? Number(row.latitude)
+        : (row.centroid_lat != null ? Number(row.centroid_lat) : null);
+    const lng = row.longitude != null ? Number(row.longitude)
+        : (row.centroid_lng != null ? Number(row.centroid_lng) : null);
+
+    const { evaluateLocationLadder } = require('./locationConsistency');
+    const findings = evaluateLocationLadder({
+        lat,
+        lng,
+        city: row.city,
+        propCity: row.prop_city,
+        lgaOrArea: row.lga_or_area_council,
+        addressLine: row.address_line,
+        address: row.address,
+        location: row.location,
+        title: row.title,
+        neighborhood: row.neighborhood,
+        area: row.area,
+    });
+    if (!findings.length) return null;
+    // runAnomalyChecks supports arrays from a single check.
+    return findings.length === 1 ? findings[0] : findings;
+}
+
+/**
+ * Retroactively run capture content QA on the latest session and surface blocks.
+ * Returns a finding only when junk is present (sync writes the durable rows).
+ */
+async function checkCaptureContentQa(client, v) {
+    try {
+        const captures = require('./authenticatedCaptures');
+        const sessions = await captures.listForListing(v.listing_id);
+        const session = sessions.find((s) => (s.shots || []).length > 0) || sessions[0] || null;
+        if (!session || !(session.shots || []).length) return null;
+
+        const updated = await captures.ensureCaptureContentQa(session, {
+            force: false,
+            syncFindings: false,
+        });
+        const { summarizeSessionContentQa } = require('./captureVisionGate');
+        const summary = summarizeSessionContentQa(updated || session);
+        if (summary.pass) return null;
+        if (!summary.junk_count) return null;
+
+        const sample = summary.junk
+            .slice(0, 3)
+            .map((j) => `${j.kind}=${j.category}`)
+            .join(', ');
+        // Also stamp anti_spoof companion via syncOpenFindings ownership below —
+        // return primary junk block; companion written in runAnomalyChecks post-hook.
+        return {
+            code: 'capture.content_junk',
+            severity: 'block',
+            section: 7,
+            message:
+                `${summary.junk_count} live-capture shot(s) are not property photos `
+                + `(screen/selfie/document/irrelevant). Examples: ${sample}`,
+            payload: summary,
+        };
+    } catch (e) {
+        console.warn('[anomaly] checkCaptureContentQa failed (non-fatal):', e.message);
+        return null;
+    }
+}
+
 async function checkNearDuplicatePin(client, v) {
     const { rows: self } = await client.query(
         `SELECT lv.plot_polygon IS NOT NULL          AS has_polygon,
@@ -399,6 +493,8 @@ const ALL_CHECKS = [
     checkTitleHolderMatchesSeller,
     checkDuplicatePlot,
     checkNearDuplicatePin,
+    checkLocationConsistency,
+    checkCaptureContentQa,
     checkNeighborhoodCatalog,
     checkBuiltUpAreaSane,
     checkPriceReasonableness,
@@ -526,15 +622,43 @@ async function runAnomalyChecks(client, verificationId) {
         const checkName = check.name || 'anomaly_check';
         try {
             const f = await withSavepoint(client, `sp_${checkName}`, () => check(client, v));
-            if (f) findings.push(f);
+            if (Array.isArray(f)) {
+                for (const item of f) if (item) findings.push(item);
+            } else if (f) {
+                findings.push(f);
+            }
         } catch (e) {
             console.warn(`[anomaly] ${checkName} failed (non-fatal):`, e.message);
         }
     }
 
+    const junk = findings.find((f) => f.code === 'capture.content_junk');
+    if (junk) {
+        findings.push({
+            code: 'capture.anti_spoof_fail',
+            severity: 'block',
+            section: 7,
+            message: 'Authenticated capture failed content anti-spoof / vision QA.',
+            payload: junk.payload || null,
+        });
+    }
+
     // Upsert by code — preserve open finding UUIDs so Waive/Resolve still work
     // after recheck without a hard UI refresh.
-    return syncOpenFindings(client, verificationId, findings, isAnomalyFindingCode);
+    const synced = await syncOpenFindings(client, verificationId, findings, isAnomalyFindingCode);
+    try {
+        await client.query(
+            `UPDATE listing_verifications
+             SET anomaly_checks_at = NOW(), updated_at = NOW()
+             WHERE id = $1`,
+            [verificationId]
+        );
+    } catch (e) {
+        if (!/anomaly_checks_at|column/i.test(String(e.message || ''))) {
+            console.warn('[anomaly] anomaly_checks_at stamp skipped:', e.message);
+        }
+    }
+    return synced;
 }
 
 async function createSubmission(client, { listingId, agencyId, userId, body }) {
@@ -1051,8 +1175,8 @@ async function runOpenBuildingsCheck(client, verificationId) {
         return { status: 'dataset_not_loaded', note: 'Run export_open_buildings.py + load_footprints.sh' };
     }
 
-    // 3. Spatial query — same logic as the GET endpoint but runs in-transaction.
-    // Includes source_version breakdown so OB / MS / OSM / Overture votes are visible.
+    // 3. Spatial query — prefer unique buildings (dedupe overlapping multi-source
+    // rows) so OB+OSM+MS of the same structure are not triple-counted into 171%.
     let rows;
     if (polygonGeojson) {
         ({ rows } = await client.query(
@@ -1061,24 +1185,49 @@ async function runOpenBuildingsCheck(client, verificationId) {
                  ST_GeomFromGeoJSON($1::text))) AS geog
              ),
              hits AS (
-               SELECT bf.id, bf.geom, bf.area_in_meters, bf.source_version
+               SELECT bf.id, bf.geom, bf.area_in_meters, bf.source_version, bf.confidence
                FROM building_footprints_abuja bf, search_geog
                WHERE ST_Intersects(bf.geom, search_geog.geog) AND bf.confidence >= 0.7
-               LIMIT 200
+               LIMIT 400
+             ),
+             deduped AS (
+               SELECT DISTINCT ON (
+                 ST_SnapToGrid(ST_Centroid(geom::geometry), 0.00008)
+               )
+                 id, geom, area_in_meters, source_version, confidence
+               FROM hits
+               ORDER BY
+                 ST_SnapToGrid(ST_Centroid(geom::geometry), 0.00008),
+                 CASE
+                   WHEN source_version ILIKE 'v3%' OR source_version ILIKE 'open%'
+                     OR source_version ILIKE 'google%' THEN 0
+                   WHEN source_version ILIKE 'osm%' THEN 1
+                   ELSE 2
+                 END,
+                 confidence DESC NULLS LAST,
+                 area_in_meters DESC NULLS LAST
              )
              SELECT
-               COALESCE(SUM(n), 0)::int                           AS buildings_inside_count,
-               COALESCE(SUM(area_in_meters), 0)::numeric         AS total_footprint_area_m2,
-               ST_Area((SELECT geog FROM search_geog))::numeric  AS polygon_area_m2,
+               (SELECT COUNT(*)::int FROM deduped) AS buildings_inside_count,
+               (SELECT COALESCE(SUM(area_in_meters), 0)::numeric FROM deduped) AS total_footprint_area_m2,
+               ST_Area((SELECT geog FROM search_geog))::numeric AS polygon_area_m2,
                COALESCE(
-                 jsonb_object_agg(source_version, n) FILTER (WHERE source_version IS NOT NULL),
+                 (SELECT jsonb_object_agg(source_version, n)
+                  FROM (
+                    SELECT source_version, COUNT(*)::int AS n FROM hits
+                    GROUP BY source_version
+                  ) s),
                  '{}'::jsonb
-               ) AS by_source_version
-             FROM (
-               SELECT source_version, COUNT(*)::int AS n, SUM(area_in_meters) AS area_in_meters
-               FROM hits
-               GROUP BY source_version
-             ) s, search_geog`,
+               ) AS by_source_version,
+               COALESCE(
+                 (SELECT jsonb_object_agg(source_version, n)
+                  FROM (
+                    SELECT source_version, COUNT(*)::int AS n FROM deduped
+                    GROUP BY source_version
+                  ) s),
+                 '{}'::jsonb
+               ) AS by_source_version_deduped
+             FROM search_geog`,
             [polygonGeojson]
         ));
     } else {
@@ -1089,24 +1238,49 @@ async function runOpenBuildingsCheck(client, verificationId) {
                ) AS geog
              ),
              hits AS (
-               SELECT bf.id, bf.geom, bf.area_in_meters, bf.source_version
+               SELECT bf.id, bf.geom, bf.area_in_meters, bf.source_version, bf.confidence
                FROM building_footprints_abuja bf, search_geog
                WHERE ST_Intersects(bf.geom, search_geog.geog) AND bf.confidence >= 0.7
-               LIMIT 200
+               LIMIT 400
+             ),
+             deduped AS (
+               SELECT DISTINCT ON (
+                 ST_SnapToGrid(ST_Centroid(geom::geometry), 0.00008)
+               )
+                 id, geom, area_in_meters, source_version, confidence
+               FROM hits
+               ORDER BY
+                 ST_SnapToGrid(ST_Centroid(geom::geometry), 0.00008),
+                 CASE
+                   WHEN source_version ILIKE 'v3%' OR source_version ILIKE 'open%'
+                     OR source_version ILIKE 'google%' THEN 0
+                   WHEN source_version ILIKE 'osm%' THEN 1
+                   ELSE 2
+                 END,
+                 confidence DESC NULLS LAST,
+                 area_in_meters DESC NULLS LAST
              )
              SELECT
-               COALESCE(SUM(n), 0)::int                           AS buildings_inside_count,
-               COALESCE(SUM(area_in_meters), 0)::numeric         AS total_footprint_area_m2,
-               ST_Area((SELECT geog FROM search_geog))::numeric  AS polygon_area_m2,
+               (SELECT COUNT(*)::int FROM deduped) AS buildings_inside_count,
+               (SELECT COALESCE(SUM(area_in_meters), 0)::numeric FROM deduped) AS total_footprint_area_m2,
+               ST_Area((SELECT geog FROM search_geog))::numeric AS polygon_area_m2,
                COALESCE(
-                 jsonb_object_agg(source_version, n) FILTER (WHERE source_version IS NOT NULL),
+                 (SELECT jsonb_object_agg(source_version, n)
+                  FROM (
+                    SELECT source_version, COUNT(*)::int AS n FROM hits
+                    GROUP BY source_version
+                  ) s),
                  '{}'::jsonb
-               ) AS by_source_version
-             FROM (
-               SELECT source_version, COUNT(*)::int AS n, SUM(area_in_meters) AS area_in_meters
-               FROM hits
-               GROUP BY source_version
-             ) s, search_geog`,
+               ) AS by_source_version,
+               COALESCE(
+                 (SELECT jsonb_object_agg(source_version, n)
+                  FROM (
+                    SELECT source_version, COUNT(*)::int AS n FROM deduped
+                    GROUP BY source_version
+                  ) s),
+                 '{}'::jsonb
+               ) AS by_source_version_deduped
+             FROM search_geog`,
             [v.longitude, v.latitude]
         ));
     }
@@ -1116,6 +1290,7 @@ async function runOpenBuildingsCheck(client, verificationId) {
     const footprintArea = Number(r.total_footprint_area_m2) || 0;
     const polygonArea = Number(r.polygon_area_m2) || null;
     const bySourceVersion = r.by_source_version || {};
+    const bySourceVersionDeduped = r.by_source_version_deduped || {};
     const coverageRatio = polygonArea && polygonArea > 0 ? footprintArea / polygonArea : null;
     const propertyType = (v.property_type || '').toLowerCase();
     const isLand = ['land', 'plots'].includes(propertyType);
@@ -2059,6 +2234,8 @@ const RISK_CLUSTERS = {
     ],
     location: [
         'geo.centroid_drift',
+        'geo.city_pin_mismatch',
+        'geo.area_pin_mismatch',
         'media.gps_mismatch',
         'pin.near_duplicate',
     ],
@@ -2066,6 +2243,7 @@ const RISK_CLUSTERS = {
         'media.duplicate_hash',
         'media.synthetic_suspect',
         'capture.anti_spoof_fail',
+        'capture.content_junk',
     ],
     title_documents: [
         'missing_title_file_no',
@@ -2251,7 +2429,7 @@ async function outcomeScoreAdjustment(client, listingId) {
 async function computeTrustScore(client, verificationId) {
     const { rows: vr } = await client.query(
         `SELECT id, listing_id, detected_built_footprint_sqm, imagery_source, model_confidence,
-                title_file_no, title_type, asking_price_ngn
+                title_file_no, title_type, asking_price_ngn, anomaly_checks_at
          FROM listing_verifications WHERE id = $1`,
         [verificationId]
     );
@@ -2267,11 +2445,24 @@ async function computeTrustScore(client, verificationId) {
     let { score, penalties, suppressed, clusters } = scoreFindingClusters(findings);
 
     // 2. Coverage — which automated check families actually ran.
+    const anomalyRan = !!(v.anomaly_checks_at)
+        || findings.some((f) => {
+            const c = String(f.code || '');
+            return c && !c.startsWith('satellite.') && !c.startsWith('footprint.');
+        });
     const coverage = {
-        anomaly: !!(v.title_file_no || v.asking_price_ngn),     // anomaly checks had data to chew on
+        anomaly: anomalyRan,
         geospatial: v.detected_built_footprint_sqm != null || !!v.imagery_source,
         satellite: v.model_confidence != null && Number(v.model_confidence) > 0,
     };
+
+    const openCodes = new Set(
+        findings.filter((f) => f.state === 'open').map((f) => String(f.code || '')),
+    );
+    const captureQaFailed = openCodes.has('capture.content_junk')
+        || openCodes.has('capture.anti_spoof_fail');
+    const cityPinMismatch = openCodes.has('geo.city_pin_mismatch');
+    const areaPinMismatch = openCodes.has('geo.area_pin_mismatch');
 
     // 3. Outcome-label adjustment (Track C) — after findings, before coverage caps.
     const outcomeAdj = await outcomeScoreAdjustment(client, v.listing_id);
@@ -2286,11 +2477,21 @@ async function computeTrustScore(client, verificationId) {
         });
     }
 
-    // 4. Provisional cap — never vouch beyond what we measured.
+    // 4. Honesty caps — never vouch "Looks solid / 100" on incomplete or failed gates.
+    // Area mismatch is soft: cap below "Looks solid", never force low/reject alone.
     const noSpatialCoverage = !coverage.geospatial && !coverage.satellite;
     let capped = false;
     let cap_reason = null;
-    if (noSpatialCoverage) {
+    if (captureQaFailed) {
+        if (score > 25) { score = 25; capped = true; cap_reason = 'capture_content_qa_failed'; }
+    } else if (cityPinMismatch) {
+        if (score > 40) { score = 40; capped = true; cap_reason = 'city_pin_mismatch'; }
+    } else if (areaPinMismatch) {
+        if (score > 72) { score = 72; capped = true; cap_reason = 'area_pin_mismatch'; }
+    } else if (!coverage.anomaly) {
+        // Anomaly family (title / pin / capture QA / city) never ran — provisional.
+        if (score > 55) { score = 55; capped = true; cap_reason = 'anomaly_checks_not_run'; }
+    } else if (noSpatialCoverage) {
         cap_reason = 'no_geospatial_or_satellite_check';
         if (score > 75) { score = 75; capped = true; }
     } else if (!coverage.geospatial || !coverage.satellite) {
@@ -2304,10 +2505,12 @@ async function computeTrustScore(client, verificationId) {
 
     score = Math.max(0, Math.min(100, Math.round(score)));
 
-    // Band follows coverage, not whether the numeric cap happened to bite. A
-    // listing scoring 65 with no spatial check is not 'medium' — nothing was measured.
+    // Band follows coverage + honesty gates, not raw arithmetic alone.
+    // Area mismatch → medium at best (withhold Looks solid / verified badge).
     let band;
-    if (noSpatialCoverage) band = 'provisional';
+    if (captureQaFailed || cityPinMismatch) band = 'low';
+    else if (!coverage.anomaly || noSpatialCoverage) band = 'provisional';
+    else if (areaPinMismatch) band = score >= 55 ? 'medium' : 'low';
     else if (score >= 80) band = 'high';
     else if (score >= 55) band = 'medium';
     else band = 'low';
@@ -2323,6 +2526,12 @@ async function computeTrustScore(client, verificationId) {
         capped,
         cap_reason,
         outcome_adjustment: outcomeAdj,
+        honesty_gates: {
+            capture_qa_failed: captureQaFailed,
+            city_pin_mismatch: cityPinMismatch,
+            area_pin_mismatch: areaPinMismatch,
+            anomaly_ran: coverage.anomaly,
+        },
         finding_counts: {
             open_block: findings.filter((f) => f.state === 'open' && f.severity === 'block').length,
             open_flag: findings.filter((f) => f.state === 'open' && f.severity === 'flag').length,
@@ -2359,10 +2568,13 @@ module.exports = {
     ensureVerificationRow,
     computeTrustScore,
     scoreFindingClusters,
+    syncOpenFindings,
+    mapFootprintSourceVersion,
     RISK_CLUSTERS,
     CLUSTER_BY_CODE,
     UNSCORED_CLUSTERS,
     checkPriceReasonableness,
     checkNearDuplicatePin,
+    checkLocationConsistency,
     isPriceFindingCode,
 };

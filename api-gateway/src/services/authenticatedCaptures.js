@@ -20,8 +20,14 @@ const {
     buildCaptureReminderMessage,
     buildMissingInfoMessage,
 } = require('./sellerWhatsAppCopy');
+const {
+    classifyCaptureShot,
+    shotContentQaOk,
+    summarizeSessionContentQa,
+} = require('./captureVisionGate');
 
 const CHALLENGE_TTL_MS = Math.max(60_000, Number(process.env.CAPTURE_CHALLENGE_TTL_MS) || 15 * 60_000);
+const CAPTURE_CONTENT_QA_ENABLED = String(process.env.CAPTURE_CONTENT_QA || '1') !== '0';
 
 const GCS_BUCKET = process.env.GCS_BUCKET || 'propabridge-listings-us';
 const MAX_EVIDENCE_DATA_URL_BYTES = 3_500_000;
@@ -437,6 +443,43 @@ async function addShot(
         console.warn('[authenticatedCaptures] provenance analyze skipped:', e.message);
     }
 
+    // Vision content gate — reject laptop screens / selfies / documents as
+    // property evidence. Fail closed when Gemini marks junk; skip only if
+    // the model/key is unavailable (available=false).
+    let contentQa = null;
+    if (CAPTURE_CONTENT_QA_ENABLED) {
+        try {
+            contentQa = await classifyCaptureShot({
+                buffer,
+                mimeType: contentType,
+                expectedKind: kind,
+            });
+        } catch (e) {
+            console.warn('[authenticatedCaptures] content QA skipped:', e.message);
+            contentQa = {
+                ok: true,
+                available: false,
+                category: 'unknown',
+                junk: false,
+                reason: e.message,
+            };
+        }
+    }
+
+    if (contentQa && contentQa.available !== false && contentQa.junk) {
+        throw Object.assign(
+            new Error(
+                `Capture rejected: photo looks like ${contentQa.category || 'junk'} `
+                + `(expected ${kind}). ${contentQa.reason || 'Retake a real property photo.'}`,
+            ),
+            {
+                status: 422,
+                code: 'capture_content_junk',
+                contentQa,
+            },
+        );
+    }
+
     let url;
     try {
         url = await uploadEvidenceBuffer(
@@ -484,12 +527,16 @@ async function addShot(
         exifGps: provenance.exif?.gpsLatitude != null
             ? { lat: provenance.exif.gpsLatitude, lng: provenance.exif.gpsLongitude }
             : null,
+        contentQa: contentQa || null,
         antiSpoof: {
-            pictureOfPicture: !!pictureOfPicture,
+            pictureOfPicture: !!pictureOfPicture
+                || !!(contentQa && contentQa.available !== false && contentQa.category === 'screen'),
             geofenceOk,
             livenessOk: true,
             nonceOk: true,
             duplicateHits: (provenance.duplicates || []).length,
+            contentQaOk: contentQa ? shotContentQaOk({ contentQa }) : true,
+            contentQa: contentQa || null,
         },
     };
 
@@ -502,7 +549,8 @@ async function addShot(
                 isRealEvidenceUrl(s.url) &&
                 s.antiSpoof?.geofenceOk !== false &&
                 !s.antiSpoof?.pictureOfPicture &&
-                s.antiSpoof?.livenessOk === true,
+                s.antiSpoof?.livenessOk === true &&
+                shotContentQaOk(s),
         );
     const complete = allKinds && allHonest;
     const nextStatus = complete ? 'complete' : 'in_progress';
@@ -539,13 +587,168 @@ async function addShot(
         );
     }
 
+    // Persist capture QA findings so trust score / WhatsApp soft-notify can act.
+    try {
+        await syncCaptureQaFindings(updated);
+    } catch (qaSyncErr) {
+        console.warn('[authenticatedCaptures] syncCaptureQaFindings failed:', qaSyncErr.message);
+    }
+
     return {
         session: updated,
         geofenceOk,
-        antiSpoofOk: geofenceOk && !pictureOfPicture,
+        antiSpoofOk: geofenceOk && !pictureOfPicture && shotContentQaOk(shot),
+        contentQa,
         complete,
         remaining,
     };
+}
+
+/**
+ * Write / clear capture.content_junk findings for the listing's verification row.
+ * Also used by anomaly recheck after classifying historical shots.
+ */
+async function syncCaptureQaFindings(session) {
+    if (!session?.listingId) return { synced: false };
+    const summary = summarizeSessionContentQa(session);
+    const verification = require('./verification');
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        const verificationId = await verification.ensureVerificationRow(client, session.listingId);
+        if (!verificationId) {
+            await client.query('ROLLBACK');
+            return { synced: false, reason: 'no_verification' };
+        }
+        const findings = [];
+        if (!summary.pass && summary.junk_count > 0) {
+            const sample = summary.junk
+                .slice(0, 3)
+                .map((j) => `${j.kind}=${j.category}`)
+                .join(', ');
+            findings.push({
+                section: 7,
+                code: 'capture.content_junk',
+                severity: 'block',
+                message:
+                    `${summary.junk_count} live-capture shot(s) are not property photos `
+                    + `(screen/selfie/document/irrelevant). Retake real exterior/interior shots. `
+                    + `Examples: ${sample}`,
+                payload: summary,
+            });
+            findings.push({
+                section: 7,
+                code: 'capture.anti_spoof_fail',
+                severity: 'block',
+                message: 'Authenticated capture failed content anti-spoof / vision QA.',
+                payload: summary,
+            });
+        }
+        await verification.syncOpenFindings(
+            client,
+            verificationId,
+            findings,
+            (code) => code === 'capture.content_junk' || code === 'capture.anti_spoof_fail',
+        );
+        try {
+            await verification.computeTrustScore(client, verificationId);
+        } catch { /* non-fatal */ }
+        await client.query('COMMIT');
+
+        // Soft WhatsApp needs-info when junk detected (never blocks capture API).
+        if (!summary.pass && summary.junk_count > 0) {
+            try {
+                const ops = require('./intakeSellerOps');
+                await ops.maybeAutoNotifyVerificationProblems({
+                    listingId: session.listingId,
+                    verificationId,
+                    trigger: 'capture_content_qa',
+                });
+            } catch (waErr) {
+                console.warn('[authenticatedCaptures] auto WA after junk soft-fail:', waErr.message);
+            }
+        }
+        return { synced: true, summary, verificationId };
+    } catch (e) {
+        try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+        throw e;
+    } finally {
+        client.release();
+    }
+}
+
+/**
+ * Retroactively classify shots that lack contentQa (founder junk already marked done).
+ * Updates session JSON and optionally syncs findings.
+ */
+async function ensureCaptureContentQa(session, { force = false, syncFindings = true } = {}) {
+    if (!session) return null;
+    const { classifyCaptureShotFromUrl } = require('./captureVisionGate');
+    const required = new Set(session.requiredShots || []);
+    let changed = false;
+    const nextShots = [];
+    for (const shot of session.shots || []) {
+        const copy = { ...shot, antiSpoof: { ...(shot.antiSpoof || {}) } };
+        const hasQa = copy.contentQa || copy.antiSpoof?.contentQa;
+        const needs = required.has(copy.kind)
+            && isRealEvidenceUrl(copy.url)
+            && (force || !hasQa);
+        if (needs) {
+            try {
+                const qa = await classifyCaptureShotFromUrl(copy.url, copy.kind);
+                copy.contentQa = qa;
+                copy.antiSpoof.contentQa = qa;
+                copy.antiSpoof.contentQaOk = shotContentQaOk(copy);
+                if (qa.available !== false && qa.category === 'screen') {
+                    copy.antiSpoof.pictureOfPicture = true;
+                }
+                changed = true;
+            } catch (e) {
+                console.warn('[authenticatedCaptures] retro content QA failed:', e.message);
+            }
+        }
+        nextShots.push(copy);
+    }
+
+    let updated = { ...session, shots: nextShots };
+    if (changed && session.token) {
+        const summary = summarizeSessionContentQa(updated);
+        const allKinds = (session.requiredShots || []).every((k) =>
+            nextShots.some((s) => s.kind === k),
+        );
+        const allHonest = nextShots
+            .filter((s) => required.has(s.kind))
+            .every(
+                (s) =>
+                    isRealEvidenceUrl(s.url) &&
+                    s.antiSpoof?.geofenceOk !== false &&
+                    !s.antiSpoof?.pictureOfPicture &&
+                    s.antiSpoof?.livenessOk === true &&
+                    shotContentQaOk(s),
+            );
+        // Demote falsely "complete" sessions when junk is discovered.
+        const nextStatus = allKinds && allHonest
+            ? 'complete'
+            : (session.status === 'complete' && !summary.pass ? 'in_progress' : session.status);
+        const { rows } = await pool.query(
+            `UPDATE authenticated_captures
+             SET shots = $2::jsonb,
+                 status = $3::text,
+                 completed_at = CASE WHEN $3::text = 'complete' THEN COALESCE(completed_at, NOW()) ELSE NULL END,
+                 updated_at = NOW()
+             WHERE token = $1::text
+             RETURNING *`,
+            [session.token, JSON.stringify(nextShots), nextStatus],
+        );
+        updated = mapCapture(rows[0]);
+    }
+
+    if (syncFindings) {
+        await syncCaptureQaFindings(updated).catch((e) => {
+            console.warn('[authenticatedCaptures] ensureCaptureContentQa sync failed:', e.message);
+        });
+    }
+    return updated;
 }
 
 /**
@@ -1127,6 +1330,8 @@ module.exports = {
     issueChallenge,
     summarizeCapture,
     syncCaptureEvidenceToProperty,
+    syncCaptureQaFindings,
+    ensureCaptureContentQa,
     confirmCaptureGallery,
     captureGalleryBadge,
     summarizeCapturesForListingIds,

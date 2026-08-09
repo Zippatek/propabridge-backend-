@@ -1362,7 +1362,7 @@ async function runCaptureNudges({ olderThanHours = 48, limit = 30, publicBaseUrl
 }
 
 const PHOTO_LOC_RE =
-    /photo|image|picture|location|gps|pin|map|capture|geofenc|exterior|interior|shot/i;
+    /photo|image|picture|location|gps|pin|map|capture|geofenc|exterior|interior|shot|selfie|screen|laptop|junk|retake|content.?qa|area.?pin|city.?pin/i;
 const NO_RELIST_RE = /fraud|scam|fake|stolen|blacklist|\bban\b/i;
 const AUTO_NOTIFY_COOLDOWN_HOURS = Math.max(
     1,

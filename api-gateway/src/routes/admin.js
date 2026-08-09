@@ -1314,7 +1314,9 @@ router.post('/verifications/:listingId/geo-checks', verifyAdminRole, async (req,
             }
         }
 
-        // Always attach live geometries for the map (cheap).
+        // Always attach live geometries for the map (cheap PostGIS + optional live OSM).
+        // Root cause of "only Google Buildings": features lacked properties.source so the
+        // Queue map styled every polygon orange; OSM/both legend never got tags.
         if (includeGeometries && footprintResult && footprintResult.status !== 'dataset_not_loaded') {
             try {
                 const poly = cache.polygon_geojson;
@@ -1328,8 +1330,6 @@ router.post('/verifications/:listingId/geo-checks', verifyAdminRole, async (req,
                           SELECT ST_GeogFromText('SRID=4326;' || ST_AsText(ST_GeomFromGeoJSON($1::text))) AS geog
                         )
                         SELECT
-                          COUNT(*)::int AS buildings_inside_count,
-                          COALESCE(SUM(bf.area_in_meters), 0)::numeric AS total_footprint_area_m2,
                           ST_Area((SELECT geog FROM search_geog))::numeric AS polygon_area_m2,
                           json_agg(
                             json_build_object(
@@ -1337,25 +1337,24 @@ router.post('/verifications/:listingId/geo-checks', verifyAdminRole, async (req,
                               'geometry', ST_AsGeoJSON(bf.geom::geometry)::json,
                               'properties', json_build_object(
                                 'confidence', bf.confidence,
-                                'area_in_meters', bf.area_in_meters
+                                'area_in_meters', bf.area_in_meters,
+                                'source_version', bf.source_version
                               )
                             ) ORDER BY bf.confidence DESC
                           ) FILTER (WHERE bf.id IS NOT NULL) AS building_features
                         FROM (
-                          SELECT bf.id, bf.geom, bf.confidence, bf.area_in_meters
+                          SELECT bf.id, bf.geom, bf.confidence, bf.area_in_meters, bf.source_version
                           FROM building_footprints_abuja bf, search_geog
                           WHERE ST_Intersects(bf.geom, search_geog.geog) AND bf.confidence >= 0.7
-                          LIMIT 200
+                          LIMIT 400
                         ) bf, search_geog`;
                     params = [poly];
                 } else if (lat != null && lng != null) {
                     spatialSql = `
                         WITH search_geog AS (
-                          SELECT ST_Buffer(ST_GeogFromText('SRID=4326;POINT(' || $1 || ' ' || $2 || ')'), 25) AS geog
+                          SELECT ST_Buffer(ST_GeogFromText('SRID=4326;POINT(' || $1 || ' ' || $2 || ')'), 40) AS geog
                         )
                         SELECT
-                          COUNT(*)::int AS buildings_inside_count,
-                          COALESCE(SUM(bf.area_in_meters), 0)::numeric AS total_footprint_area_m2,
                           ST_Area((SELECT geog FROM search_geog))::numeric AS polygon_area_m2,
                           json_agg(
                             json_build_object(
@@ -1363,23 +1362,84 @@ router.post('/verifications/:listingId/geo-checks', verifyAdminRole, async (req,
                               'geometry', ST_AsGeoJSON(bf.geom::geometry)::json,
                               'properties', json_build_object(
                                 'confidence', bf.confidence,
-                                'area_in_meters', bf.area_in_meters
+                                'area_in_meters', bf.area_in_meters,
+                                'source_version', bf.source_version
                               )
                             ) ORDER BY bf.confidence DESC
                           ) FILTER (WHERE bf.id IS NOT NULL) AS building_features
                         FROM (
-                          SELECT bf.id, bf.geom, bf.confidence, bf.area_in_meters
+                          SELECT bf.id, bf.geom, bf.confidence, bf.area_in_meters, bf.source_version
                           FROM building_footprints_abuja bf, search_geog
                           WHERE ST_Intersects(bf.geom, search_geog.geog) AND bf.confidence >= 0.7
-                          LIMIT 200
+                          LIMIT 400
                         ) bf, search_geog`;
                     params = [lng, lat];
                 }
                 if (spatialSql) {
                     const { rows: geoRows } = await pool.query(spatialSql, params);
                     const g = geoRows[0] || {};
-                    const buildingsInside = Number(g.buildings_inside_count) || footprintResult.buildings_inside_count || 0;
-                    const footprintArea = Number(g.total_footprint_area_m2) || footprintResult.total_footprint_area_m2 || 0;
+                    const rawFeatures = (g.building_features || []).map((f) => {
+                        const sv = f?.properties?.source_version;
+                        const source = verification.mapFootprintSourceVersion(sv);
+                        return {
+                            ...f,
+                            properties: {
+                                ...(f.properties || {}),
+                                source,
+                                source_version: sv || null,
+                            },
+                            source,
+                            source_version: sv || null,
+                            confidence: f?.properties?.confidence,
+                            geom: f.geometry,
+                        };
+                    });
+
+                    // Split PostGIS rows: Google OB as primary; OSM/MS as extras for merge.
+                    const primary = rawFeatures.filter((f) => f.properties.source === 'open_buildings');
+                    const storedExtras = rawFeatures
+                        .filter((f) => f.properties.source !== 'open_buildings')
+                        .map((f) => ({
+                            type: 'Feature',
+                            geometry: f.geometry,
+                            properties: { ...f.properties },
+                        }));
+
+                    let liveOsm = [];
+                    if (lat != null && lng != null) {
+                        try {
+                            liveOsm = await fetchOsmBuildings(lat, lng, 80);
+                        } catch (osmErr) {
+                            console.warn('[geo-checks] live OSM skipped:', osmErr.message);
+                        }
+                    }
+
+                    const mergePrimary = primary.length
+                        ? primary
+                        : rawFeatures.map((f) => ({
+                            ...f,
+                            source: f.properties?.source || 'open_buildings',
+                        }));
+                    const { merged, stats: mergeStats } = mergeFootprints(
+                        mergePrimary,
+                        [...storedExtras, ...(liveOsm || [])],
+                    );
+                    // If DB had only OSM rows and no OB primary, still show them.
+                    const features = (merged && merged.length)
+                        ? merged
+                        : rawFeatures.map((f) => ({
+                            type: 'Feature',
+                            geometry: f.geometry,
+                            properties: f.properties,
+                        }));
+
+                    const buildingsInside = features.length
+                        || Number(footprintResult.buildings_inside_count)
+                        || 0;
+                    const footprintArea = features.reduce(
+                        (sum, f) => sum + (Number(f.properties?.area_in_meters) || 0),
+                        0,
+                    ) || Number(footprintResult.total_footprint_area_m2) || 0;
                     const polygonArea = g.polygon_area_m2 != null
                         ? Number(g.polygon_area_m2)
                         : (footprintResult.polygon_area_m2 ?? null);
@@ -1406,15 +1466,16 @@ router.post('/verifications/:listingId/geo-checks', verifyAdminRole, async (req,
                         ...footprintResult,
                         available: true,
                         buildings_inside_count: buildingsInside,
-                        total_footprint_area_m2: Number(footprintArea.toFixed(2)),
+                        total_footprint_area_m2: Number(Number(footprintArea).toFixed(2)),
                         polygon_area_m2: polygonArea != null ? Number(Number(polygonArea).toFixed(2)) : null,
                         coverage_ratio: coverageRatio != null ? Number(coverageRatio.toFixed(4)) : null,
                         findings: footprintResult.findings?.length ? footprintResult.findings : findings,
                         listing_polygon: poly ? (typeof poly === 'string' ? JSON.parse(poly) : poly) : null,
                         building_footprints: {
                             type: 'FeatureCollection',
-                            features: g.building_features || [],
+                            features,
                         },
+                        source_stats: mergeStats || null,
                     };
                 }
             } catch (e) {
@@ -1506,6 +1567,26 @@ router.post('/verifications/:listingId/geo-checks', verifyAdminRole, async (req,
                     },
                 };
             }
+        }
+
+        // Anomaly + location ladder + capture content QA BEFORE trust.
+        // Without this, geo-only coverage stamped trust 100 / Looks solid on junk.
+        try {
+            const anomalyClient = await pool.connect();
+            try {
+                await anomalyClient.query('BEGIN');
+                await withSavepoint(anomalyClient, 'sp_geo_checks_anomaly', () =>
+                    verification.runAnomalyChecks(anomalyClient, verificationId)
+                );
+                await anomalyClient.query('COMMIT');
+            } catch (e) {
+                try { await anomalyClient.query('ROLLBACK'); } catch { /* ignore */ }
+                console.warn('[geo-checks] anomaly checks failed (non-fatal):', e.message);
+            } finally {
+                anomalyClient.release();
+            }
+        } catch (e) {
+            console.warn('[geo-checks] anomaly connect failed (non-fatal):', e.message);
         }
 
         let trust = null;
