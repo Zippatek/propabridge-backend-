@@ -27,7 +27,8 @@ function errStatus(err, fallback = 500) {
 
 adminRouter.post('/', verifyAdminRole, async (req, res) => {
     try {
-        const { listingId, radiusM, lat, lng, forceNew, requiredShots, createdBy } = req.body || {};
+        const { listingId, radiusM, lat, lng, forceNew, requiredShots, propertyType, property_type, createdBy } =
+            req.body || {};
         const geofence =
             lat != null && lng != null
                 ? { lat, lng, radiusM: radiusM ?? 200 }
@@ -35,6 +36,7 @@ adminRouter.post('/', verifyAdminRole, async (req, res) => {
         const result = await captures.createSession({
             listingId,
             requiredShots,
+            propertyType: propertyType || property_type || null,
             geofence,
             createdBy: createdBy || 'verification-os',
             forceNew: !!forceNew,

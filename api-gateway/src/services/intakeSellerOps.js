@@ -568,6 +568,7 @@ async function requestCapture({
 
     const created = await captures.createSession({
         listingId,
+        propertyType: pending.property_type || null,
         geofence,
         createdBy: 'intake-request-capture',
         forceNew: !!forceNew,
@@ -1549,6 +1550,7 @@ async function notifyListingDecisionWhatsApp({
         try {
             const created = await captures.createSession({
                 listingId: String(p.id),
+                propertyType: p.property_type || null,
                 createdBy: src === 'ai_auto' ? 'vos-ai-needs-info-notify' : 'vos-needs-info-notify',
                 forceNew: false,
             });

@@ -8,19 +8,41 @@
 const https = require('https');
 const http = require('http');
 
+/** Building / street exteriors (residential + commercial + shared street keys). */
 const EXTERIOR_KINDS = new Set([
     'exterior_front',
     'exterior_gate',
+    'exterior_frontage',
+    'entrance_signage',
     'street_left',
     'street_right',
+    'street_context',
+    'rear_access',
 ]);
 
+/** Built-space interiors (residential rooms + commercial floor plates). */
 const INTERIOR_KINDS = new Set([
     'interior_living',
     'kitchen',
     'bedroom_1',
     'bedroom_2',
     'bathroom',
+    'interior_floor',
+    'interior_depth',
+]);
+
+/**
+ * Land / plot evidence — vacant lots, beacons, corners, access roads.
+ * Expected scene is property_exterior (real outdoor site), not interiors.
+ */
+const LAND_SITE_KINDS = new Set([
+    'site_overview',
+    'boundary_corner_1',
+    'boundary_corner_2',
+    'boundary_corner_3',
+    'boundary_corner_4',
+    'road_access',
+    'site_marker',
 ]);
 
 const JUNK_CATEGORIES = new Set([
@@ -32,7 +54,7 @@ const JUNK_CATEGORIES = new Set([
 ]);
 
 function expectedScene(kind) {
-    if (EXTERIOR_KINDS.has(kind)) return 'property_exterior';
+    if (EXTERIOR_KINDS.has(kind) || LAND_SITE_KINDS.has(kind)) return 'property_exterior';
     if (INTERIOR_KINDS.has(kind)) return 'property_interior';
     return 'property_any';
 }
@@ -143,12 +165,15 @@ Classify the IMAGE CONTENT (not GPS). Return ONLY valid JSON:
 
 Rules:
 - screen = photo of a laptop/phone/TV/monitor showing UI, code, chat, map, or another photo (picture-of-picture).
-- selfie = face-forward person photo that is not documenting a room/building.
+- selfie = face-forward person photo that is not documenting a room/building/site.
 - document = paper/ID/title/screenshot of text forms.
 - other_person = people posed without clear property context.
-- irrelevant = anything that is not a real property exterior/interior/street view.
-- property_exterior / property_interior = real building, gate, street, room, kitchen, bathroom, etc.
-- expected_match=true only if category matches the expected scene type (exterior kinds need property_exterior; interior kinds need property_interior). Street shots of a real street/building count as property_exterior.
+- irrelevant = anything that is not a real property exterior/interior/street/land site.
+- property_exterior = real building, gate, street, shop frontage, land plot, boundary corner, beacon/marker, access road, vacant lot overview.
+- property_interior = real room, kitchen, bathroom, bedroom, shop/office floor plate, commercial interior depth.
+- Land/plot shots (site overview, corners, road access, markers) are VALID as property_exterior even with no building or kitchen.
+- Commercial floor / depth shots are VALID as property_interior — do NOT fail for missing kitchen/bedroom/bathroom.
+- expected_match=true only if category matches the expected scene type (exterior/land kinds need property_exterior; interior kinds need property_interior). Street shots of a real street/building count as property_exterior.
 - Be strict: laptop screens and selfies are NEVER property evidence.`;
 
     try {
@@ -257,6 +282,7 @@ function summarizeSessionContentQa(session) {
 module.exports = {
     EXTERIOR_KINDS,
     INTERIOR_KINDS,
+    LAND_SITE_KINDS,
     JUNK_CATEGORIES,
     expectedScene,
     classifyCaptureShot,

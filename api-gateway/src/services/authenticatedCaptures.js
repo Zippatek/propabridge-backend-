@@ -10,6 +10,7 @@ const { pool } = require('../config/database');
 const { formatNigerianPhone } = require('./twilio');
 const { resolvePublicBase } = require('./fieldJobs');
 const { stampPropertyPin } = require('./pinProvenance');
+const { normalizePropertyType } = require('../utils/normalizePropertyType');
 const {
     analyzeImageBuffer,
     upsertMediaHash,
@@ -32,7 +33,8 @@ const CAPTURE_CONTENT_QA_ENABLED = String(process.env.CAPTURE_CONTENT_QA || '1')
 const GCS_BUCKET = process.env.GCS_BUCKET || 'propabridge-listings-us';
 const MAX_EVIDENCE_DATA_URL_BYTES = 3_500_000;
 
-const DEFAULT_SHOTS = [
+/** Residential (apartment, duplex, bungalow, villa, penthouse, house, …). */
+const RESIDENTIAL_SHOTS = [
     'exterior_front',
     'exterior_gate',
     'street_left',
@@ -42,6 +44,57 @@ const DEFAULT_SHOTS = [
     'bedroom_1',
     'bathroom',
 ];
+
+/** Land / plots — boundaries & access only; no interiors. */
+const LAND_SHOTS = [
+    'site_overview',
+    'boundary_corner_1',
+    'boundary_corner_2',
+    'boundary_corner_3',
+    'road_access',
+    'site_marker',
+    'street_context',
+];
+
+/** Commercial / shop / office — frontage + floor, not bedrooms/baths. */
+const COMMERCIAL_SHOTS = [
+    'exterior_frontage',
+    'entrance_signage',
+    'street_left',
+    'street_right',
+    'interior_floor',
+    'interior_depth',
+    'rear_access',
+];
+
+/** @deprecated Prefer shotsForPropertyType — kept as residential default. */
+const DEFAULT_SHOTS = RESIDENTIAL_SHOTS;
+
+/**
+ * Required live-capture checklist by canonical property type.
+ * @param {unknown} type
+ * @returns {string[]}
+ */
+function shotsForPropertyType(type) {
+    const t = normalizePropertyType(type);
+    if (t === 'land') return [...LAND_SHOTS];
+    if (t === 'commercial') return [...COMMERCIAL_SHOTS];
+    return [...RESIDENTIAL_SHOTS];
+}
+
+async function lookupListingPropertyType(listingId) {
+    const id = String(listingId || '').trim();
+    if (!id) return null;
+    try {
+        const { rows } = await pool.query(
+            `SELECT property_type FROM properties WHERE id::text = $1 LIMIT 1`,
+            [id],
+        );
+        return rows[0]?.property_type || null;
+    } catch {
+        return null;
+    }
+}
 
 let _gcsClient = null;
 function getGcsBucket() {
@@ -225,6 +278,7 @@ async function listForListing(listingId) {
 async function createSession({
     listingId,
     requiredShots,
+    propertyType,
     geofence,
     createdBy,
     forceNew = false,
@@ -248,9 +302,13 @@ async function createSession({
     );
 
     const token = newCaptureToken();
-    const shots = Array.isArray(requiredShots) && requiredShots.length
-        ? requiredShots
-        : DEFAULT_SHOTS;
+    let shots;
+    if (Array.isArray(requiredShots) && requiredShots.length) {
+        shots = requiredShots;
+    } else {
+        const pt = propertyType || (await lookupListingPropertyType(id));
+        shots = shotsForPropertyType(pt);
+    }
     const geo =
         geofence &&
         Number.isFinite(Number(geofence.lat)) &&
@@ -1324,6 +1382,10 @@ async function listNudgeCandidates({ olderThanHours = 48, limit = 40 } = {}) {
 
 module.exports = {
     DEFAULT_SHOTS,
+    RESIDENTIAL_SHOTS,
+    LAND_SHOTS,
+    COMMERCIAL_SHOTS,
+    shotsForPropertyType,
     isRealEvidenceUrl,
     getByToken,
     getActiveForListing,
