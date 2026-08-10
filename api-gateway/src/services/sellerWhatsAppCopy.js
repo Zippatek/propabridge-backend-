@@ -64,7 +64,7 @@ function buildNeedsInfoDecisionMessage({
     let action = String(nextAction || '').trim();
     if (!action) {
         action = captureUrl
-            ? 'Open your capture link at the property and resend what’s missing.'
+            ? 'Open your link and send only what’s missing.'
             : 'Reply on WhatsApp with the missing detail, or update the listing and tell us when done.';
     }
     const lines = [

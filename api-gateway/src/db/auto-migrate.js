@@ -1096,7 +1096,9 @@ async function ensureAuthenticatedCapturesInfra() {
             ALTER TABLE authenticated_captures
                 ADD COLUMN IF NOT EXISTS invite_sent_at TIMESTAMPTZ,
                 ADD COLUMN IF NOT EXISTS nudge_sent_at TIMESTAMPTZ,
-                ADD COLUMN IF NOT EXISTS seller_phone VARCHAR;
+                ADD COLUMN IF NOT EXISTS seller_phone VARCHAR,
+                ADD COLUMN IF NOT EXISTS requested_items JSONB,
+                ADD COLUMN IF NOT EXISTS collected_fields JSONB NOT NULL DEFAULT '{}'::jsonb;
         `);
         await client.query(`
             CREATE INDEX IF NOT EXISTS idx_auth_captures_nudge

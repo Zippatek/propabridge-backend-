@@ -128,6 +128,8 @@ function mapCapture(row) {
     const requiredShots = parseJson(row.required_shots, []);
     const shots = parseJson(row.shots, []);
     const geofence = parseJson(row.geofence, null);
+    const requestedItems = parseJson(row.requested_items, null);
+    const collectedFields = parseJson(row.collected_fields, {}) || {};
     return {
         id: row.id,
         token: row.token,
@@ -135,6 +137,10 @@ function mapCapture(row) {
         status: row.status,
         requiredShots: Array.isArray(requiredShots) ? requiredShots : [],
         shots: Array.isArray(shots) ? shots : [],
+        requestedItems:
+            requestedItems && typeof requestedItems === 'object' ? requestedItems : null,
+        collectedFields:
+            collectedFields && typeof collectedFields === 'object' ? collectedFields : {},
         geofence:
             geofence && typeof geofence === 'object'
                 ? {
@@ -151,6 +157,41 @@ function mapCapture(row) {
         nudgeSentAt: row.nudge_sent_at ? new Date(row.nudge_sent_at).toISOString() : null,
         sellerPhone: row.seller_phone || null,
     };
+}
+
+function requestedFields(session) {
+    const fields = session?.requestedItems?.fields;
+    return Array.isArray(fields) ? fields : [];
+}
+
+function fieldsComplete(session, collected) {
+    const need = requestedFields(session);
+    if (!need.length) return true;
+    const got = collected || session?.collectedFields || {};
+    return need.every((f) => String(got[f.key] || '').trim().length > 0);
+}
+
+function shotsComplete(session, shots) {
+    const required = session?.requiredShots || [];
+    const list = shots || session?.shots || [];
+    if (!required.length) return true;
+    const allKinds = required.every((k) => list.some((s) => s.kind === k));
+    const allHonest = list
+        .filter((s) => required.includes(s.kind))
+        .every(
+            (s) =>
+                isRealEvidenceUrl(s.url) &&
+                s.antiSpoof?.geofenceOk !== false &&
+                !s.antiSpoof?.pictureOfPicture &&
+                s.antiSpoof?.livenessOk === true &&
+                shotContentQaOk(s),
+        );
+    return allKinds && allHonest;
+}
+
+function sessionIsSupplement(session) {
+    return session?.requestedItems?.purpose === 'needs_info'
+        || session?.requestedItems?.awardL2 === false;
 }
 
 function mapCert(row) {
@@ -281,6 +322,7 @@ async function createSession({
     geofence,
     createdBy,
     forceNew = false,
+    requestedItems = null,
 } = {}) {
     const id = String(listingId || '').trim();
     if (!id) throw Object.assign(new Error('listingId required'), { status: 400 });
@@ -301,8 +343,11 @@ async function createSession({
 
     const token = newCaptureToken();
     let shots;
-    if (Array.isArray(requiredShots) && requiredShots.length) {
+    // Explicit array (including []) wins — needs-info may request fields with zero shots.
+    if (Array.isArray(requiredShots)) {
         shots = requiredShots;
+    } else if (requestedItems && Array.isArray(requestedItems.requiredShots)) {
+        shots = requestedItems.requiredShots;
     } else {
         const pt = propertyType || (await lookupListingPropertyType(id));
         shots = shotsForPropertyType(pt);
@@ -318,9 +363,18 @@ async function createSession({
               }
             : null;
 
+    const itemsPayload =
+        requestedItems && typeof requestedItems === 'object'
+            ? {
+                  ...requestedItems,
+                  requiredShots: shots,
+              }
+            : null;
+
     const { rows } = await pool.query(
         `INSERT INTO authenticated_captures (
-            token, listing_id, status, required_shots, shots, geofence, created_by
+            token, listing_id, status, required_shots, shots, geofence, created_by,
+            requested_items, collected_fields
          ) VALUES (
             $1::text,
             $2::text,
@@ -328,7 +382,9 @@ async function createSession({
             $3::jsonb,
             '[]'::jsonb,
             $4::jsonb,
-            $5::text
+            $5::text,
+            $6::jsonb,
+            '{}'::jsonb
          )
          RETURNING *`,
         [
@@ -337,6 +393,7 @@ async function createSession({
             JSON.stringify(shots),
             geo ? JSON.stringify(geo) : null,
             createdBy || null,
+            itemsPayload ? JSON.stringify(itemsPayload) : null,
         ],
     );
     return { session: mapCapture(rows[0]), reused: false };
@@ -462,7 +519,8 @@ async function addShot(
     }
 
     let geofenceOk = true;
-    if (session.geofence) {
+    // Title / C of O document photos are often taken at home — do not geofence-block.
+    if (kind !== 'title_document' && session.geofence) {
         if (lat == null || lng == null) {
             geofenceOk = false;
         } else {
@@ -597,18 +655,9 @@ async function addShot(
     };
 
     const nextShots = [...session.shots.filter((s) => s.kind !== kind), shot];
-    const allKinds = session.requiredShots.every((k) => nextShots.some((s) => s.kind === k));
-    const allHonest = nextShots
-        .filter((s) => session.requiredShots.includes(s.kind))
-        .every(
-            (s) =>
-                isRealEvidenceUrl(s.url) &&
-                s.antiSpoof?.geofenceOk !== false &&
-                !s.antiSpoof?.pictureOfPicture &&
-                s.antiSpoof?.livenessOk === true &&
-                shotContentQaOk(s),
-        );
-    const complete = allKinds && allHonest;
+    const complete =
+        shotsComplete({ ...session, shots: nextShots }, nextShots)
+        && fieldsComplete(session, session.collectedFields);
     const nextStatus = complete ? 'complete' : 'in_progress';
 
     // Use distinct params + explicit casts: reusing $3 for both status assignment
@@ -1378,6 +1427,110 @@ async function listNudgeCandidates({ olderThanHours = 48, limit = 40 } = {}) {
     return rows.map(mapCapture);
 }
 
+/**
+ * Junk / failed shot kinds from the latest complete capture — used to scope needs-info retakes.
+ */
+async function junkShotKindsForListing(listingId) {
+    const id = String(listingId || '').trim();
+    if (!id) return [];
+    try {
+        const { rows } = await pool.query(
+            `SELECT shots FROM authenticated_captures
+             WHERE listing_id = $1 AND status = 'complete'
+             ORDER BY completed_at DESC NULLS LAST, created_at DESC
+             LIMIT 1`,
+            [id],
+        );
+        const shots = parseJson(rows[0]?.shots, []);
+        if (!Array.isArray(shots)) return [];
+        return shots
+            .filter((s) => {
+                const qa = s?.contentQa || s?.antiSpoof?.contentQa;
+                return qa?.junk === true || qa?.ok === false || s?.antiSpoof?.pictureOfPicture;
+            })
+            .map((s) => s.kind)
+            .filter(Boolean);
+    } catch {
+        return [];
+    }
+}
+
+/**
+ * Submit text fields requested on a needs-info / supplement session (e.g. title file #).
+ */
+async function submitCollectedFields(token, fieldsIn = {}) {
+    const session = await getByToken(token);
+    if (!session) throw Object.assign(new Error('Capture session not found'), { status: 404 });
+    if (session.status === 'complete' || session.status === 'expired') {
+        throw Object.assign(new Error('Session closed'), { status: 400 });
+    }
+    const allowed = new Set(requestedFields(session).map((f) => f.key));
+    if (!allowed.size) {
+        throw Object.assign(new Error('No fields requested on this session'), { status: 400 });
+    }
+    const next = { ...(session.collectedFields || {}) };
+    for (const [key, raw] of Object.entries(fieldsIn || {})) {
+        if (!allowed.has(key)) continue;
+        const val = String(raw ?? '').trim();
+        if (val) next[key] = val.slice(0, 120);
+    }
+    if (!Object.keys(next).length) {
+        throw Object.assign(new Error('No valid field values'), { status: 400 });
+    }
+
+    if (next.title_file_number) {
+        await pool
+            .query(
+                `UPDATE properties
+                    SET title_file_no = $2, updated_at = NOW()
+                  WHERE id::text = $1 OR property_id = $1`,
+                [session.listingId, next.title_file_number],
+            )
+            .catch((e) => console.warn('[authenticatedCaptures] title_file_no update skipped:', e.message));
+        await pool
+            .query(
+                `UPDATE listing_verifications
+                    SET title_file_no = $2, updated_at = NOW()
+                  WHERE listing_id::text = $1`,
+                [session.listingId, next.title_file_number],
+            )
+            .catch(() => {});
+    }
+
+    const complete =
+        shotsComplete(session, session.shots) && fieldsComplete(session, next);
+    const nextStatus = complete ? 'complete' : 'in_progress';
+
+    const { rows } = await pool.query(
+        `UPDATE authenticated_captures
+            SET collected_fields = $2::jsonb,
+                status = $3::text,
+                completed_at = CASE
+                    WHEN $4::boolean THEN COALESCE(completed_at, NOW())
+                    ELSE completed_at
+                END,
+                updated_at = NOW()
+          WHERE token = $1::text
+          RETURNING *`,
+        [token, JSON.stringify(next), nextStatus, complete],
+    );
+    const updated = mapCapture(rows[0]);
+    const remainingShots = updated.requiredShots.filter(
+        (k) => !updated.shots.some((s) => s.kind === k),
+    );
+    const remainingFields = requestedFields(updated)
+        .filter((f) => !String(updated.collectedFields?.[f.key] || '').trim())
+        .map((f) => f.key);
+
+    return {
+        session: updated,
+        complete,
+        remaining: remainingShots,
+        remainingFields,
+        awardL2: !sessionIsSupplement(updated),
+    };
+}
+
 module.exports = {
     DEFAULT_SHOTS,
     RESIDENTIAL_SHOTS,
@@ -1391,6 +1544,9 @@ module.exports = {
     listForListing,
     createSession,
     addShot,
+    submitCollectedFields,
+    junkShotKindsForListing,
+    sessionIsSupplement,
     issueChallenge,
     summarizeCapture,
     syncCaptureEvidenceToProperty,

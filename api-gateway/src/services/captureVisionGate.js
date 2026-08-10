@@ -45,6 +45,9 @@ const LAND_SITE_KINDS = new Set([
     'site_marker',
 ]);
 
+/** Needs-info title / C of O photo — document category is allowed. */
+const DOCUMENT_OK_KINDS = new Set(['title_document']);
+
 const JUNK_CATEGORIES = new Set([
     'screen',
     'selfie',
@@ -54,6 +57,7 @@ const JUNK_CATEGORIES = new Set([
 ]);
 
 function expectedScene(kind) {
+    if (DOCUMENT_OK_KINDS.has(kind)) return 'title_document';
     if (EXTERIOR_KINDS.has(kind) || LAND_SITE_KINDS.has(kind)) return 'property_exterior';
     if (INTERIOR_KINDS.has(kind)) return 'property_interior';
     return 'property_any';
@@ -173,8 +177,9 @@ Rules:
 - property_interior = real room, kitchen, bathroom, bedroom, shop/office floor plate, commercial interior depth.
 - Land/plot shots (site overview, corners, road access, markers) are VALID as property_exterior even with no building or kitchen.
 - Commercial floor / depth shots are VALID as property_interior — do NOT fail for missing kitchen/bedroom/bathroom.
-- expected_match=true only if category matches the expected scene type (exterior/land kinds need property_exterior; interior kinds need property_interior). Street shots of a real street/building count as property_exterior.
-- Be strict: laptop screens and selfies are NEVER property evidence.`;
+- If expectedKind is title_document: a clear photo of a title / C of O / paper document is VALID (category may be document). Screenshots of documents on a laptop are still screen = junk.
+- expected_match=true only if category matches the expected scene type (exterior/land kinds need property_exterior; interior kinds need property_interior; title_document accepts document or property_any readable paper). Street shots of a real street/building count as property_exterior.
+- Be strict: laptop screens and selfies are NEVER property evidence (except title_document may be paper under a phone camera).`;
 
     try {
         const result = await model.generateContent([
@@ -189,8 +194,25 @@ Rules:
         const analysis = parseModelJson(result.response.text());
         const category = String(analysis.category || 'irrelevant').toLowerCase().trim();
         const confidence = Math.max(0, Math.min(1, Number(analysis.confidence) || 0));
-        const junk = JUNK_CATEGORIES.has(category);
+        let junk = JUNK_CATEGORIES.has(category);
         let expectedMatch = analysis.expected_match === true;
+        // Title/C of O requests explicitly allow document photos.
+        if (expected === 'title_document') {
+            const docOk = category === 'document' || category === 'property_exterior' || category === 'property_interior';
+            junk = category === 'screen' || category === 'selfie' || category === 'other_person' || category === 'irrelevant';
+            expectedMatch = docOk && !junk;
+            const ok = docOk && !junk;
+            return {
+                ok,
+                available: true,
+                category,
+                expected,
+                expected_match: expectedMatch,
+                confidence,
+                reason: String(analysis.reason || '').slice(0, 240) || (ok ? 'Document looks usable' : 'Need a clear title document photo'),
+                junk: !ok,
+            };
+        }
         if (junk) expectedMatch = false;
         else if (expected === 'property_exterior' && category !== 'property_exterior') expectedMatch = false;
         else if (expected === 'property_interior' && category !== 'property_interior') expectedMatch = false;
@@ -283,6 +305,7 @@ module.exports = {
     EXTERIOR_KINDS,
     INTERIOR_KINDS,
     LAND_SITE_KINDS,
+    DOCUMENT_OK_KINDS,
     JUNK_CATEGORIES,
     expectedScene,
     classifyCaptureShot,

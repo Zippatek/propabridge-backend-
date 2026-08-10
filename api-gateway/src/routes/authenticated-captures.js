@@ -173,6 +173,9 @@ publicRouter.get('/:token', async (req, res) => {
                 console.warn('[captures] challenge issue skipped:', e.message);
             }
         }
+        const requestedItems = session.requestedItems || null;
+        const fields = Array.isArray(requestedItems?.fields) ? requestedItems.fields : [];
+        const collectedFields = session.collectedFields || {};
         res.json({
             token: session.token,
             listingId: session.listingId,
@@ -190,6 +193,15 @@ publicRouter.get('/:token', async (req, res) => {
             remaining: session.requiredShots.filter(
                 (k) => !session.shots.some((s) => s.kind === k),
             ),
+            requestedItems,
+            fields,
+            collectedFields,
+            remainingFields: fields
+                .filter((f) => !String(collectedFields[f.key] || '').trim())
+                .map((f) => f.key),
+            purpose: requestedItems?.purpose || 'capture',
+            awardL2: requestedItems?.awardL2 !== false && requestedItems?.purpose !== 'needs_info',
+            atProperty: requestedItems?.atProperty !== false,
             challenge,
         });
     } catch (err) {
@@ -232,12 +244,35 @@ publicRouter.post('/:token/shots', async (req, res) => {
             geofenceOk: result.geofenceOk,
             complete: result.complete,
             remaining: result.remaining,
+            awardL2: !captures.sessionIsSupplement(result.session),
             challenge: nextChallenge,
             session: {
                 token: result.session.token,
                 listingId: result.session.listingId,
                 status: result.session.status,
                 shotsCount: result.session.shots.length,
+            },
+        });
+    } catch (err) {
+        res.status(errStatus(err)).json({ error: err.message });
+    }
+});
+
+/** Submit text fields for needs-info sessions (title file #, etc.). */
+publicRouter.post('/:token/fields', async (req, res) => {
+    try {
+        const result = await captures.submitCollectedFields(req.params.token, req.body?.fields || req.body || {});
+        res.json({
+            ok: true,
+            complete: result.complete,
+            remaining: result.remaining,
+            remainingFields: result.remainingFields,
+            awardL2: result.awardL2,
+            collectedFields: result.session.collectedFields,
+            session: {
+                token: result.session.token,
+                listingId: result.session.listingId,
+                status: result.session.status,
             },
         });
     } catch (err) {

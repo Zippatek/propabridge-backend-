@@ -1378,6 +1378,11 @@ async function runCaptureNudges({ olderThanHours = 48, limit = 30, publicBaseUrl
     };
 }
 
+const {
+    parseNeedsInfoRequest,
+    requestSuggestsWebForm,
+} = require('./needsInfoRequest');
+
 const PHOTO_LOC_RE =
     /photo|image|picture|location|gps|pin|map|capture|geofenc|exterior|interior|shot|selfie|screen|laptop|junk|retake|content.?qa|area.?pin|city.?pin/i;
 const NO_RELIST_RE = /fraud|scam|fake|stolen|blacklist|\bban\b/i;
@@ -1387,7 +1392,7 @@ const AUTO_NOTIFY_COOLDOWN_HOURS = Math.max(
 );
 
 function reasonSuggestsCapture(reason) {
-    return PHOTO_LOC_RE.test(String(reason || ''));
+    return PHOTO_LOC_RE.test(String(reason || '')) || requestSuggestsWebForm(reason);
 }
 
 function reasonAllowsRelist(reason) {
@@ -1544,16 +1549,21 @@ async function notifyListingDecisionWhatsApp({
     const base = resolvePublicBase(publicBaseUrl);
 
     let captureUrl = null;
+    let needsParsed = null;
     const wantCapture =
         decisionN === 'needs_info' &&
         (includeCaptureLink === true ||
             (includeCaptureLink !== false && reasonSuggestsCapture(why)));
     if (wantCapture) {
         try {
-            // Needs info must never text a spent complete URL (seller sees dead done screen).
+            const junkShotKinds = await captures.junkShotKindsForListing(String(p.id));
+            needsParsed = parseNeedsInfoRequest(why, { junkShotKinds });
+            // Needs info: fresh token + ONLY requested items (not full type checklist).
             const created = await captures.createSession({
                 listingId: String(p.id),
                 propertyType: p.property_type || null,
+                requiredShots: needsParsed.requiredShots,
+                requestedItems: needsParsed,
                 createdBy: src === 'ai_auto' ? 'vos-ai-needs-info-notify' : 'vos-needs-info-notify',
                 forceNew: true,
             });
@@ -1566,11 +1576,19 @@ async function notifyListingDecisionWhatsApp({
     let message;
     try {
         if (decisionN === 'needs_info') {
+            const nextAction = captureUrl
+                ? needsParsed && !needsParsed.atProperty
+                    ? `Open the link and enter what’s missing (${needsParsed.summary}).`
+                    : needsParsed?.summary
+                      ? `Open your link and send only what’s missing (${needsParsed.summary}).`
+                      : 'Open your link and send only what’s missing.'
+                : undefined;
             message = buildNeedsInfoDecisionMessage({
                 listingTitle,
                 location: area,
                 reason: why,
                 captureUrl,
+                nextAction,
             });
         } else {
             message = buildRejectedDecisionMessage({
