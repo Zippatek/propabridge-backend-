@@ -1,0 +1,26 @@
+{
+  "name": "propabridge-backend",
+  "version": "1.0.0",
+  "description": "This monorepo contains the backend services for PropaBridge.",
+  "main": "index.js",
+  "directories": {
+    "doc": "docs"
+  },
+  "scripts": {
+    "start": "npm start --prefix api-gateway",
+    "dev": "npm start --prefix api-gateway",
+    "fraud": "cd fraud-service && source venv/bin/activate && PYTHONPATH=. GOOGLE_APPLICATION_CREDENTIALS=vision-credentials.json.json python app/main.py",
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Zippatek/propabridge-backend.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "bugs": {
+    "url": "https://github.com/Zippatek/propabridge-backend/issues"
+  },
+  "homepage": "https://github.com/Zippatek/propabridge-backend#readme"
+}

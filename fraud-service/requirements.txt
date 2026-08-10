@@ -1,0 +1,8 @@
+fastapi
+uvicorn
+pydantic
+google-cloud-vision
+psycopg2-binary
+requests
+python-dotenv
+slowapi

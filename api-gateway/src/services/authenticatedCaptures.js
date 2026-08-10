@@ -1,0 +1,876 @@
+/**
+ * Durable authenticated capture sessions (L2) + Verification OS certificates.
+ * Evidence lands in GCS under authenticated-captures/ (same bucket as field jobs).
+ */
+
+const crypto = require('crypto');
+const { Storage } = require('@google-cloud/storage');
+const { v4: uuidv4 } = require('uuid');
+const { pool } = require('../config/database');
+const { sendWhatsApp, formatNigerianPhone } = require('./twilio');
+const { resolvePublicBase } = require('./fieldJobs');
+const { stampPropertyPin } = require('./pinProvenance');
+const {
+    buildCaptureRequestMessage,
+    buildCaptureReminderMessage,
+    buildMissingInfoMessage,
+} = require('./sellerWhatsAppCopy');
+
+const GCS_BUCKET = process.env.GCS_BUCKET || 'propabridge-listings-us';
+const MAX_EVIDENCE_DATA_URL_BYTES = 3_500_000;
+
+const DEFAULT_SHOTS = [
+    'exterior_front',
+    'exterior_gate',
+    'street_left',
+    'street_right',
+    'interior_living',
+    'kitchen',
+    'bedroom_1',
+    'bathroom',
+];
+
+let _gcsClient = null;
+function getGcsBucket() {
+    if (!_gcsClient) _gcsClient = new Storage();
+    return _gcsClient.bucket(GCS_BUCKET);
+}
+
+function newCaptureToken() {
+    return `cap_${Date.now().toString(36)}_${crypto.randomBytes(12).toString('hex')}`;
+}
+
+function parseJson(value, fallback) {
+    if (value == null) return fallback;
+    if (typeof value === 'object') return value;
+    try {
+        return JSON.parse(value);
+    } catch {
+        return fallback;
+    }
+}
+
+function isRealEvidenceUrl(url) {
+    if (!url || typeof url !== 'string') return false;
+    if (url.startsWith('capture://')) return false;
+    if (url.startsWith('data:')) return false;
+    return /^https?:\/\//i.test(url);
+}
+
+function mapCapture(row) {
+    if (!row) return null;
+    const requiredShots = parseJson(row.required_shots, []);
+    const shots = parseJson(row.shots, []);
+    const geofence = parseJson(row.geofence, null);
+    return {
+        id: row.id,
+        token: row.token,
+        listingId: String(row.listing_id),
+        status: row.status,
+        requiredShots: Array.isArray(requiredShots) ? requiredShots : [],
+        shots: Array.isArray(shots) ? shots : [],
+        geofence:
+            geofence && typeof geofence === 'object'
+                ? {
+                      lat: Number(geofence.lat),
+                      lng: Number(geofence.lng),
+                      radiusM: Number(geofence.radiusM) || 200,
+                  }
+                : null,
+        completedAt: row.completed_at ? new Date(row.completed_at).toISOString() : null,
+        createdBy: row.created_by || null,
+        createdAt: row.created_at ? new Date(row.created_at).toISOString() : null,
+        updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : null,
+        inviteSentAt: row.invite_sent_at ? new Date(row.invite_sent_at).toISOString() : null,
+        nudgeSentAt: row.nudge_sent_at ? new Date(row.nudge_sent_at).toISOString() : null,
+        sellerPhone: row.seller_phone || null,
+    };
+}
+
+function mapCert(row) {
+    if (!row) return null;
+    return {
+        id: row.id,
+        listingId: String(row.listing_id),
+        tier: row.tier,
+        badge: row.badge,
+        trustScore: row.trust_score != null ? Number(row.trust_score) : null,
+        coverage: parseJson(row.coverage, {}),
+        findingsSummary: parseJson(row.findings_summary, []),
+        evidenceHashes: parseJson(row.evidence_hashes, []),
+        issuedAt: row.issued_at ? new Date(row.issued_at).toISOString() : null,
+        issuer: row.issuer,
+        decisionSource: row.decision_source,
+        contentHash: row.content_hash,
+    };
+}
+
+function haversineMeters(a, b) {
+    const R = 6371000;
+    const toRad = (d) => (d * Math.PI) / 180;
+    const dLat = toRad(b.lat - a.lat);
+    const dLng = toRad(b.lng - a.lng);
+    const lat1 = toRad(a.lat);
+    const lat2 = toRad(b.lat);
+    const h =
+        Math.sin(dLat / 2) ** 2 +
+        Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLng / 2) ** 2;
+    return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)));
+}
+
+const MIN_EVIDENCE_BYTES = 1024; // reject corrupt/empty uploads (seen as 3-byte stubs in Queue)
+
+async function uploadEvidenceBuffer(buffer, contentType, extHint) {
+    if (!Buffer.isBuffer(buffer) || buffer.length < MIN_EVIDENCE_BYTES) {
+        throw Object.assign(
+            new Error(`Evidence image too small (${buffer?.length || 0} bytes)`),
+            { status: 400 },
+        );
+    }
+    const ext = (extHint || ((contentType || '').includes('png') ? 'png' : 'jpg'))
+        .replace(/[^a-z0-9]/gi, '') || 'jpg';
+    const objectName = `authenticated-captures/${uuidv4()}.${ext}`;
+    const file = getGcsBucket().file(objectName);
+    await file.save(buffer, {
+        metadata: { contentType: contentType || 'image/jpeg' },
+        resumable: false,
+        public: true,
+    });
+    return `https://storage.googleapis.com/${GCS_BUCKET}/${objectName}`;
+}
+
+async function parseDataUrl(dataUrl) {
+    const m = String(dataUrl || '').match(/^data:([^;]+);base64,(.+)$/);
+    if (!m) throw Object.assign(new Error('Invalid imageDataUrl'), { status: 400 });
+    const contentType = m[1];
+    const buffer = Buffer.from(m[2], 'base64');
+    if (!buffer.length) throw Object.assign(new Error('Empty image'), { status: 400 });
+    if (buffer.length > MAX_EVIDENCE_DATA_URL_BYTES) {
+        throw Object.assign(new Error('Image too large (max ~3.5MB)'), { status: 400 });
+    }
+    return { contentType, buffer };
+}
+
+async function getByToken(token) {
+    const { rows } = await pool.query(
+        `SELECT * FROM authenticated_captures WHERE token = $1`,
+        [token],
+    );
+    return mapCapture(rows[0]);
+}
+
+async function getActiveForListing(listingId) {
+    const { rows } = await pool.query(
+        `SELECT * FROM authenticated_captures
+         WHERE listing_id = $1
+           AND status IN ('pending', 'in_progress')
+         ORDER BY created_at DESC
+         LIMIT 1`,
+        [String(listingId)],
+    );
+    return mapCapture(rows[0]);
+}
+
+/**
+ * Reusable capture for invite / missing-info / resend.
+ * Includes complete sessions within maxAgeDays so ops keep the same URL
+ * after the seller finishes (forceNew / Regenerate is the only mint path).
+ */
+async function getReusableForListing(listingId, { maxAgeDays = 14 } = {}) {
+    const days = Math.max(1, Number(maxAgeDays) || 14);
+    const { rows } = await pool.query(
+        `SELECT * FROM authenticated_captures
+         WHERE listing_id = $1
+           AND status IN ('pending', 'in_progress', 'complete')
+           AND created_at >= NOW() - ($2::int * INTERVAL '1 day')
+         ORDER BY
+           CASE status
+             WHEN 'in_progress' THEN 0
+             WHEN 'pending' THEN 1
+             WHEN 'complete' THEN 2
+             ELSE 3
+           END,
+           updated_at DESC NULLS LAST,
+           created_at DESC
+         LIMIT 1`,
+        [String(listingId), days],
+    );
+    return mapCapture(rows[0]);
+}
+
+async function listForListing(listingId) {
+    const { rows } = await pool.query(
+        `SELECT * FROM authenticated_captures
+         WHERE listing_id = $1
+         ORDER BY created_at DESC
+         LIMIT 20`,
+        [String(listingId)],
+    );
+    return rows.map(mapCapture);
+}
+
+async function createSession({
+    listingId,
+    requiredShots,
+    geofence,
+    createdBy,
+    forceNew = false,
+} = {}) {
+    const id = String(listingId || '').trim();
+    if (!id) throw Object.assign(new Error('listingId required'), { status: 400 });
+
+    if (!forceNew) {
+        // Prefer open sessions; otherwise reuse a recent complete so Missing info
+        // and Request capture share one cap URL (not mint every click).
+        const existing = await getReusableForListing(id, { maxAgeDays: 14 });
+        if (existing) return { session: existing, reused: true };
+    }
+
+    // Expire prior open sessions for this listing (complete stays for audit)
+    await pool.query(
+        `UPDATE authenticated_captures
+         SET status = 'expired', updated_at = NOW()
+         WHERE listing_id = $1 AND status IN ('pending', 'in_progress')`,
+        [id],
+    );
+
+    const token = newCaptureToken();
+    const shots = Array.isArray(requiredShots) && requiredShots.length
+        ? requiredShots
+        : DEFAULT_SHOTS;
+    const geo =
+        geofence &&
+        Number.isFinite(Number(geofence.lat)) &&
+        Number.isFinite(Number(geofence.lng))
+            ? {
+                  lat: Number(geofence.lat),
+                  lng: Number(geofence.lng),
+                  radiusM: Number(geofence.radiusM) || 200,
+              }
+            : null;
+
+    const { rows } = await pool.query(
+        `INSERT INTO authenticated_captures (
+            token, listing_id, status, required_shots, shots, geofence, created_by
+         ) VALUES (
+            $1::text,
+            $2::text,
+            'pending',
+            $3::jsonb,
+            '[]'::jsonb,
+            $4::jsonb,
+            $5::text
+         )
+         RETURNING *`,
+        [
+            token,
+            id,
+            JSON.stringify(shots),
+            geo ? JSON.stringify(geo) : null,
+            createdBy || null,
+        ],
+    );
+    return { session: mapCapture(rows[0]), reused: false };
+}
+
+async function addShot(
+    token,
+    {
+        kind,
+        imageDataUrl,
+        lat,
+        lng,
+        accuracyM,
+        heading,
+        pictureOfPicture,
+        livenessOk,
+    } = {},
+) {
+    const session = await getByToken(token);
+    if (!session) throw Object.assign(new Error('Capture session not found'), { status: 404 });
+    if (session.status === 'complete' || session.status === 'expired') {
+        throw Object.assign(new Error('Session closed'), { status: 400 });
+    }
+    if (!kind || !session.requiredShots.includes(kind)) {
+        throw Object.assign(new Error('Invalid shot kind'), { status: 400 });
+    }
+    if (!imageDataUrl || !String(imageDataUrl).startsWith('data:image/')) {
+        throw Object.assign(new Error('imageDataUrl required'), { status: 400 });
+    }
+    if (livenessOk !== true) {
+        throw Object.assign(
+            new Error('Live camera capture required (livenessOk must be true)'),
+            { status: 400 },
+        );
+    }
+
+    let geofenceOk = true;
+    if (session.geofence) {
+        if (lat == null || lng == null) {
+            geofenceOk = false;
+        } else {
+            const dist = haversineMeters(
+                { lat: Number(lat), lng: Number(lng) },
+                { lat: session.geofence.lat, lng: session.geofence.lng },
+            );
+            geofenceOk = dist <= session.geofence.radiusM;
+        }
+    }
+
+    const { contentType, buffer } = await parseDataUrl(imageDataUrl);
+    let url;
+    try {
+        url = await uploadEvidenceBuffer(
+            buffer,
+            contentType,
+            contentType.includes('png') ? 'png' : 'jpg',
+        );
+    } catch (err) {
+        throw Object.assign(
+            new Error(`Evidence upload failed: ${err.message}. Cannot complete L2 without durable media.`),
+            { status: 502 },
+        );
+    }
+
+    if (!isRealEvidenceUrl(url)) {
+        throw Object.assign(
+            new Error('Refusing placeholder / non-HTTPS evidence URL for authenticated capture'),
+            { status: 502 },
+        );
+    }
+
+    const shot = {
+        kind,
+        url,
+        lat: lat != null && Number.isFinite(Number(lat)) ? Number(lat) : null,
+        lng: lng != null && Number.isFinite(Number(lng)) ? Number(lng) : null,
+        accuracyM:
+            accuracyM != null && Number.isFinite(Number(accuracyM)) ? Number(accuracyM) : null,
+        heading: heading != null && Number.isFinite(Number(heading)) ? Number(heading) : null,
+        capturedAt: new Date().toISOString(),
+        antiSpoof: {
+            pictureOfPicture: !!pictureOfPicture,
+            geofenceOk,
+            livenessOk: true,
+        },
+    };
+
+    const nextShots = [...session.shots.filter((s) => s.kind !== kind), shot];
+    const allKinds = session.requiredShots.every((k) => nextShots.some((s) => s.kind === k));
+    const allHonest = nextShots
+        .filter((s) => session.requiredShots.includes(s.kind))
+        .every(
+            (s) =>
+                isRealEvidenceUrl(s.url) &&
+                s.antiSpoof?.geofenceOk !== false &&
+                !s.antiSpoof?.pictureOfPicture &&
+                s.antiSpoof?.livenessOk === true,
+        );
+    const complete = allKinds && allHonest;
+    const nextStatus = complete ? 'complete' : 'in_progress';
+
+    // Use distinct params + explicit casts: reusing $3 for both status assignment
+    // and a text compare made Postgres deduce inconsistent types for $3
+    // ("inconsistent types deduced for parameter $3") under prepared statements.
+    const { rows } = await pool.query(
+        `UPDATE authenticated_captures
+         SET shots = $2::jsonb,
+             status = $3::text,
+             completed_at = CASE
+                 WHEN $4::boolean THEN COALESCE(completed_at, NOW())
+                 ELSE completed_at
+             END,
+             updated_at = NOW()
+         WHERE token = $1::text
+         RETURNING *`,
+        [token, JSON.stringify(nextShots), nextStatus, complete],
+    );
+
+    const updated = mapCapture(rows[0]);
+    const remaining = updated.requiredShots.filter((k) => !updated.shots.some((s) => s.kind === k));
+
+    // Best-effort: push capture evidence into property media + lat/lng, and
+    // touch linked pending_listings so Listing Intake can show progress.
+    // Never blocks the seller capture response.
+    try {
+        await syncCaptureEvidenceToProperty(updated);
+    } catch (syncErr) {
+        console.warn(
+            '[authenticatedCaptures] syncCaptureEvidenceToProperty failed:',
+            syncErr.message,
+        );
+    }
+
+    return {
+        session: updated,
+        geofenceOk,
+        antiSpoofOk: geofenceOk && !pictureOfPicture,
+        complete,
+        remaining,
+    };
+}
+
+/**
+ * Ops-facing summary for Listing Intake cards.
+ * WA draft photos and L2 capture shots are separate paths — this surfaces L2 only.
+ */
+function summarizeCapture(session) {
+    if (!session) return null;
+    const requiredCount = Array.isArray(session.requiredShots) ? session.requiredShots.length : 0;
+    const requiredSet = new Set(session.requiredShots || []);
+    const honestShots = (session.shots || []).filter(
+        (s) => requiredSet.has(s.kind) && isRealEvidenceUrl(s.url),
+    );
+    const shotCount = honestShots.length;
+    const gpsCount = honestShots.filter(
+        (s) => s.lat != null && s.lng != null && Number.isFinite(Number(s.lat)) && Number.isFinite(Number(s.lng)),
+    ).length;
+    const hasGps = gpsCount > 0;
+    let label;
+    if (session.status === 'complete') {
+        label = hasGps
+            ? `Capture done · ${shotCount} shots`
+            : `Capture done · ${shotCount} shots · no GPS`;
+    } else if (shotCount > 0 || session.status === 'in_progress') {
+        const denom = requiredCount || '?';
+        label = hasGps
+            ? `Capture started · ${shotCount}/${denom}`
+            : `Capture started · ${shotCount}/${denom} · no GPS`;
+    } else if (session.status === 'pending') {
+        label = 'Capture link open';
+    } else if (session.status === 'expired') {
+        label = shotCount > 0 ? `Capture expired · ${shotCount} shots` : 'Capture expired';
+    } else {
+        label = `Capture ${session.status}`;
+    }
+    return {
+        token: session.token,
+        listingId: session.listingId,
+        status: session.status,
+        requiredCount,
+        shotCount,
+        gpsCount,
+        hasGps,
+        completedAt: session.completedAt,
+        updatedAt: session.updatedAt,
+        label,
+    };
+}
+
+/**
+ * Idempotent: write capture shot URLs into property_media, stamp property GPS
+ * when missing, and bump linked pending_listings.updated_at.
+ * Does NOT overwrite pending_listings.photos (those are WA draft thumbnails).
+ */
+async function syncCaptureEvidenceToProperty(session) {
+    if (!session?.listingId) return { synced: false, reason: 'no_listing' };
+    const listingId = String(session.listingId);
+    const urls = (session.shots || [])
+        .filter((s) => isRealEvidenceUrl(s.url))
+        .map((s) => String(s.url));
+
+    let mediaInserted = 0;
+    for (const url of urls) {
+        try {
+            const { rows: existing } = await pool.query(
+                `SELECT 1 FROM property_media
+                 WHERE property_id::text = $1 AND url = $2
+                 LIMIT 1`,
+                [listingId, url],
+            );
+            if (existing.length) continue;
+            const { rows: posRows } = await pool.query(
+                `SELECT COALESCE(MAX(position) + 1, 0)::int AS p
+                 FROM property_media WHERE property_id::text = $1`,
+                [listingId],
+            );
+            await pool.query(
+                `INSERT INTO property_media (property_id, url, position)
+                 VALUES ($1, $2, $3)`,
+                [listingId, url, posRows[0]?.p ?? 0],
+            );
+            mediaInserted += 1;
+        } catch (err) {
+            console.warn(
+                '[authenticatedCaptures] property_media insert skipped:',
+                err.message,
+            );
+        }
+    }
+
+    if (urls[0]) {
+        await pool
+            .query(
+                `UPDATE properties
+                 SET cover_image_url = COALESCE(NULLIF(cover_image_url, ''), $2),
+                     updated_at = NOW()
+                 WHERE id::text = $1
+                   AND (cover_image_url IS NULL OR cover_image_url = '')`,
+                [listingId, urls[0]],
+            )
+            .catch(() => {});
+    }
+
+    const gpsShots = (session.shots || []).filter(
+        (s) =>
+            s.lat != null &&
+            s.lng != null &&
+            Number.isFinite(Number(s.lat)) &&
+            Number.isFinite(Number(s.lng)),
+    );
+    let gpsStamped = false;
+    let gpsStampSkipReason = null;
+    if (gpsShots.length) {
+        const avgLat =
+            gpsShots.reduce((a, s) => a + Number(s.lat), 0) / gpsShots.length;
+        const avgLng =
+            gpsShots.reduce((a, s) => a + Number(s.lng), 0) / gpsShots.length;
+        const accuracies = gpsShots
+            .map((s) => Number(s.accuracyM ?? s.accuracy_m))
+            .filter((n) => Number.isFinite(n) && n > 0);
+        // Device GPS at the property outranks a geocoded pin, so this may now
+        // replace an address-derived coordinate — but never an ops-set one.
+        const stamped = await stampPropertyPin(pool, listingId, {
+            lat: avgLat,
+            lng: avgLng,
+            source: 'capture_gps',
+            accuracyM: accuracies.length ? Math.max(...accuracies) : null,
+            observedAt: session.completedAt || null,
+            // A re-capture is a fresh physical reading of the same quality, so it
+            // may refresh an earlier capture_gps pin. It still cannot touch a
+            // manual/ops correction, which ranks higher.
+            allowEqual: true,
+        });
+        gpsStamped = stamped.written;
+        gpsStampSkipReason = stamped.written ? null : stamped.reason || null;
+    }
+
+    // Surface activity on intake without mutating WA draft photo array.
+    await pool
+        .query(
+            `UPDATE pending_listings
+             SET updated_at = NOW()
+             WHERE enqueued_listing_id = $1`,
+            [listingId],
+        )
+        .catch(() => {});
+
+    return {
+        synced: true,
+        listingId,
+        mediaInserted,
+        gpsStamped,
+        gpsStampSkipReason,
+        shotCount: urls.length,
+        gpsCount: gpsShots.length,
+    };
+}
+
+/**
+ * Batch-load the best capture summary per listing id (for intake list enrich).
+ * Prefers complete → in_progress → pending over expired.
+ */
+async function summarizeCapturesForListingIds(listingIds) {
+    const ids = [...new Set((listingIds || []).map((id) => String(id || '').trim()).filter(Boolean))];
+    const byListing = new Map();
+    if (!ids.length) return byListing;
+
+    const { rows } = await pool.query(
+        `SELECT DISTINCT ON (listing_id) *
+         FROM authenticated_captures
+         WHERE listing_id = ANY($1::text[])
+         ORDER BY listing_id,
+           CASE status
+             WHEN 'complete' THEN 0
+             WHEN 'in_progress' THEN 1
+             WHEN 'pending' THEN 2
+             ELSE 3
+           END,
+           updated_at DESC NULLS LAST,
+           created_at DESC`,
+        [ids],
+    );
+    for (const row of rows) {
+        const session = mapCapture(row);
+        byListing.set(String(session.listingId), summarizeCapture(session));
+    }
+    return byListing;
+}
+
+async function upsertCertificate(cert) {
+    if (!cert || !cert.id || !cert.listingId) {
+        throw Object.assign(new Error('certificate id and listingId required'), { status: 400 });
+    }
+    const { rows } = await pool.query(
+        `INSERT INTO verification_os_certificates (
+            id, listing_id, tier, badge, trust_score, coverage, findings_summary,
+            evidence_hashes, issued_at, issuer, decision_source, content_hash
+         ) VALUES (
+            $1::text,
+            $2::text,
+            $3::text,
+            $4::text,
+            $5::float8,
+            $6::jsonb,
+            $7::jsonb,
+            $8::jsonb,
+            $9::timestamptz,
+            $10::text,
+            $11::text,
+            $12::text
+         )
+         ON CONFLICT (id) DO UPDATE SET
+            tier = EXCLUDED.tier,
+            badge = EXCLUDED.badge,
+            trust_score = EXCLUDED.trust_score,
+            coverage = EXCLUDED.coverage,
+            findings_summary = EXCLUDED.findings_summary,
+            evidence_hashes = EXCLUDED.evidence_hashes,
+            decision_source = EXCLUDED.decision_source,
+            content_hash = EXCLUDED.content_hash,
+            updated_at = NOW()
+         RETURNING *`,
+        [
+            cert.id,
+            String(cert.listingId),
+            cert.tier,
+            cert.badge,
+            cert.trustScore != null ? Number(cert.trustScore) : null,
+            JSON.stringify(cert.coverage || {}),
+            JSON.stringify(cert.findingsSummary || []),
+            JSON.stringify(cert.evidenceHashes || []),
+            cert.issuedAt || new Date().toISOString(),
+            cert.issuer || 'Propabridge Verification OS',
+            cert.decisionSource || 'admin',
+            cert.contentHash,
+        ],
+    );
+    return mapCert(rows[0]);
+}
+
+async function getCertificate(id) {
+    const { rows } = await pool.query(
+        `SELECT * FROM verification_os_certificates WHERE id = $1`,
+        [id],
+    );
+    return mapCert(rows[0]);
+}
+
+async function getCertificateForListing(listingId) {
+    const { rows } = await pool.query(
+        `SELECT * FROM verification_os_certificates
+         WHERE listing_id = $1
+         ORDER BY issued_at DESC
+         LIMIT 1`,
+        [String(listingId)],
+    );
+    return mapCert(rows[0]);
+}
+
+function publicCaptureUrl(token, baseUrl) {
+    const base = resolvePublicBase(baseUrl);
+    if (!base) return `/verify/capture/${token}`;
+    return `${base}/verify/capture/${token}`;
+}
+
+function buildCaptureInviteMessage({ listingTitle, listingId, captureUrl, location }) {
+    return buildCaptureRequestMessage({
+        listingTitle: listingTitle || (listingId ? `Listing ${listingId}` : null),
+        location,
+        captureUrl,
+    });
+}
+
+/**
+ * Send (or resend) authenticated capture link to seller/agent via WhatsApp.
+ * kind: 'invite' | 'nudge' | 'missing_info'
+ * Same Twilio path as field-job dispatch. Non-throwing callers should wrap.
+ */
+async function notifySellerWhatsApp({
+    token,
+    phone,
+    listingTitle,
+    location,
+    publicBaseUrl,
+    kind = 'invite',
+    missingLines,
+    agencyEditUrl,
+    pendingListingId = null,
+} = {}) {
+    if (!token) throw Object.assign(new Error('token required'), { status: 400 });
+    if (!phone) throw Object.assign(new Error('phone required'), { status: 400 });
+
+    const session = await getByToken(token);
+    if (!session) throw Object.assign(new Error('Capture session not found'), { status: 404 });
+
+    const formatted = formatNigerianPhone(phone) || phone;
+    const captureUrl = publicCaptureUrl(token, publicBaseUrl);
+    let message;
+    if (kind === 'nudge') {
+        message = buildCaptureReminderMessage({ listingTitle, location, captureUrl });
+    } else if (kind === 'missing_info') {
+        message = buildMissingInfoMessage({
+            listingTitle,
+            location,
+            missingLines,
+            captureUrl,
+            agencyEditUrl,
+        });
+    } else {
+        message = buildCaptureInviteMessage({
+            listingTitle,
+            listingId: session.listingId,
+            captureUrl,
+            location,
+        });
+    }
+
+    const outreach = require('./intakeOutreach');
+    let resolvedPendingId = pendingListingId || null;
+    if (!resolvedPendingId && session.listingId) {
+        resolvedPendingId = await outreach.resolvePendingIdForListing(session.listingId);
+    }
+
+    try {
+        const result = await sendWhatsApp(formatted, message);
+        const sid =
+            typeof result === 'string'
+                ? result
+                : result && result.sid
+                  ? String(result.sid)
+                  : null;
+        const isMock = Boolean(result && result.mock) || (sid && String(sid).startsWith('mock_'));
+
+        // Stamp invite / nudge + seller phone for 48h reminder cron (best-effort).
+        try {
+            if (kind === 'nudge') {
+                await pool.query(
+                    `UPDATE authenticated_captures
+                     SET nudge_sent_at = COALESCE(nudge_sent_at, NOW()),
+                         seller_phone = COALESCE(seller_phone, $2),
+                         updated_at = NOW()
+                     WHERE token = $1`,
+                    [token, formatted],
+                );
+            } else {
+                await pool.query(
+                    `UPDATE authenticated_captures
+                     SET invite_sent_at = COALESCE(invite_sent_at, NOW()),
+                         seller_phone = COALESCE($2, seller_phone),
+                         updated_at = NOW()
+                     WHERE token = $1`,
+                    [token, formatted],
+                );
+            }
+        } catch (stampErr) {
+            console.warn('[authenticatedCaptures] stamp send meta failed:', stampErr.message);
+        }
+
+        await outreach.recordOutreachEvent({
+            pendingListingId: resolvedPendingId,
+            listingId: session.listingId,
+            captureToken: token,
+            phone: formatted,
+            kind: outreach.mapNotifyKind(kind),
+            status: isMock ? 'mock' : 'sent',
+            messageSid: sid,
+            messagePreview: message,
+            metadata: { captureUrl, notifyKind: kind },
+        });
+
+        // Persist into Propa conversation history so the AI sees the capture link.
+        let transcript = null;
+        try {
+            const { recordOpsOutboundInAdkSession } = require('./adkBridge');
+            transcript = await recordOpsOutboundInAdkSession({
+                phone: formatted,
+                message,
+                kind: outreach.mapNotifyKind(kind),
+                captureUrl,
+                captureToken: token,
+                pendingListingId: resolvedPendingId,
+                listingId: session.listingId,
+                metadata: { notifyKind: kind, messageId: sid },
+            });
+        } catch (transcriptErr) {
+            console.warn(
+                '[authenticatedCaptures] ADK transcript persist failed:',
+                transcriptErr.message || transcriptErr,
+            );
+        }
+
+        return {
+            ok: true,
+            mock: Boolean(isMock),
+            messageId: sid,
+            captureUrl,
+            phone: formatted,
+            listingId: session.listingId,
+            kind,
+            transcript,
+            warning: isMock
+                ? 'WhatsApp mock mode — capture link ready; message was not sent.'
+                : null,
+        };
+    } catch (err) {
+        await outreach.recordOutreachEvent({
+            pendingListingId: resolvedPendingId,
+            listingId: session.listingId,
+            captureToken: token,
+            phone: formatted,
+            kind: outreach.mapNotifyKind(kind),
+            status: 'failed',
+            messagePreview: message,
+            metadata: { captureUrl, notifyKind: kind, error: err.message || 'WhatsApp send failed' },
+        });
+        return {
+            ok: false,
+            error: err.message || 'WhatsApp send failed',
+            captureUrl,
+            phone: formatted,
+            listingId: session.listingId,
+            kind,
+        };
+    }
+}
+
+/**
+ * Captures eligible for a one-time 48h nudge: invite sent, still 0 shots, no prior nudge.
+ */
+async function listNudgeCandidates({ olderThanHours = 48, limit = 40 } = {}) {
+    const hours = Math.max(1, Number(olderThanHours) || 48);
+    const { rows } = await pool.query(
+        `SELECT * FROM authenticated_captures
+         WHERE status IN ('pending', 'in_progress')
+           AND invite_sent_at IS NOT NULL
+           AND invite_sent_at <= NOW() - ($1::int * INTERVAL '1 hour')
+           AND nudge_sent_at IS NULL
+           AND COALESCE(jsonb_array_length(shots), 0) = 0
+           AND seller_phone IS NOT NULL
+         ORDER BY invite_sent_at ASC
+         LIMIT $2`,
+        [hours, Math.min(100, Number(limit) || 40)],
+    );
+    return rows.map(mapCapture);
+}
+
+module.exports = {
+    DEFAULT_SHOTS,
+    isRealEvidenceUrl,
+    getByToken,
+    getActiveForListing,
+    getReusableForListing,
+    listForListing,
+    createSession,
+    addShot,
+    summarizeCapture,
+    syncCaptureEvidenceToProperty,
+    summarizeCapturesForListingIds,
+    upsertCertificate,
+    getCertificate,
+    getCertificateForListing,
+    publicCaptureUrl,
+    buildCaptureInviteMessage,
+    notifySellerWhatsApp,
+    listNudgeCandidates,
+};

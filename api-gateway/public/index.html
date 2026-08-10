@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>PropaBridge API</title>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <style>
+        :root {
+            --navy: #001a40;
+            --gold: #c8a24e;
+            --action: #006aff;
+            --green: #1a7a4a;
+            --bg: #f5f6f8;
+            --card: #ffffff;
+            --text: #1a1a2e;
+            --muted: #6b7280;
+            --border: #e5e7eb;
+        }
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: 'Inter', -apple-system, sans-serif;
+            background: var(--bg);
+            color: var(--text);
+            min-height: 100vh;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+        }
+        .hero {
+            background: linear-gradient(135deg, var(--navy) 0%, #002855 100%);
+            width: 100%;
+            padding: 60px 24px 48px;
+            text-align: center;
+            color: white;
+        }
+        .hero h1 { font-size: 2rem; font-weight: 700; margin-bottom: 8px; }
+        .hero p { color: rgba(255,255,255,0.7); font-size: 1.05rem; max-width: 520px; margin: 0 auto; }
+        .badge {
+            display: inline-block;
+            margin-top: 16px;
+            background: rgba(200,162,78,0.15);
+            color: var(--gold);
+            font-size: 0.8rem;
+            font-weight: 600;
+            padding: 4px 14px;
+            border-radius: 20px;
+            letter-spacing: 0.5px;
+        }
+        .content { max-width: 720px; width: 100%; padding: 32px 20px; }
+        .card {
+            background: var(--card);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 24px;
+            margin-bottom: 20px;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.04);
+        }
+        .card h2 {
+            font-size: 1.1rem;
+            font-weight: 600;
+            margin-bottom: 16px;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+        .card h2 .icon { font-size: 1.2rem; }
+        .endpoint {
+            display: flex;
+            align-items: baseline;
+            gap: 10px;
+            padding: 8px 0;
+            border-bottom: 1px solid var(--border);
+            font-size: 0.9rem;
+        }
+        .endpoint:last-child { border-bottom: none; }
+        .method {
+            font-weight: 600;
+            font-size: 0.75rem;
+            padding: 2px 8px;
+            border-radius: 4px;
+            min-width: 42px;
+            text-align: center;
+            flex-shrink: 0;
+        }
+        .method.get { background: #dbeafe; color: #1d4ed8; }
+        .method.post { background: #dcfce7; color: #15803d; }
+        .method.patch { background: #fef3c7; color: #92400e; }
+        .path { font-family: 'SF Mono', 'Fira Code', monospace; color: var(--text); }
+        .desc { color: var(--muted); margin-left: auto; font-size: 0.82rem; }
+        .cta-box {
+            background: linear-gradient(135deg, #002855 0%, var(--navy) 100%);
+            border-radius: 12px;
+            padding: 28px 24px;
+            text-align: center;
+            color: white;
+            margin-bottom: 20px;
+        }
+        .cta-box h3 { font-size: 1.15rem; margin-bottom: 6px; }
+        .cta-box p { color: rgba(255,255,255,0.7); font-size: 0.9rem; margin-bottom: 18px; }
+        .wa-btn {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            background: #25D366;
+            color: white;
+            text-decoration: none;
+            padding: 12px 28px;
+            border-radius: 8px;
+            font-weight: 600;
+            font-size: 0.95rem;
+            transition: background 0.2s;
+        }
+        .wa-btn:hover { background: #1ebe5d; }
+        .status-row {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            font-size: 0.9rem;
+            padding: 6px 0;
+        }
+        .dot {
+            width: 8px; height: 8px;
+            border-radius: 50%;
+            display: inline-block;
+        }
+        .dot.ok { background: #22c55e; }
+        .dot.warn { background: #f59e0b; }
+        .footer {
+            text-align: center;
+            padding: 24px;
+            color: var(--muted);
+            font-size: 0.8rem;
+        }
+    </style>
+</head>
+<body>
+
+<div class="hero">
+    <h1>PropaBridge API</h1>
+    <p>The backend powering PropaBridge — verified real estate listings, AI-powered search, agency tools, and WhatsApp concierge.</p>
+    <span class="badge">v2.0 &middot; API Gateway</span>
+</div>
+
+<div class="content">
+
+    <div class="cta-box">
+        <h3>Chat with Propa on WhatsApp</h3>
+        <p>Our AI real estate expert helps you find properties, schedule viewings, and more — right on WhatsApp.</p>
+        <a class="wa-btn" href="https://wa.me/2348055551300" target="_blank" rel="noopener">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M17.472 14.382c-.297-.149-1.758-.867-2.03-.967-.273-.099-.471-.148-.67.15-.197.297-.767.966-.94 1.164-.173.199-.347.223-.644.075-.297-.15-1.255-.463-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.298-.347.446-.52.149-.174.198-.298.298-.497.099-.198.05-.371-.025-.52-.075-.149-.669-1.612-.916-2.207-.242-.579-.487-.5-.669-.51-.173-.008-.371-.01-.57-.01-.198 0-.52.074-.792.372-.272.297-1.04 1.016-1.04 2.479 0 1.462 1.065 2.875 1.213 3.074.149.198 2.096 3.2 5.077 4.487.709.306 1.262.489 1.694.625.712.227 1.36.195 1.871.118.571-.085 1.758-.719 2.006-1.413.248-.694.248-1.289.173-1.413-.074-.124-.272-.198-.57-.347z"/><path d="M12 0C5.373 0 0 5.373 0 12c0 2.625.846 5.059 2.284 7.034L.789 23.492a.5.5 0 00.612.638l4.725-1.228A11.944 11.944 0 0012 24c6.627 0 12-5.373 12-12S18.627 0 12 0zm0 22c-2.319 0-4.476-.692-6.282-1.878l-.438-.292-3.266.85.87-3.172-.318-.466A9.956 9.956 0 012 12C2 6.477 6.477 2 12 2s10 4.477 10 10-4.477 10-10 10z"/></svg>
+            Chat with Propa
+        </a>
+    </div>
+
+    <div class="card">
+        <h2><span class="icon">&#x2699;</span> Service Status</h2>
+        <div class="status-row"><span class="dot ok"></span> API Gateway — running</div>
+        <div class="status-row"><span class="dot ok"></span> Cloud SQL — connected</div>
+        <div id="ai-status" class="status-row"><span class="dot warn"></span> AI Service — checking&hellip;</div>
+    </div>
+
+    <div class="card">
+        <h2><span class="icon">&#x1F4CB;</span> Public Endpoints</h2>
+        <div class="endpoint"><span class="method get">GET</span><span class="path">/health</span><span class="desc">Service health check</span></div>
+        <div class="endpoint"><span class="method get">GET</span><span class="path">/listings</span><span class="desc">Verified property listings</span></div>
+        <div class="endpoint"><span class="method get">GET</span><span class="path">/listings/search?q=</span><span class="desc">Semantic property search</span></div>
+        <div class="endpoint"><span class="method post">POST</span><span class="path">/auth/register</span><span class="desc">Customer sign-up</span></div>
+        <div class="endpoint"><span class="method post">POST</span><span class="path">/auth/login</span><span class="desc">Customer login</span></div>
+        <div class="endpoint"><span class="method post">POST</span><span class="path">/leads</span><span class="desc">Capture a new lead</span></div>
+    </div>
+
+    <div class="card">
+        <h2><span class="icon">&#x1F3E0;</span> Agency Portal Endpoints</h2>
+        <div class="endpoint"><span class="method post">POST</span><span class="path">/agency/auth/login</span><span class="desc">Agency login</span></div>
+        <div class="endpoint"><span class="method get">GET</span><span class="path">/agency/overview</span><span class="desc">Dashboard stats</span></div>
+        <div class="endpoint"><span class="method get">GET</span><span class="path">/agency/listings</span><span class="desc">Agency listings</span></div>
+        <div class="endpoint"><span class="method get">GET</span><span class="path">/agency/leads</span><span class="desc">Agency leads</span></div>
+        <div class="endpoint"><span class="method get">GET</span><span class="path">/agency/commissions</span><span class="desc">Commission ledger</span></div>
+        <div class="endpoint"><span class="method get">GET</span><span class="path">/agency/profile</span><span class="desc">Agency profile</span></div>
+    </div>
+
+    <div class="card">
+        <h2><span class="icon">&#x1F916;</span> AI Endpoints</h2>
+        <div class="endpoint"><span class="method post">POST</span><span class="path">/ai/session</span><span class="desc">Create chat session</span></div>
+        <div class="endpoint"><span class="method post">POST</span><span class="path">/ai/chat</span><span class="desc">Send message to AI</span></div>
+    </div>
+
+</div>
+
+<div class="footer">
+    &copy; 2026 PropaBridge &middot; <a href="https://propabridge.com" style="color:var(--action)">propabridge.com</a>
+</div>
+
+<script>
+    fetch('/health')
+        .then(r => r.json())
+        .then(data => {
+            const el = document.getElementById('ai-status');
+            const ok = data.status === 'ok' || data.status === 'healthy';
+            el.innerHTML = `<span class="dot ${ok ? 'ok' : 'warn'}"></span> API Gateway — ${ok ? 'healthy' : data.status}`;
+        })
+        .catch(() => {
+            document.getElementById('ai-status').innerHTML =
+                '<span class="dot warn"></span> API Gateway — health check failed';
+        });
+</script>
+
+</body>
+</html>
