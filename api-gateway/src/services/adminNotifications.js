@@ -192,12 +192,13 @@ async function syncFromSources({ lookbackHours = 168, limitPerSource = 40 } = {}
             }
         }
 
-        // 4) Partner apply pending approval
-        if (await tableExists(client, 'partners')) {
+        // 4) Affiliate apply pending approval (growth funnel)
+        if (await tableExists(client, 'affiliates') || await tableExists(client, 'partners')) {
             try {
+                const table = (await tableExists(client, 'affiliates')) ? 'affiliates' : 'partners';
                 const { rows } = await client.query(
                     `SELECT id, name, phone, email, code, status, created_at
-                     FROM partners
+                     FROM ${table}
                      WHERE status = 'pending'
                        AND created_at >= ${sinceExpr}
                      ORDER BY created_at DESC
@@ -206,12 +207,12 @@ async function syncFromSources({ lookbackHours = 168, limitPerSource = 40 } = {}
                 );
                 for (const r of rows) {
                     await upsertNotification(client, {
-                        kind: 'partner_apply_pending',
+                        kind: 'affiliate_apply_pending',
                         priority: 'high',
-                        title: 'Partner application pending',
-                        body: `${r.name || r.code || 'Partner'}${r.phone ? ` · ${r.phone}` : ''}`,
-                        href: '/admin/partners',
-                        source_type: 'partners',
+                        title: 'Affiliate application pending',
+                        body: `${r.name || r.code || 'Affiliate'}${r.phone ? ` · ${r.phone}` : ''}`,
+                        href: '/admin/affiliates',
+                        source_type: 'affiliates',
                         source_id: String(r.id),
                         metadata: { code: r.code },
                         created_at: r.created_at,
@@ -219,7 +220,7 @@ async function syncFromSources({ lookbackHours = 168, limitPerSource = 40 } = {}
                     createdOrUpdated += 1;
                 }
             } catch (e) {
-                errors.push(`partners: ${e.message}`);
+                errors.push(`affiliates: ${e.message}`);
             }
         }
 

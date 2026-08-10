@@ -179,7 +179,7 @@ router.post('/public/apply', requireAffiliatePortal, loginLimiter, upload.single
                 code, name, phone, email, password_hash, tier, status, notes, user_id,
                 agency_name, years_experience, coverage_areas, specialization, license_number
              )
-             VALUES ($1, $2, $3, $4, NULL, 't1', 'under_review', $5, $6, $7, $8, $9, $10, $11)
+             VALUES ($1, $2, $3, $4, NULL, 't1', 'pending', $5, $6, $7, $8, $9, $10, $11)
              RETURNING id, code, name, phone, email, tier, status, notes, created_at, user_id`,
             [
                 affiliateCode,
