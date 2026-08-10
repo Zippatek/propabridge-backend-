@@ -238,23 +238,22 @@ async function getActiveForListing(listingId) {
 }
 
 /**
- * Reusable capture for invite / missing-info / resend.
- * Includes complete sessions within maxAgeDays so ops keep the same URL
- * after the seller finishes (forceNew / Regenerate is the only mint path).
+ * Open capture session for invite / resend reuse.
+ * Never returns `complete` — spent links must not be texted again after Needs info
+ * (forceNew mints a fresh token; complete stays for audit only).
  */
 async function getReusableForListing(listingId, { maxAgeDays = 14 } = {}) {
     const days = Math.max(1, Number(maxAgeDays) || 14);
     const { rows } = await pool.query(
         `SELECT * FROM authenticated_captures
          WHERE listing_id = $1
-           AND status IN ('pending', 'in_progress', 'complete')
+           AND status IN ('pending', 'in_progress')
            AND created_at >= NOW() - ($2::int * INTERVAL '1 day')
          ORDER BY
            CASE status
              WHEN 'in_progress' THEN 0
              WHEN 'pending' THEN 1
-             WHEN 'complete' THEN 2
-             ELSE 3
+             ELSE 2
            END,
            updated_at DESC NULLS LAST,
            created_at DESC
@@ -287,8 +286,7 @@ async function createSession({
     if (!id) throw Object.assign(new Error('listingId required'), { status: 400 });
 
     if (!forceNew) {
-        // Prefer open sessions; otherwise reuse a recent complete so Missing info
-        // and Request capture share one cap URL (not mint every click).
+        // Reuse only open (pending/in_progress) sessions. Completed = spent.
         const existing = await getReusableForListing(id, { maxAgeDays: 14 });
         if (existing) return { session: existing, reused: true };
     }

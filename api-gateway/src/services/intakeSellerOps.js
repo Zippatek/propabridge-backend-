@@ -648,9 +648,11 @@ async function requestMissingInfo({
 
     if (includeCaptureLink) {
         try {
+            // Always mint a fresh open session — never resend a spent complete URL.
             const cap = await requestCapture({
                 pendingId,
                 publicBaseUrl,
+                forceNew: true,
                 skipWhatsApp: true,
                 promoteAgency: true,
             });
@@ -1548,11 +1550,12 @@ async function notifyListingDecisionWhatsApp({
             (includeCaptureLink !== false && reasonSuggestsCapture(why)));
     if (wantCapture) {
         try {
+            // Needs info must never text a spent complete URL (seller sees dead done screen).
             const created = await captures.createSession({
                 listingId: String(p.id),
                 propertyType: p.property_type || null,
                 createdBy: src === 'ai_auto' ? 'vos-ai-needs-info-notify' : 'vos-needs-info-notify',
-                forceNew: false,
+                forceNew: true,
             });
             captureUrl = captures.publicCaptureUrl(created.session.token, base);
         } catch (e) {
