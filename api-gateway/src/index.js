@@ -104,7 +104,8 @@ app.use((req, res, next) => {
   if (
     p === '/health' ||
     p.startsWith('/health/') ||
-    p.startsWith('/partners/public/')
+    p.startsWith('/partners/public/') ||
+    p.startsWith('/affiliates/public/')
   ) {
     return next();
   }
@@ -191,6 +192,14 @@ app.use('/admin/intake', require('./routes/intake-seller-ops'));
 }
 // Partner Network + Inner Circle Demand Desk (mount /agency/demand-desk BEFORE /agency)
 app.use('/partners', require('./routes/partners'));
+// Realtor Affiliate URL alias — same Partner Network handlers + schema for now.
+// Accepts x-affiliate-token as an alias for x-partner-token.
+app.use('/affiliates', (req, _res, next) => {
+  if (req.headers['x-affiliate-token'] && !req.headers['x-partner-token']) {
+    req.headers['x-partner-token'] = req.headers['x-affiliate-token'];
+  }
+  next();
+}, require('./routes/partners'));
 {
   const demandDesk = require('./routes/demand-desk');
   app.use('/demand-desk', demandDesk);
