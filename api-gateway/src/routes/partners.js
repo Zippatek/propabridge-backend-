@@ -11,6 +11,7 @@
 const router = require('express').Router();
 const bcrypt = require('bcryptjs');
 const rateLimit = require('express-rate-limit');
+const multer = require('multer');
 const { pool } = require('../config/database');
 const {
     createSession,
@@ -29,6 +30,8 @@ const {
     REWARD_AMOUNTS,
     LOCK_DAYS,
 } = require('../services/partner-attribution');
+
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 8 * 1024 * 1024 } });
 
 const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
 // Public marketing site only — never app.propabridge.com
@@ -94,8 +97,17 @@ router.get('/public/resolve/:code', requirePartnerPortal, async (req, res) => {
  * Public apply — creates partners row with status=pending (no portal login yet).
  * Anti-fraud: no instant CPA; admin must approve.
  */
-router.post('/public/apply', requirePartnerPortal, loginLimiter, async (req, res) => {
+router.post('/public/apply', requirePartnerPortal, loginLimiter, upload.single('credential_file'), async (req, res) => {
     try {
+        let bodyData = req.body || {};
+        if (req.body?.data && typeof req.body.data === 'string') {
+            try {
+                bodyData = JSON.parse(req.body.data);
+            } catch {
+                /* keep multipart fields */
+            }
+        }
+
         const {
             name,
             phone,
@@ -103,7 +115,12 @@ router.post('/public/apply', requirePartnerPortal, loginLimiter, async (req, res
             email,
             promotion_plan,
             code,
-        } = req.body || {};
+            agency_name,
+            years_experience,
+            coverage_areas,
+            specialization,
+            license_number,
+        } = bodyData;
 
         if (!name || String(name).trim().length < 2) {
             return res.status(400).json({ error: 'name is required' });
@@ -111,9 +128,23 @@ router.post('/public/apply', requirePartnerPortal, loginLimiter, async (req, res
         if (!phone) {
             return res.status(400).json({ error: 'phone is required' });
         }
-        if (!promotion_plan || String(promotion_plan).trim().length < 10) {
+
+        const isRealtorApply = Boolean(years_experience || coverage_areas || specialization);
+        if (!isRealtorApply && (!promotion_plan || String(promotion_plan).trim().length < 10)) {
             return res.status(400).json({ error: 'Tell us how you will promote (at least a short note)' });
         }
+        if (isRealtorApply) {
+            if (!years_experience) {
+                return res.status(400).json({ error: 'years_experience is required' });
+            }
+            if (!coverage_areas || !coverage_areas.length) {
+                return res.status(400).json({ error: 'coverage_areas is required' });
+            }
+            if (!specialization || !specialization.length) {
+                return res.status(400).json({ error: 'specialization is required' });
+            }
+        }
+
         if (code) {
             const c = normalizeCode(code);
             if (!c) {
@@ -127,11 +158,23 @@ router.post('/public/apply', requirePartnerPortal, loginLimiter, async (req, res
         const phoneNorm = normalizePhone(phone) || String(phone).trim();
         const waNorm = normalizePhone(whatsapp) || phoneNorm;
         const emailLower = email ? String(email).trim().toLowerCase() : null;
-        const notes = [
-            'Public application',
-            `WhatsApp: ${waNorm}`,
-            `Promotion: ${String(promotion_plan).trim()}`,
-        ].join('\n');
+        const hasFile = req.file ? 'Yes' : 'No';
+        const specStr = Array.isArray(specialization) ? specialization.join(', ') : specialization;
+        const areasStr = Array.isArray(coverage_areas) ? coverage_areas.join(', ') : coverage_areas;
+        const notes = isRealtorApply
+            ? [
+                'Realtor Affiliate Application',
+                `WhatsApp: ${waNorm}`,
+                `Experience: ${years_experience}`,
+                `Areas: ${areasStr}`,
+                `Specialization: ${specStr}`,
+                `Has Credential: ${hasFile}`,
+            ].join('\n')
+            : [
+                'Public application',
+                `WhatsApp: ${waNorm}`,
+                `Promotion: ${String(promotion_plan).trim()}`,
+            ].join('\n');
 
         // Prefill link when applicant email already has a Propabridge user
         let linkUserId = null;
@@ -143,29 +186,41 @@ router.post('/public/apply', requirePartnerPortal, loginLimiter, async (req, res
             linkUserId = users[0]?.id || null;
         }
 
+        const status = 'pending';
         const { rows } = await pool.query(
-            `INSERT INTO partners (code, name, phone, email, password_hash, tier, status, notes, user_id)
-             VALUES ($1, $2, $3, $4, NULL, 't1', 'pending', $5, $6)
+            `INSERT INTO partners (
+                code, name, phone, email, password_hash, tier, status, notes, user_id,
+                agency_name, years_experience, coverage_areas, specialization, license_number
+             )
+             VALUES ($1, $2, $3, $4, NULL, 't1', $5, $6, $7, $8, $9, $10, $11, $12)
              RETURNING id, code, name, phone, email, tier, status, notes, created_at, user_id`,
             [
                 partnerCode,
                 String(name).trim(),
                 phoneNorm,
                 emailLower,
+                status,
                 notes,
                 linkUserId,
+                agency_name || null,
+                years_experience ? parseInt(years_experience, 10) || 0 : null,
+                Array.isArray(coverage_areas) ? coverage_areas : null,
+                specStr || null,
+                license_number || null,
             ],
         );
 
+        const identity = {
+            id: rows[0].id,
+            code: rows[0].code,
+            name: rows[0].name,
+            status: rows[0].status,
+        };
         res.status(201).json({
             ok: true,
             message: 'Application received. We will review and contact you on WhatsApp.',
-            partner: {
-                id: rows[0].id,
-                code: rows[0].code,
-                name: rows[0].name,
-                status: rows[0].status,
-            },
+            partner: identity,
+            affiliate: identity,
             reserved_code: rows[0].code,
             // Link reserved but inactive until approval
             referral_url_preview: referralUrl(rows[0].code),

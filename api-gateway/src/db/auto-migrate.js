@@ -1234,8 +1234,8 @@ async function ensurePartnerDemandOs() {
         // pending status for public partner applications (idempotent)
         await client.query(`
             DO $$ BEGIN
-                ALTER TABLE partners DROP CONSTRAINT IF EXISTS partners_status_check;
-                ALTER TABLE partners ADD CONSTRAINT partners_status_check
+                ALTER TABLE affiliates DROP CONSTRAINT IF EXISTS affiliates_status_check;
+                ALTER TABLE affiliates ADD CONSTRAINT affiliates_status_check
                     CHECK (status IN ('active', 'paused', 'suspended', 'invited', 'pending'));
             EXCEPTION WHEN undefined_table THEN
                 NULL;
@@ -1243,12 +1243,12 @@ async function ensurePartnerDemandOs() {
         `);
         // previous_codes so renamed slugs keep resolving (migration 053)
         await client.query(`
-            ALTER TABLE IF EXISTS partners
+            ALTER TABLE IF EXISTS affiliates
                 ADD COLUMN IF NOT EXISTS previous_codes TEXT[] NOT NULL DEFAULT '{}'::text[];
         `);
         await client.query(`
-            CREATE INDEX IF NOT EXISTS idx_partners_previous_codes
-                ON partners USING GIN (previous_codes);
+            CREATE INDEX IF NOT EXISTS idx_affiliates_previous_codes
+                ON affiliates USING GIN (previous_codes);
         `);
         await client.query('COMMIT');
     } catch (e) {
@@ -1397,12 +1397,12 @@ async function ensureUnifiedAccountLinks() {
     const client = await pool.connect();
     try {
         await client.query(`
-            ALTER TABLE IF EXISTS partners
+            ALTER TABLE IF EXISTS affiliates
                 ADD COLUMN IF NOT EXISTS user_id UUID REFERENCES users(id) ON DELETE SET NULL;
         `);
         await client.query(`
             CREATE UNIQUE INDEX IF NOT EXISTS idx_partners_user_id
-                ON partners (user_id) WHERE user_id IS NOT NULL;
+                ON affiliates (user_id) WHERE user_id IS NOT NULL;
         `).catch(() => {});
         await client.query(`
             ALTER TABLE IF EXISTS agencies
@@ -1461,7 +1461,7 @@ async function ensureUnifiedAccountLinks() {
 
         // Legacy backfill: link active partners → users by email when free
         await client.query(`
-            UPDATE partners p
+            UPDATE affiliates p
             SET user_id = u.id, updated_at = NOW()
             FROM users u
             WHERE p.user_id IS NULL

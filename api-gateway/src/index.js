@@ -104,7 +104,8 @@ app.use((req, res, next) => {
   if (
     p === '/health' ||
     p.startsWith('/health/') ||
-    p.startsWith('/partners/public/')
+    p.startsWith('/partners/public/') ||
+    p.startsWith('/affiliates/public/')
   ) {
     return next();
   }
@@ -189,8 +190,15 @@ app.use('/admin/intake', require('./routes/intake-seller-ops'));
   });
   app.use('/admin/pending-listings', enqueueRouter);
 }
-// Partner Network + Inner Circle Demand Desk (mount /agency/demand-desk BEFORE /agency)
-app.use('/partners', require('./routes/partners'));
+// Realtor Affiliate Program (primary) + legacy /partners alias for older clients
+app.use('/affiliates', require('./routes/affiliates'));
+app.use('/partners', (req, _res, next) => {
+  // Legacy partner token header → affiliate token
+  if (req.headers['x-partner-token'] && !req.headers['x-affiliate-token']) {
+    req.headers['x-affiliate-token'] = req.headers['x-partner-token'];
+  }
+  next();
+}, require('./routes/affiliates'));
 {
   const demandDesk = require('./routes/demand-desk');
   app.use('/demand-desk', demandDesk);

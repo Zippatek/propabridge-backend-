@@ -292,7 +292,7 @@ router.post('/upgrade/agency', buyerRoute(async (req, res) => {
     }
 }));
 
-// ─── POST /auth/session/partner ── mint partner opaque token from user JWT ──
+// ─── POST /auth/session/partner ── mint growth-funnel opaque token (legacy path)
 router.post('/session/partner', buyerRoute(async (req, res) => {
     try {
         const minted = await accountCapabilities.mintPartnerSession(
@@ -301,13 +301,32 @@ router.post('/session/partner', buyerRoute(async (req, res) => {
         );
         if (!minted) {
             return res.status(403).json({
-                error: 'No partner capability on this account. Apply at propabridge.com/partners or wait for admin approval.',
+                error: 'No affiliate capability on this account. Apply at propabridge.com/affiliate or wait for admin approval.',
             });
         }
         res.json({ success: true, ...minted });
     } catch (err) {
         console.error('[Session Partner]', err.message);
-        res.status(500).json({ error: 'Failed to open partner session' });
+        res.status(500).json({ error: 'Failed to open affiliate session' });
+    }
+}));
+
+// ─── POST /auth/session/affiliate ── mint affiliate opaque token from user JWT ──
+router.post('/session/affiliate', buyerRoute(async (req, res) => {
+    try {
+        const minted = await accountCapabilities.mintPartnerSession(
+            req.user.id,
+            req.get('user-agent'),
+        );
+        if (!minted) {
+            return res.status(403).json({
+                error: 'No affiliate capability on this account. Apply at propabridge.com/affiliate or wait for admin approval.',
+            });
+        }
+        res.json({ success: true, ...minted });
+    } catch (err) {
+        console.error('[Session Affiliate]', err.message);
+        res.status(500).json({ error: 'Failed to open affiliate session' });
     }
 }));
 

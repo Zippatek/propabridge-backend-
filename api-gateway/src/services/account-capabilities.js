@@ -8,8 +8,8 @@
 const { v4: uuidv4 } = require('uuid');
 const bcrypt = require('bcryptjs');
 const { pool } = require('../config/database');
-const { normalizePhone } = require('./partner-attribution');
-const partnerAuth = require('./partner-auth');
+const { normalizePhone } = require('./affiliate-attribution');
+const partnerAuth = require('./affiliate-auth');
 const agencyAuth = require('./agency-auth');
 
 function splitName(name) {
@@ -44,7 +44,7 @@ async function linkPartnerByContact(userId, email, phone) {
     // Already linked (any non-terminal status)?
     const { rows: existing } = await pool.query(
         `SELECT id, code, name, email, phone, tier, status
-         FROM partners
+         FROM affiliates
          WHERE user_id = $1
            AND status IN ('pending', 'invited', 'active')
          ORDER BY
@@ -72,7 +72,7 @@ async function linkPartnerByContact(userId, email, phone) {
 
     const { rows } = await pool.query(
         `SELECT id, code, name, email, phone, tier, status
-         FROM partners
+         FROM affiliates
          WHERE ${clauses.join(' AND ')}
          ORDER BY
            CASE status WHEN 'active' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,
@@ -84,7 +84,7 @@ async function linkPartnerByContact(userId, email, phone) {
     if (!partner) return null;
 
     await pool.query(
-        `UPDATE partners SET user_id = $1, updated_at = NOW() WHERE id = $2 AND user_id IS NULL`,
+        `UPDATE affiliates SET user_id = $1, updated_at = NOW() WHERE id = $2 AND user_id IS NULL`,
         [userId, partner.id],
     );
     return { ...partner, user_id: userId };
@@ -200,7 +200,7 @@ async function linkAgenciesByEmail(userId, email) {
 async function getLinkedPartner(userId) {
     const { rows } = await pool.query(
         `SELECT id, code, name, email, phone, tier, status
-         FROM partners
+         FROM affiliates
          WHERE user_id = $1 AND status = 'active'
          LIMIT 1`,
         [userId],
@@ -212,7 +212,7 @@ async function getLinkedPartner(userId) {
 async function getPartnerRowForUser(userId) {
     const { rows } = await pool.query(
         `SELECT id, code, name, email, phone, tier, status, created_at
-         FROM partners
+         FROM affiliates
          WHERE user_id = $1
            AND status IN ('pending', 'invited', 'active', 'paused')
          ORDER BY
@@ -414,7 +414,7 @@ async function ensureUserFromPartner(partner) {
 
     if (!partner.user_id || partner.user_id !== user.id) {
         await pool.query(
-            `UPDATE partners SET user_id = $1, updated_at = NOW()
+            `UPDATE affiliates SET user_id = $1, updated_at = NOW()
              WHERE id = $2 AND (user_id IS NULL OR user_id = $1)`,
             [user.id, partner.id],
         );
@@ -507,7 +507,7 @@ async function authenticateUnified(email, password) {
 
     // 2) Partner portal password (create/link buyer account)
     const { rows: partners } = await pool.query(
-        `SELECT * FROM partners WHERE LOWER(email) = $1 AND status = 'active' LIMIT 1`,
+        `SELECT * FROM affiliates WHERE LOWER(email) = $1 AND status = 'active' LIMIT 1`,
         [emailLower],
     );
     if (partners[0]?.password_hash) {
@@ -551,16 +551,18 @@ async function mintPartnerSession(userId, userAgent) {
     const linked = (await getLinkedPartner(userId)) || partner;
     if (!linked) return null;
     const session = await partnerAuth.createSession(linked.id, userAgent);
-    return {
-        token: session.token,
-        expires_at: session.expiresAt,
-        partner: {
+    const identity = {
             id: linked.id,
             code: linked.code,
             name: linked.name,
             email: linked.email,
             tier: linked.tier,
-        },
+        };
+    return {
+        token: session.token,
+        expires_at: session.expiresAt,
+        partner: identity,
+        affiliate: identity,
     };
 }
 
@@ -608,7 +610,7 @@ async function applyPartnerUpgrade(user, body = {}) {
     // Also block duplicate pending by email (legacy unlinked apply)
     const { rows: byEmail } = await pool.query(
         `SELECT id, code, name, email, phone, tier, status, user_id
-         FROM partners
+         FROM affiliates
          WHERE LOWER(email) = $1 AND status IN ('pending', 'invited', 'active')
          LIMIT 1`,
         [email],
@@ -621,7 +623,7 @@ async function applyPartnerUpgrade(user, body = {}) {
             );
         }
         await pool.query(
-            `UPDATE partners SET user_id = $1, updated_at = NOW()
+            `UPDATE affiliates SET user_id = $1, updated_at = NOW()
              WHERE id = $2 AND (user_id IS NULL OR user_id = $1)`,
             [user.id, byEmail[0].id],
         );
@@ -639,14 +641,14 @@ async function applyPartnerUpgrade(user, body = {}) {
         );
     }
 
-    const { allocatePartnerCode, normalizePhone: normPhone } = require('./partner-attribution');
+    const { allocateAffiliateCode, normalizePhone: normPhone } = require('./affiliate-attribution');
     const phoneNorm = normPhone(phoneRaw) || String(phoneRaw).trim();
     const waNorm = normPhone(body.whatsapp) || phoneNorm;
     const name =
         String(body.name || '').trim() ||
         `${user.first_name || ''} ${user.last_name || ''}`.trim() ||
         email.split('@')[0];
-    const partnerCode = await allocatePartnerCode(name, body.code);
+    const partnerCode = await allocateAffiliateCode(name, body.code);
     const notes = [
         'Account upgrade apply',
         `user_id: ${user.id}`,
@@ -655,7 +657,7 @@ async function applyPartnerUpgrade(user, body = {}) {
     ].join('\n');
 
     const { rows } = await pool.query(
-        `INSERT INTO partners (code, name, phone, email, password_hash, tier, status, notes, user_id)
+        `INSERT INTO affiliates (code, name, phone, email, password_hash, tier, status, notes, user_id)
          VALUES ($1, $2, $3, $4, NULL, 't1', 'pending', $5, $6)
          RETURNING id, code, name, phone, email, tier, status`,
         [partnerCode, name, phoneNorm, email, notes, user.id],
@@ -720,7 +722,7 @@ function emailSafe(email) {
 
 /** After admin approves a partner — link matching customer user if present. */
 async function linkPartnerOnApprove(partnerId) {
-    const { rows } = await pool.query(`SELECT * FROM partners WHERE id = $1`, [partnerId]);
+    const { rows } = await pool.query(`SELECT * FROM affiliates WHERE id = $1`, [partnerId]);
     const partner = rows[0];
     if (!partner || partner.status !== 'active') return null;
     if (partner.user_id) return partner.user_id;
@@ -735,7 +737,7 @@ async function linkPartnerOnApprove(partnerId) {
     if (!users[0]) return null;
 
     await pool.query(
-        `UPDATE partners SET user_id = $1, updated_at = NOW() WHERE id = $2 AND user_id IS NULL`,
+        `UPDATE affiliates SET user_id = $1, updated_at = NOW() WHERE id = $2 AND user_id IS NULL`,
         [users[0].id, partnerId],
     );
     return users[0].id;
