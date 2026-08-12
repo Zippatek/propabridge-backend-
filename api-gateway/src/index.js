@@ -317,7 +317,7 @@ server.listen(PORT, async () => {
     console.error('[Startup] Database connection failed:', e.message);
   }
   try {
-    const { runStartupMigrations, ensurePropertiesPropertyIdColumn, ensureAgencyIdentityColumns, ensureDeveloperConsolidation, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns, ensurePropertyTextMetadataAndAuditTables, ensureOpenBuildingsInfra, ensureLandMapInfra, ensurePaymentInfra, ensurePropertyMediaUrlConstraint, ensurePropertyTypeTaxonomy, ensureListingVerificationPropertyType, ensureListingVerificationImagerySource, ensureListingVerificationConstructionStatus, ensureNeighborhoodVerification, ensureListingPublishLog, ensureFieldJobsInfra, ensureAuthenticatedCapturesInfra, ensureIntakeOutreachInfra, ensurePartnerDemandOs, ensureLocationIntelColumn, ensureSatelliteVisionCacheColumns, ensureUsersStatusColumn, ensureUnifiedAccountLinks, ensureListingPricingDetails, healAppointmentLeadPhones, ensurePinProvenance, ensureFieldJobQaGate, ensureVerificationOutcomes, ensureAppointmentNoShowStatus, ensureMediaProvenanceAndGallery, verificationCoverageSnapshot } = require('./db/auto-migrate');
+    const { runStartupMigrations, ensurePropertiesPropertyIdColumn, ensureAgencyIdentityColumns, ensureDeveloperConsolidation, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns, ensurePropertyTextMetadataAndAuditTables, ensureOpenBuildingsInfra, ensureLandMapInfra, ensurePaymentInfra, ensurePropertyMediaUrlConstraint, ensurePropertyTypeTaxonomy, ensureListingVerificationPropertyType, ensureListingVerificationImagerySource, ensureListingVerificationConstructionStatus, ensureNeighborhoodVerification, ensureListingPublishLog, ensureFieldJobsInfra, ensureAuthenticatedCapturesInfra, ensureIntakeOutreachInfra, ensurePartnerDemandOs, ensureLocationIntelColumn, ensureSatelliteVisionCacheColumns, ensurePlatformSettingsTable, ensureUsersStatusColumn, ensureUnifiedAccountLinks, ensureListingPricingDetails, healAppointmentLeadPhones, ensurePinProvenance, ensureFieldJobQaGate, ensureVerificationOutcomes, ensureAppointmentNoShowStatus, ensureMediaProvenanceAndGallery, verificationCoverageSnapshot } = require('./db/auto-migrate');
     try {
       const r = await runStartupMigrations();
       if (r.applied > 0) {
@@ -387,6 +387,9 @@ server.listen(PORT, async () => {
     );
     await ensureSatelliteVisionCacheColumns().catch(e =>
       console.error('[Startup] satellite vision cache columns safeguard failed (non-fatal):', e.message)
+    );
+    await ensurePlatformSettingsTable().catch(e =>
+      console.error('[Startup] platform_settings table safeguard failed (non-fatal):', e.message)
     );
     await ensureUsersStatusColumn().catch(e =>
       console.error('[Startup] users.status column safeguard failed (non-fatal):', e.message)

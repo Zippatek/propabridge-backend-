@@ -1973,6 +1973,38 @@ async function runSentinelTemporalCheck(client, verificationId, { force = false 
         && (Date.now() - cachedAt) < SENTINEL_CACHE_MS
         && hasDurableSentinelChips(cached);
 
+    // Cost-control gate before any EE init/spawn. Cached results still surface.
+    let eeEnabled = true;
+    try {
+        const { isEarthEngineEnabled } = require('./platformSettings');
+        eeEnabled = await isEarthEngineEnabled();
+    } catch (e) {
+        console.warn('[sentinel] earth_engine flag check failed (continuing ON):', e && e.message);
+        eeEnabled = true;
+    }
+    if (!eeEnabled) {
+        const pauseNote = 'Satellite analysis paused (cost control)';
+        if (cached) {
+            return {
+                status: 'complete',
+                cached: true,
+                paused: true,
+                note: pauseNote,
+                analysis: cached,
+                checked_at: row.sentinel_temporal_at,
+                findings: Array.isArray(cached.findings) ? cached.findings : [],
+            };
+        }
+        if (!force && !needed) {
+            return { status: 'skipped', paused: true, note: pauseNote };
+        }
+        return {
+            status: 'paused',
+            paused: true,
+            note: pauseNote,
+        };
+    }
+
     // Auto-run only for land/off-plan/vacant-looking. Recheck (force) always refreshes
     // when coordinates exist so ops can compare residential vs land deltas.
     if (!force && !needed && !cached) {
