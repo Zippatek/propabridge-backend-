@@ -49,9 +49,15 @@ app.use(express.urlencoded({ extended: true, limit: '15mb' }));
 // Prevent HTTP Param Pollution
 app.use(hpp());
 
-// Enforce HTTPS
+// Enforce HTTPS (Cloud Run terminates TLS). Behind AWS ALB :80 the load balancer
+// overwrites X-Forwarded-Proto to "http" even when CloudFront viewers use HTTPS,
+// so skip this redirect when DISABLE_HTTPS_REDIRECT=true (ECS dual-run).
 app.use((req, res, next) => {
-  if (process.env.NODE_ENV === 'production' && req.headers['x-forwarded-proto'] !== 'https') {
+  if (
+    process.env.NODE_ENV === 'production' &&
+    process.env.DISABLE_HTTPS_REDIRECT !== 'true' &&
+    req.headers['x-forwarded-proto'] !== 'https'
+  ) {
     return res.redirect(`https://${req.get('host')}${req.url}`);
   }
   next();
