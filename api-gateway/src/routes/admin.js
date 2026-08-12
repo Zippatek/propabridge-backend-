@@ -80,6 +80,67 @@ const verifyAdminRole = (req, res, next) => {
     next();
 };
 
+// ── GET/PUT /admin/settings/earth-engine ─────────────────────────────────────
+// Persistent cost-control toggle for Google Earth Engine (Sentinel temporal).
+// Default ON. Off skips EE init/spawn and returns last cached result when present.
+router.get('/settings/earth-engine', verifyAdminRole, async (_req, res) => {
+    try {
+        const {
+            getEarthEngineSetting,
+            envEarthEngineDefault,
+            EE_COST_NOTE,
+            KEY_EARTH_ENGINE,
+        } = require('../services/platformSettings');
+        const setting = await getEarthEngineSetting();
+        res.json({
+            key: KEY_EARTH_ENGINE,
+            label: 'Earth Engine / satellite analysis',
+            enabled: setting.enabled,
+            source: setting.source,
+            env_default: envEarthEngineDefault(),
+            updated_at: setting.updated_at || null,
+            updated_by: setting.updated_by || null,
+            note: EE_COST_NOTE,
+        });
+    } catch (err) {
+        console.error('[settings/earth-engine GET]', err.message);
+        res.status(500).json({ error: err.message || 'Failed to read Earth Engine setting' });
+    }
+});
+
+router.put('/settings/earth-engine', verifyAdminRole, async (req, res) => {
+    try {
+        if (typeof req.body?.enabled !== 'boolean') {
+            return res.status(400).json({ error: 'Body must include boolean enabled' });
+        }
+        const {
+            setEarthEngineEnabled,
+            EE_COST_NOTE,
+            KEY_EARTH_ENGINE,
+        } = require('../services/platformSettings');
+        const updatedBy =
+            (req.headers['x-admin-actor'] && String(req.headers['x-admin-actor']).slice(0, 120)) ||
+            'admin';
+        const setting = await setEarthEngineEnabled(!!req.body.enabled, updatedBy);
+        console.log(
+            `[settings/earth-engine] set enabled=${setting.enabled} by=${updatedBy}`,
+        );
+        res.json({
+            ok: true,
+            key: KEY_EARTH_ENGINE,
+            label: 'Earth Engine / satellite analysis',
+            enabled: setting.enabled,
+            source: setting.source,
+            updated_at: setting.updated_at || null,
+            updated_by: setting.updated_by || null,
+            note: EE_COST_NOTE,
+        });
+    } catch (err) {
+        console.error('[settings/earth-engine PUT]', err.message);
+        res.status(500).json({ error: err.message || 'Failed to update Earth Engine setting' });
+    }
+});
+
 /** Upcoming / all appointments (agency + consumer scheduler rows), soonest first. */
 router.get('/appointments', verifyAdminRole, async (req, res) => {
     try {

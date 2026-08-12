@@ -1336,6 +1336,15 @@ async function ensureSatelliteVisionCacheColumns() {
 }
 
 /**
+ * Admin-togglable feature flags (Earth Engine cost control, etc.).
+ * Additive only — empty table means env defaults apply.
+ */
+async function ensurePlatformSettingsTable() {
+    const { ensurePlatformSettingsTable: ensure } = require('../services/platformSettings');
+    return ensure();
+}
+
+/**
  * Listing pin location_intel JSONB (migration 052). Additive only —
  * measured Distance Matrix anchors; never invents drive times.
  */
@@ -1972,6 +1981,7 @@ module.exports = {
     ensurePartnerDemandOs,
     ensureLocationIntelColumn,
     ensureSatelliteVisionCacheColumns,
+    ensurePlatformSettingsTable,
     ensureUsersStatusColumn,
     ensureUnifiedAccountLinks,
     ensureListingPricingDetails,

@@ -87,10 +87,14 @@ bash api-gateway/scripts/geo/fetch_sentinel_chips.sh \
 | Mount | `/secrets/earthengine/key.json` |
 | Env | `GOOGLE_APPLICATION_CREDENTIALS=/secrets/earthengine/key.json` |
 | Env | `EARTHENGINE_PROJECT=studio-6084005125-75144` |
+| Env | `EARTH_ENGINE_ENABLED` (optional; default ON). Admin Settings toggle persists in `platform_settings` |
 | Hook | `POST /admin/verifications/:id/geo-checks` + Recheck |
 | Cache | `listing_verifications.sentinel_temporal_result` / `_at` (30 days) |
 | Chips | `gs://propabridge-listings-us/geo/sentinel/{listing_id}/t0.jpg` + `t1.jpg` (public URLs in JSON `chip_urls`) |
 | Findings | `geo.temporal_structure` / `geo.temporal_no_structure` |
+
+Cost control: Admin → Settings → **Earth Engine / satellite analysis** pauses new EE
+calls (returns cached result). Does **not** cancel the GCP Basic Subscription.
 
 Runs for land / off-plan / vacant-looking satellite stage. Durable store is the
 `built_delta` scalar + plain-English message **and** GCS before/after RGB chips
