@@ -242,7 +242,32 @@ router.get('/capabilities', buyerRoute(async (req, res) => {
     }
 }));
 
-// ─── POST /auth/upgrade/partner ── apply Partner stage (admin must approve) ──
+// ─── POST /auth/upgrade/affiliate ── apply Realtor Affiliate (admin must approve)
+router.post('/upgrade/affiliate', buyerRoute(async (req, res) => {
+    try {
+        const { rows } = await pool.query(
+            `SELECT id, email, phone, first_name, last_name, role, kyc_status
+             FROM users WHERE id = $1 LIMIT 1`,
+            [req.user.id],
+        );
+        if (!rows[0]) return res.status(404).json({ error: 'User not found' });
+        const result = await accountCapabilities.applyPartnerUpgrade(rows[0], req.body || {});
+        const capabilities = await accountCapabilities.resolveCapabilities(rows[0]);
+        res.status(result.already ? 200 : 201).json({
+            success: true,
+            ...result,
+            capabilities,
+            message: result.stage === 'active'
+                ? 'Realtor affiliate is already active on this account.'
+                : 'Affiliate application received. Propabridge will review — Affiliate appears in your switcher after approval.',
+        });
+    } catch (err) {
+        console.error('[Upgrade Affiliate]', err.message);
+        res.status(err.status || 500).json({ error: err.message || 'Upgrade failed' });
+    }
+}));
+
+// Legacy alias — same as /upgrade/affiliate
 router.post('/upgrade/partner', buyerRoute(async (req, res) => {
     try {
         const { rows } = await pool.query(

@@ -8,13 +8,15 @@ const { formatNigerianPhone } = require('./twilio');
 
 const LOCK_DAYS = Number(process.env.AFFILIATE_ATTRIBUTION_LOCK_DAYS || 90);
 
+// CPA amounts frozen at 0. Closer pay is 5% of recorded transaction_amount on admin close.
 const REWARD_AMOUNTS = {
-    inspection: Number(process.env.AFFILIATE_REWARD_INSPECTION_NGN || 5000),
-    close: Number(process.env.AFFILIATE_REWARD_CLOSE_NGN || 50000),
-    listing_live: Number(process.env.AFFILIATE_REWARD_LISTING_LIVE_NGN || 10000),
+    inspection: 0,
+    close: 0,
+    listing_live: 0,
     click: 0,
     wa_start: 0,
     signup: 0,
+    deal_closed: 0,
 };
 
 function normalizePhone(phone) {
@@ -293,76 +295,14 @@ async function recordEvent({ affiliateId, phone, visitorKey, eventType, entityId
 }
 
 /**
- * Create a pending reward for a billable milestone if attribution exists.
- * Idempotent per (affiliate, event_type, entity_id) when entity_id provided.
+ * Connector CPA is frozen (13 Aug 2026). Historical affiliate_rewards rows stay.
+ * New inspection/close/listing_live credits must not insert. 5% closer pay goes
+ * through admin deal close (event_type = deal_closed), not this function.
  */
 async function creditAffiliateReward({
-    phone,
-    visitorKey,
     eventType,
-    entityId = null,
-    notes = null,
-    amountNgn = null,
-    autoCreate = true,
 } = {}) {
-    if (!['inspection', 'close', 'listing_live'].includes(eventType)) {
-        return { created: false, reason: 'non_billable_event' };
-    }
-
-    const lock = await getActiveLock({ phone, visitorKey });
-    if (!lock) {
-        return { created: false, reason: 'no_attribution' };
-    }
-
-    const amount = amountNgn != null ? Number(amountNgn) : (REWARD_AMOUNTS[eventType] || 0);
-    if (amount <= 0) {
-        return { created: false, reason: 'zero_amount', affiliate_id: lock.affiliate_id };
-    }
-
-    if (entityId) {
-        const { rows: existing } = await pool.query(
-            `SELECT r.*
-             FROM affiliate_rewards r
-             JOIN attribution_events e ON e.id = r.attribution_id
-             WHERE r.affiliate_id = $1
-               AND r.event_type = $2
-               AND e.entity_id = $3
-               AND r.status != 'rejected'
-             LIMIT 1`,
-            [lock.affiliate_id, eventType, String(entityId)],
-        );
-        if (existing[0]) {
-            return { created: false, reason: 'already_credited', reward: existing[0] };
-        }
-    }
-
-    const event = await recordEvent({
-        affiliateId: lock.affiliate_id,
-        phone: lock.phone || normalizePhone(phone),
-        visitorKey: visitorKey || lock.visitor_key,
-        eventType,
-        entityId,
-        metadata: { reward_candidate: true },
-    });
-
-    if (!autoCreate) {
-        return { created: false, reason: 'auto_create_off', event, affiliate_id: lock.affiliate_id };
-    }
-
-    const { rows } = await pool.query(
-        `INSERT INTO affiliate_rewards (affiliate_id, event_type, amount_ngn, status, attribution_id, notes)
-         VALUES ($1, $2, $3, 'pending', $4, $5)
-         RETURNING *`,
-        [lock.affiliate_id, eventType, amount, event.id, notes],
-    );
-
-    return {
-        created: true,
-        reward: rows[0],
-        event,
-        affiliate_id: lock.affiliate_id,
-        affiliate_code: lock.affiliate_code,
-    };
+    return { created: false, reason: 'cpa_frozen', event_type: eventType || null };
 }
 
 module.exports = {
