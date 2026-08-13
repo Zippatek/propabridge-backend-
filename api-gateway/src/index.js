@@ -317,7 +317,7 @@ server.listen(PORT, async () => {
     console.error('[Startup] Database connection failed:', e.message);
   }
   try {
-    const { runStartupMigrations, ensurePropertiesPropertyIdColumn, ensureAgencyIdentityColumns, ensureDeveloperConsolidation, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns, ensurePropertyTextMetadataAndAuditTables, ensureOpenBuildingsInfra, ensureLandMapInfra, ensurePaymentInfra, ensurePropertyMediaUrlConstraint, ensurePropertyTypeTaxonomy, ensureListingVerificationPropertyType, ensureListingVerificationImagerySource, ensureListingVerificationConstructionStatus, ensureNeighborhoodVerification, ensureListingPublishLog, ensureFieldJobsInfra, ensureAuthenticatedCapturesInfra, ensureIntakeOutreachInfra, ensurePartnerDemandOs, ensureLocationIntelColumn, ensureSatelliteVisionCacheColumns, ensurePlatformSettingsTable, ensureUsersStatusColumn, ensureUnifiedAccountLinks, ensureListingPricingDetails, healAppointmentLeadPhones, ensurePinProvenance, ensureFieldJobQaGate, ensureVerificationOutcomes, ensureAppointmentNoShowStatus, ensureMediaProvenanceAndGallery, verificationCoverageSnapshot } = require('./db/auto-migrate');
+    const { runStartupMigrations, ensurePropertiesPropertyIdColumn, ensureAgencyIdentityColumns, ensureDeveloperConsolidation, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns, ensurePropertyTextMetadataAndAuditTables, ensureOpenBuildingsInfra, ensureLandMapInfra, ensurePaymentInfra, ensurePropertyMediaUrlConstraint, ensurePropertyTypeTaxonomy, ensureListingVerificationPropertyType, ensureListingVerificationImagerySource, ensureListingVerificationConstructionStatus, ensureNeighborhoodVerification, ensureListingPublishLog, ensureFieldJobsInfra, ensureAuthenticatedCapturesInfra, ensureIntakeOutreachInfra, ensurePartnerDemandOs, ensureAffiliateCloserLedger, ensureLocationIntelColumn, ensureSatelliteVisionCacheColumns, ensurePlatformSettingsTable, ensureUsersStatusColumn, ensureUnifiedAccountLinks, ensureListingPricingDetails, healAppointmentLeadPhones, ensurePinProvenance, ensureFieldJobQaGate, ensureVerificationOutcomes, ensureAppointmentNoShowStatus, ensureMediaProvenanceAndGallery, verificationCoverageSnapshot } = require('./db/auto-migrate');
     try {
       const r = await runStartupMigrations();
       if (r.applied > 0) {
@@ -381,6 +381,9 @@ server.listen(PORT, async () => {
     );
     await ensurePartnerDemandOs().catch(e =>
       console.error('[Startup] partner/demand OS safeguard failed (non-fatal):', e.message)
+    );
+    await ensureAffiliateCloserLedger().catch(e =>
+      console.error('[Startup] affiliate closer ledger safeguard failed (non-fatal):', e.message)
     );
     await ensureLocationIntelColumn().catch(e =>
       console.error('[Startup] location_intel column safeguard failed (non-fatal):', e.message)

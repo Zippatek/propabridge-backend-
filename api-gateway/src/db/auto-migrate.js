@@ -1260,6 +1260,53 @@ async function ensurePartnerDemandOs() {
 }
 
 /**
+ * Closer 5% ledger: widen affiliate_rewards.event_type for deal_closed,
+ * store recorded consideration on affiliate_deals. Does not drop CPA history.
+ */
+async function ensureAffiliateCloserLedger() {
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        await client.query(`
+            ALTER TABLE IF EXISTS affiliate_deals
+                ADD COLUMN IF NOT EXISTS transaction_amount DECIMAL(15,2);
+        `);
+        await client.query(`
+            DO $$
+            DECLARE
+                r RECORD;
+            BEGIN
+                IF to_regclass('public.affiliate_rewards') IS NULL THEN
+                    RETURN;
+                END IF;
+                FOR r IN
+                    SELECT c.conname
+                    FROM pg_constraint c
+                    JOIN pg_class t ON c.conrelid = t.oid
+                    WHERE t.relname = 'affiliate_rewards'
+                      AND c.contype = 'c'
+                      AND pg_get_constraintdef(c.oid) ILIKE '%event_type%'
+                LOOP
+                    EXECUTE format('ALTER TABLE affiliate_rewards DROP CONSTRAINT IF EXISTS %I', r.conname);
+                END LOOP;
+                ALTER TABLE affiliate_rewards
+                    ADD CONSTRAINT affiliate_rewards_event_type_check
+                    CHECK (event_type IN (
+                        'click', 'wa_start', 'signup', 'inspection', 'close',
+                        'listing_live', 'deal_closed'
+                    ));
+            END $$;
+        `);
+        await client.query('COMMIT');
+    } catch (e) {
+        await client.query('ROLLBACK').catch(() => {});
+        console.error('[Startup] affiliate closer ledger safeguard skipped (non-fatal):', e.message);
+    } finally {
+        client.release();
+    }
+}
+
+/**
  * Heal upcoming appointments missing denormalized lead_phone when the linked
  * lead (or session) has a phone. ADK book_viewing historically omitted these
  * columns; admin /scheduler/remind then failed with "no lead_phone".
@@ -1979,6 +2026,7 @@ module.exports = {
     ensureAuthenticatedCapturesInfra,
     ensureIntakeOutreachInfra,
     ensurePartnerDemandOs,
+    ensureAffiliateCloserLedger,
     ensureLocationIntelColumn,
     ensureSatelliteVisionCacheColumns,
     ensurePlatformSettingsTable,

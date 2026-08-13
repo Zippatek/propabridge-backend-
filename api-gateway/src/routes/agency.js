@@ -1626,30 +1626,6 @@ router.post('/inspections', verifyAgencyToken, async (req, res) => {
             }
         }
 
-        // Partner CPA: auto-create pending reward if buyer phone has first-touch attribution.
-        // Non-fatal — never blocks inspection booking. Separate from agency fulfillment pay.
-        if (leadPhone && process.env.PARTNER_PORTAL_ENABLED !== 'false') {
-            try {
-                const { creditPartnerReward } = require('../services/partner-attribution');
-                const credit = await creditPartnerReward({
-                    phone: leadPhone,
-                    eventType: 'inspection',
-                    entityId: saved.id,
-                    notes: 'Auto: inspection booked via agency portal',
-                    autoCreate: true,
-                });
-                if (credit.created) {
-                    notification.partner_reward = {
-                        created: true,
-                        reward_id: credit.reward?.id,
-                        partner_code: credit.partner_code,
-                    };
-                }
-            } catch (credErr) {
-                console.warn('[agency/inspections] partner credit skipped:', credErr.message);
-            }
-        }
-
         res.status(201).json({
             ...saved,
             notification,
