@@ -460,7 +460,8 @@ router.get('/admin', requireAffiliatePortal, verifyAdmin, async (req, res) => {
         const { rows } = await pool.query(
             `SELECT p.id, p.code, p.name, p.phone, p.email, p.tier, p.status, p.notes,
                     p.previous_codes, p.paystack_recipient_code, p.created_at,
-                    p.license_number, p.lead_count, p.deals_closed, p.total_earned_ngn
+                    p.license_number, p.lead_count, p.deals_closed, p.total_earned_ngn,
+                    p.coverage_areas
              FROM affiliates p
              ORDER BY p.created_at DESC
              LIMIT 200`,
@@ -773,19 +774,76 @@ router.get('/admin/deals', requireAffiliatePortal, verifyAdmin, async (req, res)
 });
 
 // POST /affiliates/admin/deals
+// Allocate a real buyer brief to an approved realtor affiliate (5% closer path).
+// Not listing allocation. Not Inner Circle / ESV / agency assign.
 router.post('/admin/deals', requireAffiliatePortal, verifyAdmin, async (req, res) => {
     try {
-        const { affiliate_id, lead_name, lead_phone, lead_email, notes } = req.body;
-        if (!affiliate_id || !lead_name) return res.status(400).json({ error: 'affiliate_id and lead_name required' });
-        
-        const { rows } = await pool.query(
-            `INSERT INTO affiliate_deals (affiliate_id, lead_name, lead_phone, lead_email, notes, status)
-             VALUES ($1, $2, $3, $4, $5, 'assigned') RETURNING *`,
-            [affiliate_id, lead_name, lead_phone, lead_email, notes]
+        const { affiliate_id, lead_id, lead_name, lead_phone, lead_email, notes } = req.body || {};
+        if (!affiliate_id) return res.status(400).json({ error: 'affiliate_id required' });
+        const name = String(lead_name || '').trim();
+        const phone = String(lead_phone || '').trim() || null;
+        const email = String(lead_email || '').trim() || null;
+        const briefId = lead_id != null && String(lead_id).trim() ? String(lead_id).trim() : null;
+        if (!name) return res.status(400).json({ error: 'lead_name required' });
+        if (!briefId && !phone) {
+            return res.status(400).json({
+                error: 'Pick a real buyer brief (lead_id) or include the buyer phone. Do not type a fake listing.',
+            });
+        }
+
+        const { rows: affRows } = await pool.query(
+            `SELECT id, status, name FROM affiliates WHERE id = $1`,
+            [affiliate_id],
         );
-        // Increment lead count on affiliate
-        await pool.query(`UPDATE affiliates SET lead_count = lead_count + 1 WHERE id = $1`, [affiliate_id]);
+        const affiliate = affRows[0];
+        if (!affiliate) return res.status(404).json({ error: 'Affiliate not found' });
+        if (affiliate.status !== 'active') {
+            return res.status(400).json({
+                error: 'Only approved (active) realtor affiliates can receive buyer briefs',
+            });
+        }
+
+        if (briefId) {
+            const { rows: open } = await pool.query(
+                `SELECT id FROM affiliate_deals
+                 WHERE lead_id = $1 AND status IN ('assigned', 'verifying')
+                 LIMIT 1`,
+                [briefId],
+            );
+            if (open[0]) {
+                return res.status(409).json({
+                    error: 'This buyer already has an open affiliate brief',
+                    deal_id: open[0].id,
+                });
+            }
+        }
+
+        const { rows } = await pool.query(
+            `INSERT INTO affiliate_deals (affiliate_id, lead_id, lead_name, lead_phone, lead_email, notes, status)
+             VALUES ($1, $2, $3, $4, $5, $6, 'assigned') RETURNING *`,
+            [affiliate_id, briefId, name, phone, email, notes || null],
+        );
+        await pool.query(`UPDATE affiliates SET lead_count = COALESCE(lead_count, 0) + 1 WHERE id = $1`, [affiliate_id]);
         res.json({ deal: rows[0] });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// POST /affiliates/admin/deals/:dealId/match-property
+router.post('/admin/deals/:dealId/match-property', requireAffiliatePortal, verifyAdmin, async (req, res) => {
+    try {
+        const { property_id } = req.body || {};
+        if (!property_id) return res.status(400).json({ error: 'property_id required' });
+        const { rowCount } = await pool.query(
+            `UPDATE affiliate_deals
+             SET property_id = $1,
+                 status = CASE WHEN status = 'assigned' THEN 'verifying' ELSE status END
+             WHERE id = $2 AND status IN ('assigned', 'verifying')`,
+            [String(property_id).trim(), req.params.dealId],
+        );
+        if (rowCount === 0) return res.status(404).json({ error: 'Deal not found or already closed' });
+        res.json({ success: true });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }

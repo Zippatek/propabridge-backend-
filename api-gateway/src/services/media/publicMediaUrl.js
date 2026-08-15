@@ -7,15 +7,18 @@
  * object path.
  *
  * Env:
- *   MEDIA_PUBLIC_MODE=gcs   (default) serve via GCS public URL
- *   MEDIA_PUBLIC_MODE=cdn   serve via CDN hostname (when DNS is live)
- *   GCS_BUCKET, CDN_DOMAIN, GCS_PUBLIC_BASE (optional override)
+ *   MEDIA_PUBLIC_MODE=gcs   serve via GCS public URL (deleted in AWS cutover)
+ *   MEDIA_PUBLIC_MODE=cdn   serve via CDN_DOMAIN
+ *   MEDIA_PUBLIC_MODE=s3    serve via S3_PUBLIC_BASE or CloudFront (AWS prod)
+ *   GCS_BUCKET, CDN_DOMAIN, GCS_PUBLIC_BASE, S3_PUBLIC_BASE
  */
 
-const CDN_DOMAIN = process.env.CDN_DOMAIN || 'cdn.propabridge.com';
+const CDN_DOMAIN = (process.env.CDN_DOMAIN || 'd1gp8s6tkqu5j3.cloudfront.net').replace(/^https?:\/\//, '').replace(/\/+$/, '');
 const GCS_BUCKET = process.env.GCS_BUCKET || 'propabridge-listings-us';
 const GCS_PUBLIC_BASE = (process.env.GCS_PUBLIC_BASE || `https://storage.googleapis.com/${GCS_BUCKET}`).replace(/\/+$/, '');
-const MEDIA_PUBLIC_MODE = (process.env.MEDIA_PUBLIC_MODE || 'gcs').toLowerCase();
+const S3_PUBLIC_BASE = (process.env.S3_PUBLIC_BASE || `https://${CDN_DOMAIN}`).replace(/\/+$/, '');
+const MEDIA_PUBLIC_MODE = (process.env.MEDIA_PUBLIC_MODE || process.env.MEDIA_STORAGE || 'gcs').toLowerCase();
+const USE_S3_PUBLIC = MEDIA_PUBLIC_MODE === 's3' || MEDIA_PUBLIC_MODE === 'cdn' || (process.env.MEDIA_STORAGE || '').toLowerCase() === 's3';
 
 const GCS_HOST = 'storage.googleapis.com';
 
@@ -66,7 +69,7 @@ function objectPathFromUrl(url) {
 
     try {
         const u = new URL(trimmed);
-        if (u.hostname === CDN_DOMAIN) {
+        if (u.hostname === CDN_DOMAIN || u.hostname.endsWith('.cloudfront.net')) {
             return u.pathname.replace(/^\/+/, '');
         }
         if (u.hostname === GCS_HOST) {
@@ -77,6 +80,15 @@ function objectPathFromUrl(url) {
         if (u.hostname.endsWith('.storage.googleapis.com')) {
             const bucket = u.hostname.slice(0, -'.storage.googleapis.com'.length);
             if (bucket === GCS_BUCKET) return u.pathname.replace(/^\/+/, '');
+        }
+        if (u.hostname.includes('.s3.') && u.hostname.endsWith('.amazonaws.com')) {
+            return u.pathname.replace(/^\/+/, '');
+        }
+        try {
+            const s3host = new URL(S3_PUBLIC_BASE).hostname;
+            if (u.hostname === s3host) return u.pathname.replace(/^\/+/, '');
+        } catch {
+            /* ignore */
         }
     } catch {
         return null;
@@ -112,6 +124,9 @@ function toPublicMediaUrl(url) {
     }
 
     if (path) {
+        if (USE_S3_PUBLIC) {
+            return MEDIA_PUBLIC_MODE === 'cdn' ? cdnPublicUrl(path) : `${S3_PUBLIC_BASE}/${path}`;
+        }
         return MEDIA_PUBLIC_MODE === 'cdn' ? cdnPublicUrl(path) : gcsPublicUrl(path);
     }
 
@@ -123,6 +138,8 @@ function toPublicMediaUrl(url) {
             host === GCS_HOST ||
             host.endsWith('.storage.googleapis.com') ||
             host === CDN_DOMAIN ||
+            host.endsWith('.cloudfront.net') ||
+            host.includes('.s3.') ||
             host.endsWith('.googleusercontent.com') ||
             host === 'images.unsplash.com'
         ) {

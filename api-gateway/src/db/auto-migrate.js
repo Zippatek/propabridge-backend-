@@ -1272,6 +1272,19 @@ async function ensureAffiliateCloserLedger() {
                 ADD COLUMN IF NOT EXISTS transaction_amount DECIMAL(15,2);
         `);
         await client.query(`
+            ALTER TABLE IF EXISTS affiliate_deals
+                ADD COLUMN IF NOT EXISTS lead_id VARCHAR(80);
+        `);
+        await client.query(`
+            ALTER TABLE IF EXISTS affiliates
+                ADD COLUMN IF NOT EXISTS coverage_areas TEXT[];
+        `);
+        await client.query(`
+            CREATE INDEX IF NOT EXISTS idx_affiliate_deals_lead_id
+                ON affiliate_deals (lead_id)
+                WHERE lead_id IS NOT NULL;
+        `);
+        await client.query(`
             DO $$
             DECLARE
                 r RECORD;

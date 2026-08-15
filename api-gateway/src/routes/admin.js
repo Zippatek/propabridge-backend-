@@ -918,6 +918,7 @@ router.get('/verifications', verifyAdminRole, async (req, res) => {
                 l.verification_status,
                 l.created_at,
                 a.name            AS agency_name,
+                a.phone           AS agency_phone,
                 lv.id             AS verification_id,
                 lv.cadastral_zone,
                 lv.plot_number,
@@ -960,7 +961,7 @@ router.get('/verifications', verifyAdminRole, async (req, res) => {
                OR (l.property_id IS NOT NULL AND lv.listing_id::text = l.property_id)
              LEFT JOIN verification_findings vf ON vf.verification_id::text = lv.id::text
              WHERE l.verification_status = ANY($1::varchar[])
-             GROUP BY l.id, a.name, lv.id
+             GROUP BY l.id, a.name, a.phone, lv.id
              ORDER BY l.created_at DESC
              LIMIT $2`,
             [statuses, limit]
@@ -978,7 +979,7 @@ router.get('/verifications/:listingId', verifyAdminRole, async (req, res) => {
         if (!listingId) return res.status(404).json({ error: 'Property not found' });
 
         const { rows: lrows } = await pool.query(
-            `SELECT l.*, a.name AS agency_name
+            `SELECT l.*, a.name AS agency_name, a.phone AS agency_phone
              FROM properties l LEFT JOIN agencies a ON a.id = l.agency_id
              WHERE l.id::text = $1`,
             [listingId]

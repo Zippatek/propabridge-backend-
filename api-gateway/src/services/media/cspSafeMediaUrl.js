@@ -3,7 +3,12 @@
  */
 const { toPublicMediaUrl, CDN_DOMAIN, gcsPublicUrl } = require('./publicMediaUrl');
 
-const EXACT_HOSTS = new Set(['storage.googleapis.com', 'cdn.propabridge.com', 'images.unsplash.com']);
+const EXACT_HOSTS = new Set([
+    'storage.googleapis.com',
+    'cdn.propabridge.com',
+    'd1gp8s6tkqu5j3.cloudfront.net',
+    'images.unsplash.com',
+]);
 
 const HOST_SUFFIXES = [
     '.googleapis.com',
@@ -11,6 +16,8 @@ const HOST_SUFFIXES = [
     '.google.com',
     '.googleusercontent.com',
     '.ggpht.com',
+    '.cloudfront.net',
+    '.amazonaws.com',
 ];
 
 function isCspLoadableUrl(url) {
@@ -34,7 +41,9 @@ function toCspSafePublicUrl(url) {
     if (!resolved) return null;
     try {
         const host = new URL(resolved).hostname.toLowerCase();
-        if (host === CDN_DOMAIN) {
+        // Legacy: cdn.propabridge.com was unwired, so rewrite that host to GCS.
+        // Do NOT rewrite CloudFront / S3 — GCS listings bucket is deleted.
+        if (host === 'cdn.propabridge.com' && host !== 'd1gp8s6tkqu5j3.cloudfront.net') {
             const path = new URL(resolved).pathname.replace(/^\/+/, '');
             if (path) resolved = gcsPublicUrl(path);
         }

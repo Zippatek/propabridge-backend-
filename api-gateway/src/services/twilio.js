@@ -164,15 +164,20 @@ function opsWhatsAppFrom() {
     ).trim() || null;
 }
 
-/** Ops alert: WhatsApp via separate From when available, plus SMS backup.
- *  Freeform WA can accept then fail async (63016) for numbers without an
- *  open session — SMS ensures customer-care still gets the ping.
+/** Ops alert: WhatsApp via separate From when available.
+ *  SMS only if OPS_ALERT_SMS_FALLBACK=1 (default off — burns Twilio credit).
  */
+function opsSmsFallbackEnabled() {
+    const raw = String(process.env.OPS_ALERT_SMS_FALLBACK || '0').trim().toLowerCase();
+    return !['0', 'false', 'no', 'off', ''].includes(raw);
+}
+
 async function sendOpsAlert(message) {
     const phones = opsAlertPhones();
     if (!phones.length || !(message || '').trim()) return 0;
     const from = opsWhatsAppFrom();
     const smsBody = String(message).slice(0, 1500);
+    const allowSms = opsSmsFallbackEnabled();
     let sent = 0;
     for (const phone of phones) {
         let ok = false;
@@ -187,11 +192,15 @@ async function sendOpsAlert(message) {
                 console.warn('[ops] WA alert failed for ***' + phone.slice(-4), e.message);
             }
         }
-        try {
-            const sid = await sendSMS(phone, smsBody);
-            if (sid) ok = true;
-        } catch (e) {
-            console.warn('[ops] SMS alert failed for ***' + phone.slice(-4), e.message);
+        if (allowSms) {
+            try {
+                const sid = await sendSMS(phone, smsBody);
+                if (sid) ok = true;
+            } catch (e) {
+                console.warn('[ops] SMS alert failed for ***' + phone.slice(-4), e.message);
+            }
+        } else if (!ok) {
+            console.warn('[ops] SMS fallback disabled — dropping alert for ***' + phone.slice(-4));
         }
         if (ok) sent += 1;
     }
