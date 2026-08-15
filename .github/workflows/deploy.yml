@@ -43,15 +43,3 @@ jobs:
           docker push -a $ECR_REGISTRY/$ECR_REPOSITORY
           echo "image=$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" >> $GITHUB_OUTPUT
 
-      - name: Deploy to App Runner
-        id: deploy-apprunner
-        uses: awslabs/amazon-app-runner-deploy@main
-        with:
-          service: ${{ env.SERVICE_NAME }}
-          image: ${{ steps.build-image.outputs.image }}
-          access-role-arn: ${{ secrets.AWS_APPRUNNER_ROLE_ARN }}
-          region: ${{ env.AWS_REGION }}
-          cpu: 1
-          memory: 2
-          port: 8080
-          wait-for-service-stability-seconds: 1200
