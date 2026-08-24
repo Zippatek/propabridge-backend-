@@ -7,7 +7,7 @@ const { pool } = require('../config/database');
 const { normalizeListingType } = require('../utils/normalizeListingType');
 const { normalizePropertyType } = require('../utils/normalizePropertyType');
 const verification = require('../services/verification');
-const { CDN_DOMAIN } = require('../services/media/uploadToCDN');
+const { CDN_DOMAIN, uploadToCDN } = require('../services/media/uploadToCDN');
 const { toPublicMediaUrl } = require('../services/media/publicMediaUrl');
 const { fetchOsmBuildings, mergeFootprints } = require('../services/overpass');
 const { generatePropertyId, getCityCode } = require('../utils/propertyId');
@@ -15,6 +15,28 @@ const multer = require('multer');
 const csv = require('csv-parser');
 const fs = require('fs');
 const upload = multer({ dest: '/tmp/csv-uploads/' });
+const uploadMem = multer({ storage: multer.memoryStorage() });
+
+// POST /admin/upload-image
+// General-purpose image upload for the admin dashboard (e.g., properties)
+router.post('/upload-image', verifyAdminRole, uploadMem.single('file'), async (req, res) => {
+    try {
+        if (!req.file) {
+            return res.status(400).json({ detail: 'No file uploaded' });
+        }
+        
+        // Determine object prefix based on query param (e.g. ?folder=properties)
+        const folder = req.query.folder || 'misc';
+        const prefix = `${folder}/`;
+        
+        const publicUrl = await uploadToCDN(req.file.buffer, req.file.mimetype, prefix);
+        
+        res.json({ url: publicUrl });
+    } catch (err) {
+        console.error('[Admin Upload Image Error]', err.message);
+        res.status(500).json({ detail: 'Upload failed: ' + err.message });
+    }
+});
 /** Accepts property id (including PB- prefixed) or listing_verifications.id UUID in the URL. */
 async function resolveListingIdForVerificationParam(db, rawParam) {
     const id = rawParam == null ? '' : String(rawParam).trim();
