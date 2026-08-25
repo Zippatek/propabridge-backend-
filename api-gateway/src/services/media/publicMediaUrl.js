@@ -13,11 +13,8 @@
  */
 
 const CDN_DOMAIN = process.env.CDN_DOMAIN || 'cdn.propabridge.com';
-const GCS_BUCKET = process.env.GCS_BUCKET || 'propabridge-listings-us';
-const GCS_PUBLIC_BASE = (process.env.GCS_PUBLIC_BASE || `https://storage.googleapis.com/${GCS_BUCKET}`).replace(/\/+$/, '');
-const MEDIA_PUBLIC_MODE = (process.env.MEDIA_PUBLIC_MODE || 'gcs').toLowerCase();
-
-const GCS_HOST = 'storage.googleapis.com';
+const MEDIA_PUBLIC_MODE = (process.env.MEDIA_PUBLIC_MODE || 's3').toLowerCase();
+const S3_PUBLIC_BASE = (process.env.S3_PUBLIC_BASE || `https://${process.env.S3_BUCKET || 'propabridge-listings-099623381267'}.s3.amazonaws.com`).replace(/\/+$/, '');
 
 /** Legacy hosts that must never be returned to clients or next/image. */
 const BLOCKED_MEDIA_HOSTS = new Set([
@@ -58,14 +55,13 @@ function objectPathFromUrl(url) {
         if (u.hostname === CDN_DOMAIN) {
             return u.pathname.replace(/^\/+/, '');
         }
-        if (u.hostname === GCS_HOST) {
-            const parts = u.pathname.split('/').filter(Boolean);
-            if (parts[0] === GCS_BUCKET) return parts.slice(1).join('/');
-        }
-        // Virtual-hosted bucket URL: https://<bucket>.storage.googleapis.com/<object>
-        if (u.hostname.endsWith('.storage.googleapis.com')) {
-            const bucket = u.hostname.slice(0, -'.storage.googleapis.com'.length);
-            if (bucket === GCS_BUCKET) return u.pathname.replace(/^\/+/, '');
+        
+        // Virtual-hosted bucket URL: https://<bucket>.s3.amazonaws.com/<object>
+        if (u.hostname.endsWith('.s3.amazonaws.com')) {
+            const bucket = process.env.S3_BUCKET || 'propabridge-listings-099623381267';
+            if (u.hostname === `${bucket}.s3.amazonaws.com`) {
+                return u.pathname.replace(/^\/+/, '');
+            }
         }
     } catch {
         return null;
@@ -73,8 +69,10 @@ function objectPathFromUrl(url) {
     return null;
 }
 
-function gcsPublicUrl(objectPath) {
-    return `${GCS_PUBLIC_BASE}/${String(objectPath).replace(/^\/+/, '')}`;
+
+
+function s3PublicUrl(objectPath) {
+    return `${S3_PUBLIC_BASE}/${String(objectPath).replace(/^\/+/, '')}`;
 }
 
 function cdnPublicUrl(objectPath) {
@@ -101,7 +99,11 @@ function toPublicMediaUrl(url) {
     }
 
     if (path) {
-        return MEDIA_PUBLIC_MODE === 'cdn' ? cdnPublicUrl(path) : gcsPublicUrl(path);
+        if (MEDIA_PUBLIC_MODE === 'cdn') {
+            return cdnPublicUrl(path);
+        } else {
+            return s3PublicUrl(path);
+        }
     }
 
     // Already a public HTTPS URL we recognise — return as-is (CSP allows storage.googleapis.com).
@@ -109,8 +111,8 @@ function toPublicMediaUrl(url) {
         const u = new URL(trimmed);
         const host = u.hostname.toLowerCase();
         if (
-            host === GCS_HOST ||
             host.endsWith('.storage.googleapis.com') ||
+            host.endsWith('.s3.amazonaws.com') ||
             host === CDN_DOMAIN ||
             host.endsWith('.googleusercontent.com') ||
             host === 'images.unsplash.com'
@@ -171,18 +173,15 @@ function applyPublicMediaToProperty(property) {
 
 function isCanonicalMediaUrl(url) {
     if (!url || typeof url !== 'string') return false;
-    return url.startsWith(`https://${CDN_DOMAIN}/`) || url.startsWith(`${GCS_PUBLIC_BASE}/`);
+    return url.startsWith(`https://${CDN_DOMAIN}/`) || url.startsWith(`${S3_PUBLIC_BASE}/`);
 }
 
 module.exports = {
-    CDN_DOMAIN,
-    GCS_BUCKET,
-    GCS_PUBLIC_BASE,
     MEDIA_PUBLIC_MODE,
     BLOCKED_MEDIA_HOSTS,
     isBlockedMediaUrl,
     objectPathFromUrl,
-    gcsPublicUrl,
+    s3PublicUrl,
     cdnPublicUrl,
     toPublicMediaUrl,
     toPublicMediaUrls,
