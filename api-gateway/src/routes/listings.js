@@ -3,13 +3,13 @@ const router = express.Router();
 const https = require('https');
 const multer = require('multer');
 const { v4: uuidv4 } = require('uuid');
-const { Storage } = require('@google-cloud/storage');
+const { uploadToCDN } = require('../services/media/uploadToCDN');
 const { GoogleGenerativeAI } = require('@google/generative-ai');
 const { pool } = require('../config/database');
 const { getProductionPool, isPromotionEnabled } = require('../config/productionPool');
 const { getProperties, getProperty, syncPropertyMedia, findOrCreateAgencyByName } = require('../services/db');
 const { promoteListing, promoteListings } = require('../services/listingPromotion');
-const { resolveCoverImageUrl, toPublicMediaUrl, gcsPublicUrl } = require('../services/media/publicMediaUrl');
+const { resolveCoverImageUrl, toPublicMediaUrl } = require('../services/media/publicMediaUrl');
 const { parseSearchQuery } = require('../services/gemini');
 const vertex = require('../services/vertex');
 const { normalizeListingType } = require('../utils/normalizeListingType');
@@ -89,31 +89,9 @@ function formatListingInsertError(err) {
 // Express best practice: static / literal segments before parametric routes).
 // ─────────────────────────────────────────────────────────────────────────────
 
-const GCS_BUCKET = process.env.GCS_BUCKET || 'propabridge-listings-us';
-
-let _gcsClient = null;
-function _getGcsBucket() {
-    if (!_gcsClient) _gcsClient = new Storage();
-    return _gcsClient.bucket(GCS_BUCKET);
-}
-
-/** Turn low-level GCS / gRPC errors into something operators can act on. */
-function formatGcsUploadError(err) {
+/** Format upload errors */
+function formatUploadError(err) {
     const m = err && err.message ? err.message : String(err);
-    const credHints =
-        /Could not load the default credentials|The file at .* does not exist, or it is not a file|Could not refresh access token|invalid_grant|Application Default Credentials|ENOENT.*\.json|metadata\.google\.internal|ENOTFOUND.*googleapis|GaxiosError: unable|does not have any credentials/i.test(
-            m,
-        );
-    const networkHints =
-        /system error occurred|uv_interface_addresses|EAI_AGAIN|socket hang up|ECONNRESET|UNAVAILABLE|14 UNAUTHENTICATED|ENOTFOUND/i.test(
-            m,
-        );
-    if (credHints) {
-        return `Listing uploads use Google Cloud Storage. For local dev, set GOOGLE_APPLICATION_CREDENTIALS to a service account JSON key with permission to create objects in bucket "${GCS_BUCKET}" (e.g. Storage Object Admin on that bucket). Original error: ${m}`;
-    }
-    if (networkHints) {
-        return `Google Cloud Storage request failed (${m}). Check network, VPN, firewall, and credentials.`;
-    }
     return process.env.NODE_ENV === 'production' ? 'Upload failed' : m;
 }
 
@@ -136,20 +114,12 @@ router.post('/uploads/image', (req, res) => {
         if (err) return res.status(400).json({ error: err.message });
         if (!req.file) return res.status(400).json({ error: 'No file uploaded.' });
         try {
-            const ext = (req.file.originalname.split('.').pop() || 'jpg').toLowerCase();
-            const objectName = `admin-listings/${uuidv4()}.${ext}`;
-            const bucket = _getGcsBucket();
-            const file = bucket.file(objectName);
-            await file.save(req.file.buffer, {
-                metadata: { contentType: req.file.mimetype },
-                resumable: false,
-                public: true,
-            });
-            const url = gcsPublicUrl(objectName);
+            const url = await uploadToCDN(req.file.buffer, req.file.mimetype, 'admin-listings/');
+            const objectName = url.split('/').slice(3).join('/'); // Approximate path for compat
             return res.status(201).json({ url, path: objectName });
         } catch (e) {
             console.error('[admin upload]', e.message);
-            return res.status(500).json({ error: formatGcsUploadError(e) });
+            return res.status(500).json({ error: formatUploadError(e) });
         }
     });
 });
@@ -174,19 +144,9 @@ router.post('/uploads/plan', (req, res) => {
         if (!req.file) return res.status(400).json({ error: 'No file uploaded.' });
         try {
             const originalName = req.file.originalname || 'plan';
-            const ext = (originalName.split('.').pop() || (req.file.mimetype === 'application/pdf' ? 'pdf' : 'bin')).toLowerCase();
-            const objectName = `admin-plans/${uuidv4()}.${ext}`;
-            const bucket = _getGcsBucket();
-            const file = bucket.file(objectName);
-            await file.save(req.file.buffer, {
-                metadata: {
-                    contentType: req.file.mimetype,
-                    contentDisposition: `inline; filename="${originalName.replace(/"/g, '')}"`,
-                },
-                resumable: false,
-                public: true,
-            });
-            const url = `https://storage.googleapis.com/${GCS_BUCKET}/${objectName}`;
+            const url = await uploadToCDN(req.file.buffer, req.file.mimetype, 'admin-plans/');
+            const objectName = url.split('/').slice(3).join('/');
+            
             return res.status(201).json({
                 url,
                 path: objectName,
@@ -196,7 +156,7 @@ router.post('/uploads/plan', (req, res) => {
             });
         } catch (e) {
             console.error('[admin plan upload]', e.message);
-            return res.status(500).json({ error: formatGcsUploadError(e) });
+            return res.status(500).json({ error: formatUploadError(e) });
         }
     });
 });
