@@ -3,7 +3,7 @@
  * Enforces the strict CDN-only contract for all property objects.
  */
 
-const { GCS_PUBLIC_BASE, CDN_DOMAIN } = require('./publicMediaUrl');
+const { S3_PUBLIC_BASE, CDN_DOMAIN } = require('./publicMediaUrl');
 
 /**
  * Validates that all images in a list of properties (or a single property)
@@ -27,7 +27,7 @@ function validateImages(input) {
                 throw new Error(`Invalid image URL for property ${p.id || p.property_id}: ${img}`);
             }
             const allowed =
-                img.startsWith(`${GCS_PUBLIC_BASE}/`) ||
+                img.startsWith(`${S3_PUBLIC_BASE}/`) ||
                 img.startsWith('https://storage.googleapis.com/') ||
                 img.startsWith('https://images.unsplash.com/') ||
                 img.startsWith(`https://${CDN_DOMAIN}/`);
@@ -47,7 +47,7 @@ function assertCDN(url) {
         throw new Error(`Invalid image URL: ${url}`);
     }
     const allowed =
-        url.startsWith(`${GCS_PUBLIC_BASE}/`) ||
+        url.startsWith(`${S3_PUBLIC_BASE}/`) ||
         url.startsWith('https://storage.googleapis.com/') ||
         url.startsWith('https://images.unsplash.com/') ||
         url.startsWith(`https://${CDN_DOMAIN}/`);

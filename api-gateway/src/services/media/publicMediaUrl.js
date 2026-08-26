@@ -78,6 +78,24 @@ function objectPathFromUrl(url) {
         if (u.hostname.includes('.s3.') && u.hostname.endsWith('.amazonaws.com')) {
             return u.pathname.replace(/^\/+/, '');
         }
+        
+        // GCS URLs: https://storage.googleapis.com/<bucket>/<object>
+        if (u.hostname === 'storage.googleapis.com') {
+            const bare = u.pathname.replace(/^\/+/, '');
+            // If it already starts with a known prefix, assume bucket is missing
+            if (OBJECT_PREFIXES.some(p => bare.startsWith(p))) return bare;
+            // Otherwise, strip the bucket name (first segment)
+            const parts = bare.split('/');
+            if (parts.length > 1) {
+                return parts.slice(1).join('/');
+            }
+            return bare;
+        }
+        // GCS Virtual Hosted: https://<bucket>.storage.googleapis.com/<object>
+        if (u.hostname.endsWith('.storage.googleapis.com')) {
+            return u.pathname.replace(/^\/+/, '');
+        }
+
         try {
             const s3host = new URL(S3_PUBLIC_BASE).hostname;
             if (u.hostname === s3host) return u.pathname.replace(/^\/+/, '');
@@ -212,4 +230,5 @@ module.exports = {
     applyPublicMediaToProperty,
     applyGalleryAndCover,
     isCanonicalMediaUrl,
+    S3_PUBLIC_BASE,
 };
