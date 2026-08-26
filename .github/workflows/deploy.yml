@@ -7,8 +7,8 @@ on:
 
 env:
   AWS_REGION: us-east-1
-  ECR_REPOSITORY: propabridge-backend
-  SERVICE_NAME: propabridge-backend
+  ECR_REPOSITORY: propabridge-api-gateway
+  SERVICE_NAME: propabridge-api-gateway
 
 jobs:
   deploy:
