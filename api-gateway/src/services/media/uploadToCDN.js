@@ -9,9 +9,9 @@ const sharp = require('sharp');
 
 // -- S3 SETUP --
 const s3Client = new S3Client({
-    region: process.env.AWS_REGION || 'us-east-1'
+    region: (process.env.AWS_REGION || 'us-east-1').trim().replace(/['"]/g, '')
 });
-const s3BucketName = process.env.S3_BUCKET || 'propabridge-listings-099623381267';
+const s3BucketName = (process.env.S3_BUCKET || 'propabridge-listings-099623381267').trim().replace(/['"]/g, '');
 
 // The custom domain for production media (canonical path; see publicMediaUrl.js for serving)
 const CDN_DOMAIN = process.env.CDN_DOMAIN || 'cdn.propabridge.com';

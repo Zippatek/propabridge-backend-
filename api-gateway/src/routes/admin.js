@@ -94,7 +94,7 @@ async function withSavepoint(client, name, fn) {
 // Falls back to 'supersecret-admin-token' so the service still works locally without a .env.
 const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
 
-const verifyAdminRole = (req, res, next) => {
+function verifyAdminRole(req, res, next) {
     const adminToken = req.headers['x-admin-token'];
     if (!adminToken || adminToken !== ADMIN_TOKEN) {
         return res.status(403).json({ success: false, message: 'Forbidden. Admin role required.' });
