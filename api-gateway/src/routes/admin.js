@@ -1,7 +1,6 @@
 const express = require('express');
 const https = require('https');
 const router = express.Router();
-const { Storage } = require('@google-cloud/storage');
 const { GoogleGenerativeAI } = require('@google/generative-ai');
 const { pool } = require('../config/database');
 const { normalizeListingType } = require('../utils/normalizeListingType');
@@ -9,6 +8,7 @@ const { normalizePropertyType } = require('../utils/normalizePropertyType');
 const verification = require('../services/verification');
 const { CDN_DOMAIN, uploadToCDN } = require('../services/media/uploadToCDN');
 const { toPublicMediaUrl } = require('../services/media/publicMediaUrl');
+const { listKeys, deleteObject, listingsBucket, publicUrlForKey } = require('../services/media/objectStore');
 const { fetchOsmBuildings, mergeFootprints } = require('../services/overpass');
 const { generatePropertyId, getCityCode } = require('../utils/propertyId');
 const multer = require('multer');
@@ -2058,26 +2058,22 @@ async function bucketObjectUrlLinked(url) {
 
 /** Scan agency-listings/** ; orphans = objects not referenced on any property row or property_images.url */
 async function scanAgencyListingOrphans(maxScan) {
-    const bucketName = process.env.GCS_BUCKET || 'propabridge-listings-us';
+    const bucketName = listingsBucket();
     const prefix = 'agency-listings/';
-    const PUBLIC = `https://${CDN_DOMAIN}/`;
-    const storage = new Storage();
-    const bucket = storage.bucket(bucketName);
-    const [files] = await bucket.getFiles({ prefix });
+    const files = await listKeys(prefix, maxScan);
 
     const orphans = [];
     let scanned = 0;
-    for (const f of files) {
-        if (f.name.endsWith('/')) continue;
-        const parts = f.name.split('/');
+    for (const name of files) {
+        const parts = name.split('/');
         if (parts[0] !== 'agency-listings' || parts.length < 3) continue;
         if (scanned >= maxScan) break;
         scanned += 1;
 
-        const url = `${PUBLIC}${f.name}`;
+        const url = publicUrlForKey(name);
         const linked = await bucketObjectUrlLinked(url);
         if (!linked) {
-            orphans.push({ url, path: f.name, agency_id: parts[1] });
+            orphans.push({ url, path: name, agency_id: parts[1] });
         }
     }
     return { orphans, scanned, bucketName };
@@ -2116,7 +2112,7 @@ router.post('/orphan-bucket-images/delete', verifyAdminRole, express.json(), asy
 
     if (!dryRun && !confirm) {
         return res.status(400).json({
-            error: 'Confirmation required for GCS delete',
+            error: 'Confirmation required for orphan delete',
             hint: 'Pass confirm=DELETE_ORPHANS (query or body) or dryRun: true',
         });
     }
@@ -2136,12 +2132,10 @@ router.post('/orphan-bucket-images/delete', verifyAdminRole, express.json(), asy
             });
         }
 
-        const storage = new Storage();
-        const bucket = storage.bucket(bucketName);
         let deleted = 0;
         for (const o of orphans) {
             try {
-                await bucket.file(o.path).delete();
+                await deleteObject(o.path);
                 deleted += 1;
             } catch (e) {
                 failed.push({ path: o.path, error: e.message || String(e) });
@@ -2164,7 +2158,7 @@ router.post('/orphan-bucket-images/delete', verifyAdminRole, express.json(), asy
 
 // POST /admin/orphan-bucket-images/attach — body: { path, propertyId }
 router.post('/orphan-bucket-images/attach', verifyAdminRole, express.json(), async (req, res) => {
-    const bucketName = process.env.GCS_BUCKET || 'propabridge-listings-us';
+    const bucketName = listingsBucket();
     const PUBLIC = `https://${CDN_DOMAIN}/`;
 
     const objectPath = req.body && req.body.path;
@@ -2227,7 +2221,7 @@ router.post('/orphan-bucket-images/attach', verifyAdminRole, express.json(), asy
 // ─────────────────────────────────────────────────────────────────────────────
 // POST /admin/import-bucket-images
 //
-// Walks gs://propabridge-listings-us/{admin-listings,agency-listings}/** and:
+// Walks listings-bucket {admin-listings,agency-listings}/** and:
 //   - if the URL is already referenced by a properties row (in images JSONB
 //     or cover_image_url), counts it as already_linked and ensures a
 //     property_images row exists.
@@ -2238,9 +2232,8 @@ router.post('/orphan-bucket-images/attach', verifyAdminRole, express.json(), asy
 // Idempotent — safe to re-run.
 
 router.post('/import-bucket-images', verifyAdminRole, async (req, res) => {
-    const bucketName = process.env.GCS_BUCKET || 'propabridge-listings-us';
+    const bucketName = listingsBucket();
     const prefixes   = ['admin-listings/', 'agency-listings/'];
-    const PUBLIC     = `https://storage.googleapis.com/${bucketName}/`;
 
     const stats = {
         total_objects: 0,
@@ -2253,15 +2246,11 @@ router.post('/import-bucket-images', verifyAdminRole, async (req, res) => {
     const sample_rows = [];
 
     try {
-        const storage = new Storage();
-        const bucket  = storage.bucket(bucketName);
-
         for (const prefix of prefixes) {
-            const [files] = await bucket.getFiles({ prefix });
-            for (const f of files) {
-                if (f.name.endsWith('/')) continue;
+            const files = await listKeys(prefix, 15000);
+            for (const name of files) {
                 stats.total_objects += 1;
-                const url = `${PUBLIC}${f.name}`;
+                const url = publicUrlForKey(name);
 
                 // Try to find a properties row that already references this URL.
                 // Priority 1: property_media (the source of truth)

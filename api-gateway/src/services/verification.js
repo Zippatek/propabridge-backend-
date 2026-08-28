@@ -1761,18 +1761,13 @@ function safeSentinelListingKey(listingId) {
 
 /**
  * Download ephemeral Earth Engine thumbnails and persist to the listings bucket.
- * Paths: gs://propabridge-listings-us/geo/sentinel/{listing_id}/t0.jpg|t1.jpg
- * Bucket is already public-read; Cloud Run / EE SAs have objectAdmin.
+ * Paths: geo/sentinel/{listing_id}/t0.jpg|t1.jpg
  */
 async function persistSentinelChips(listingId, thumbUrls) {
     const empty = { chip_urls: {}, chip_gs_uris: {}, chip_uploaded_at: null };
     if (!thumbUrls || (!thumbUrls.t0 && !thumbUrls.t1)) return empty;
 
-    const { Storage } = require('@google-cloud/storage');
-    const { gcsPublicUrl } = require('./media/publicMediaUrl');
-    const bucketName = process.env.GCS_BUCKET || 'propabridge-listings-us';
-    const storage = new Storage();
-    const bucket = storage.bucket(bucketName);
+    const { putObject, listingsBucket } = require('./media/objectStore');
     const key = safeSentinelListingKey(listingId);
     const stamp = Date.now();
     const out = {
@@ -1796,23 +1791,15 @@ async function persistSentinelChips(listingId, thumbUrls) {
                 continue;
             }
             const objectPath = `${SENTINEL_CHIP_PREFIX}${key}/${name}.jpg`;
-            const file = bucket.file(objectPath);
-            await file.save(buf, {
-                resumable: false,
-                public: true,
-                metadata: {
-                    contentType: 'image/jpeg',
-                    cacheControl: 'public, max-age=86400',
-                    metadata: {
-                        listing_id: String(listingId || ''),
-                        epoch: name,
-                        source: 'sentinel-2-ee-thumb',
-                    },
-                },
+            const url = await putObject({
+                key: objectPath,
+                buffer: buf,
+                contentType: 'image/jpeg',
+                cacheControl: 'public, max-age=86400',
+                isPublic: true,
             });
-            out.chip_gs_uris[name] = `gs://${bucketName}/${objectPath}`;
-            // Cache-bust so Recheck/force shows regenerated chips in the Queue UI.
-            out.chip_urls[name] = `${gcsPublicUrl(objectPath)}?v=${stamp}`;
+            out.chip_gs_uris[name] = `s3://${listingsBucket()}/${objectPath}`;
+            out.chip_urls[name] = `${url}${url.includes('?') ? '&' : '?'}v=${stamp}`;
         } catch (e) {
             console.warn(`[sentinel] chip upload ${name} failed:`, e && e.message);
         }

@@ -74,7 +74,7 @@ TEMPLATES = [
         "language": "en",
         "variables": {
             "1": (
-                "https://storage.googleapis.com/propabridge-listings-us/"
+                "https://d1gp8s6tkqu5j3.cloudfront.net/"
                 "guides/propabridge_verify_property_guide.pdf"
             ),
         },

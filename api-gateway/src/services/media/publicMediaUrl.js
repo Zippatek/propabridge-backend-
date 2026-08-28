@@ -7,15 +7,22 @@
  * object path.
  *
  * Env:
- *   MEDIA_PUBLIC_MODE=gcs   serve via GCS public URL (deleted in AWS cutover)
- *   MEDIA_PUBLIC_MODE=cdn   serve via CDN_DOMAIN
- *   MEDIA_PUBLIC_MODE=s3    serve via S3_PUBLIC_BASE or CloudFront (AWS prod)
+ *   MEDIA_PUBLIC_MODE=gcs   serve via GCS public URL (bucket deleted in AWS cutover)
+ *   MEDIA_PUBLIC_MODE=cdn   serve via CDN_DOMAIN (AWS prod)
+ *   MEDIA_PUBLIC_MODE=s3    serve via S3_PUBLIC_BASE or CloudFront
+ *   MEDIA_STORAGE=s3        writes go to S3 (required in prod)
  *   GCS_BUCKET, CDN_DOMAIN, GCS_PUBLIC_BASE, S3_PUBLIC_BASE
  */
 
 const CDN_DOMAIN = process.env.CDN_DOMAIN || 'cdn.propabridge.com';
 const MEDIA_PUBLIC_MODE = (process.env.MEDIA_PUBLIC_MODE || 's3').toLowerCase();
 const S3_PUBLIC_BASE = (process.env.S3_PUBLIC_BASE || `https://${process.env.S3_BUCKET || 'propabridge-listings-099623381267'}.s3.amazonaws.com`).replace(/\/+$/, '');
+const GCS_BUCKET = process.env.GCS_BUCKET || 'propabridge-listings-us';
+const GCS_PUBLIC_BASE = (process.env.GCS_PUBLIC_BASE || `https://storage.googleapis.com/${GCS_BUCKET}`).replace(/\/+$/, '');
+
+function gcsPublicUrl(objectPath) {
+    return `${GCS_PUBLIC_BASE}/${String(objectPath).replace(/^\/+/, '')}`;
+}
 
 /** Legacy hosts that must never be returned to clients or next/image. */
 const BLOCKED_MEDIA_HOSTS = new Set([
@@ -30,11 +37,19 @@ const OBJECT_PREFIXES = [
     'normalized/',
     'admin-plans/',
     'agency-listings/',
+    'agency-plans/',
     'blogs/',
     'authenticated-captures/',
     'field-jobs/',
     'geo/',
     'neighborhoods/',
+    'kyc/',
+    'documents/',
+    'avatars/',
+    'agents/',
+    'marketing/',
+    'campaigns/',
+    'proposals/',
 ];
 
 function isBlockedMediaUrl(url) {
@@ -214,21 +229,29 @@ function applyPublicMediaToProperty(property) {
 
 function isCanonicalMediaUrl(url) {
     if (!url || typeof url !== 'string') return false;
-    return url.startsWith(`https://${CDN_DOMAIN}/`) || url.startsWith(`${S3_PUBLIC_BASE}/`);
+    return (
+        url.startsWith(`https://${CDN_DOMAIN}/`) ||
+        url.startsWith(`${S3_PUBLIC_BASE}/`) ||
+        url.startsWith(`${GCS_PUBLIC_BASE}/`)
+    );
 }
 
 module.exports = {
+    CDN_DOMAIN,
+    GCS_BUCKET,
+    GCS_PUBLIC_BASE,
+    S3_PUBLIC_BASE,
     MEDIA_PUBLIC_MODE,
     BLOCKED_MEDIA_HOSTS,
     isBlockedMediaUrl,
     objectPathFromUrl,
     s3PublicUrl,
     cdnPublicUrl,
+    gcsPublicUrl,
     toPublicMediaUrl,
     toPublicMediaUrls,
     resolveCoverImageUrl,
     applyPublicMediaToProperty,
     applyGalleryAndCover,
     isCanonicalMediaUrl,
-    S3_PUBLIC_BASE,
 };

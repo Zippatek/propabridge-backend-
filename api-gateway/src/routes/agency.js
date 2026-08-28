@@ -27,7 +27,6 @@ const { v4: uuidv4 } = require('uuid');
 const csv = require('csv-parser');
 const fs = require('fs');
 const csvUpload = multer({ dest: '/tmp/agency-csv-uploads/' });
-const { Storage } = require('@google-cloud/storage');
 const { pool } = require('../config/database');
 const { normalizeListingType } = require('../utils/normalizeListingType');
 const { normalizePropertyType } = require('../utils/normalizePropertyType');
@@ -42,6 +41,7 @@ const {
 const { sendWhatsApp, templates } = require('../services/twilio');
 const { getPropertyMedia, syncPropertyMedia, resolvePropertyMedia } = require('../services/db');
 const verification = require('../services/verification');
+const { putObject } = require('../services/media/objectStore');
 
 const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
 
@@ -1212,27 +1212,10 @@ router.get('/listings/:id/verification', verifyAgencyToken, async (req, res) => 
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Image upload (agency-scoped) — Google Cloud Storage
+// Image upload (agency-scoped) — listings bucket (S3 in prod)
 // ─────────────────────────────────────────────────────────────────────────────
-// One file per request, max 8MB. Stored in the same GCS bucket the ADK
-// uses (propabridge-listings-us) under agency-listings/{agency_id}/{uuid}.{ext}
+// One file per request, max 8MB. Stored under agency-listings/{agency_id}/{uuid}.{ext}
 // so the consumer site, ADK, and dashboard all serve images from one place.
-//
-// Auth: GCS client uses Application Default Credentials. On Cloud Run that
-// is the service account attached to the service. Locally, run:
-//   gcloud auth application-default login
-// Or set GOOGLE_APPLICATION_CREDENTIALS to a service-account key path.
-//
-// URLs: files are made public on upload so the consumer site can render
-// them with a stable URL — no signed-URL expiry to worry about.
-
-const GCS_BUCKET = process.env.GCS_BUCKET || 'propabridge-listings-us';
-
-let gcsClient = null;
-function getGcsBucket() {
-    if (!gcsClient) gcsClient = new Storage();
-    return gcsClient.bucket(GCS_BUCKET);
-}
 
 const imageUpload = multer({
     storage: multer.memoryStorage(),
@@ -1260,18 +1243,12 @@ router.post('/uploads/listing-image', verifyAgencyToken, uploadLimiter, (req, re
         try {
             const ext = (req.file.originalname.split('.').pop() || 'jpg').toLowerCase();
             const objectName = `agency-listings/${req.agency.agency_id}/${uuidv4()}.${ext}`;
-            const bucket = getGcsBucket();
-            const file = bucket.file(objectName);
-
-            await file.save(req.file.buffer, {
-                metadata: { contentType: req.file.mimetype },
-                resumable: false,
-                public: true,
+            const url = await putObject({
+                key: objectName,
+                buffer: req.file.buffer,
+                contentType: req.file.mimetype,
+                isPublic: true,
             });
-
-            // Stable public URL — no expiry. The bucket is treated as a
-            // publish-only store; deleting the object is the only revoke.
-            const url = `https://storage.googleapis.com/${GCS_BUCKET}/${objectName}`;
             res.status(201).json({ url, path: objectName });
         } catch (e) {
             console.error('[agency upload]', e.message);
@@ -1282,7 +1259,7 @@ router.post('/uploads/listing-image', verifyAgencyToken, uploadLimiter, (req, re
 });
 
 // ── Plan upload (agency-scoped) ─────────────────────────────────────────────
-// Same GCS bucket under agency-plans/{agency_id}/{uuid}.{ext}
+// Same listings bucket under agency-plans/{agency_id}/{uuid}.{ext}
 const planUpload = multer({
     storage: multer.memoryStorage(),
     limits: { fileSize: 20 * 1024 * 1024 },
@@ -1302,16 +1279,13 @@ router.post('/uploads/plan', verifyAgencyToken, uploadLimiter, (req, res) => {
         try {
             const ext = (req.file.originalname.split('.').pop() || 'pdf').toLowerCase();
             const objectName = `agency-plans/${req.agency.agency_id}/${uuidv4()}.${ext}`;
-            const bucket = getGcsBucket();
-            const file = bucket.file(objectName);
-
-            await file.save(req.file.buffer, {
-                metadata: { contentType: req.file.mimetype },
-                resumable: false,
-                public: true,
+            const url = await putObject({
+                key: objectName,
+                buffer: req.file.buffer,
+                contentType: req.file.mimetype,
+                isPublic: true,
             });
 
-            const url = `https://storage.googleapis.com/${GCS_BUCKET}/${objectName}`;
             res.status(201).json({ url, path: objectName, fileName: req.file.originalname });
         } catch (e) {
             console.error('[agency plan upload]', e.message);

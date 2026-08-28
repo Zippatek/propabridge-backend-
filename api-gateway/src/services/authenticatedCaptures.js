@@ -1,11 +1,11 @@
 /**
  * Durable authenticated capture sessions (L2) + Verification OS certificates.
- * Evidence lands in GCS under authenticated-captures/ (same bucket as field jobs).
+ * Evidence lands under authenticated-captures/ in the listings bucket (S3 in prod).
  */
 
 const crypto = require('crypto');
-const { Storage } = require('@google-cloud/storage');
 const { v4: uuidv4 } = require('uuid');
+const { putObject } = require('./media/objectStore');
 const { pool } = require('../config/database');
 const { formatNigerianPhone } = require('./twilio');
 const { resolvePublicBase } = require('./fieldJobs');
@@ -30,7 +30,6 @@ const {
 const CHALLENGE_TTL_MS = Math.max(60_000, Number(process.env.CAPTURE_CHALLENGE_TTL_MS) || 15 * 60_000);
 const CAPTURE_CONTENT_QA_ENABLED = String(process.env.CAPTURE_CONTENT_QA || '1') !== '0';
 
-const GCS_BUCKET = process.env.GCS_BUCKET || 'propabridge-listings-us';
 const MAX_EVIDENCE_DATA_URL_BYTES = 3_500_000;
 
 /** Residential (apartment, duplex, bungalow, villa, penthouse, house, …). */
@@ -94,12 +93,6 @@ async function lookupListingPropertyType(listingId) {
     } catch {
         return null;
     }
-}
-
-let _gcsClient = null;
-function getGcsBucket() {
-    if (!_gcsClient) _gcsClient = new Storage();
-    return _gcsClient.bucket(GCS_BUCKET);
 }
 
 function newCaptureToken() {
@@ -237,13 +230,12 @@ async function uploadEvidenceBuffer(buffer, contentType, extHint) {
     const ext = (extHint || ((contentType || '').includes('png') ? 'png' : 'jpg'))
         .replace(/[^a-z0-9]/gi, '') || 'jpg';
     const objectName = `authenticated-captures/${uuidv4()}.${ext}`;
-    const file = getGcsBucket().file(objectName);
-    await file.save(buffer, {
-        metadata: { contentType: contentType || 'image/jpeg' },
-        resumable: false,
-        public: true,
+    return putObject({
+        key: objectName,
+        buffer,
+        contentType: contentType || 'image/jpeg',
+        isPublic: true,
     });
-    return `https://storage.googleapis.com/${GCS_BUCKET}/${objectName}`;
 }
 
 async function parseDataUrl(dataUrl) {

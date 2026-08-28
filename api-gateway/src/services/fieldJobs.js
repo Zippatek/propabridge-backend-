@@ -3,19 +3,12 @@
  */
 
 const crypto = require('crypto');
-const { Storage } = require('@google-cloud/storage');
 const { v4: uuidv4 } = require('uuid');
 const { pool } = require('../config/database');
 const { sendWhatsApp, formatNigerianPhone } = require('./twilio');
+const { putObject } = require('./media/objectStore');
 
-const GCS_BUCKET = process.env.GCS_BUCKET || 'propabridge-listings-us';
 const MAX_EVIDENCE_DATA_URL_BYTES = 3_500_000; // ~3.5MB base64 payload cap
-
-let _gcsClient = null;
-function getGcsBucket() {
-    if (!_gcsClient) _gcsClient = new Storage();
-    return _gcsClient.bucket(GCS_BUCKET);
-}
 
 function newEvidenceToken() {
     return `fld_${Date.now().toString(36)}_${crypto.randomBytes(12).toString('hex')}`;
@@ -660,23 +653,21 @@ async function uploadEvidenceBuffer(buffer, contentType, extHint) {
         .replace(/[^a-z0-9]/gi, '') || 'jpg';
     const objectName = `field-jobs/${uuidv4()}.${ext}`;
     try {
-        const file = getGcsBucket().file(objectName);
-        await file.save(buffer, {
-            metadata: { contentType: contentType || 'image/jpeg' },
-            resumable: false,
-            public: true,
+        return await putObject({
+            key: objectName,
+            buffer,
+            contentType: contentType || 'image/jpeg',
+            isPublic: true,
         });
-        return `https://storage.googleapis.com/${GCS_BUCKET}/${objectName}`;
     } catch (err) {
-        // Bounded data-URL fallback when GCS unavailable (local / misconfigured)
         if (buffer.length > MAX_EVIDENCE_DATA_URL_BYTES) {
             throw new Error(
-                `Evidence upload failed (GCS: ${err.message}). Image too large for inline fallback.`,
+                `Evidence upload failed (${err.message}). Image too large for inline fallback.`,
             );
         }
         const b64 = buffer.toString('base64');
         const ct = contentType || 'image/jpeg';
-        console.warn('[fieldJobs] GCS upload failed, storing data URL fallback:', err.message);
+        console.warn('[fieldJobs] durable upload failed, storing data URL fallback:', err.message);
         return `data:${ct};base64,${b64}`;
     }
 }

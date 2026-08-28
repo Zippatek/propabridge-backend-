@@ -1,7 +1,7 @@
 /**
  * URLs safe to return to the admin dashboard (must match dashboard CSP img-src).
  */
-const { toPublicMediaUrl, CDN_DOMAIN, gcsPublicUrl } = require('./publicMediaUrl');
+const { toPublicMediaUrl, cdnPublicUrl } = require('./publicMediaUrl');
 
 const EXACT_HOSTS = new Set([
     'storage.googleapis.com',
@@ -41,11 +41,9 @@ function toCspSafePublicUrl(url) {
     if (!resolved) return null;
     try {
         const host = new URL(resolved).hostname.toLowerCase();
-        // Legacy: cdn.propabridge.com was unwired, so rewrite that host to GCS.
-        // Do NOT rewrite CloudFront / S3 — GCS listings bucket is deleted.
-        if (host === 'cdn.propabridge.com' && host !== 'd1gp8s6tkqu5j3.cloudfront.net') {
+        if (host === 'cdn.propabridge.com') {
             const path = new URL(resolved).pathname.replace(/^\/+/, '');
-            if (path) resolved = gcsPublicUrl(path);
+            if (path) resolved = cdnPublicUrl(path);
         }
     } catch {
         /* keep resolved */
