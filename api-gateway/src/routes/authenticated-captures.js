@@ -25,6 +25,27 @@ function errStatus(err, fallback = 500) {
     return err && err.status ? err.status : fallback;
 }
 
+function publicCertFindings(rows) {
+    return (rows || [])
+        .filter((f) => f && (f.message || f.code))
+        .slice(0, 12)
+        .map((f) => ({
+            label: String(f.code || '')
+                .replace(/[._]/g, ' ')
+                .replace(/^\w/, (c) => c.toUpperCase()),
+            text: f.message || f.code,
+            severity: f.severity || 'info',
+        }));
+}
+
+function publicCertVerdict(cert) {
+    const sev = (cert.findingsSummary || []).map((f) => String(f.severity || '').toLowerCase());
+    if (sev.includes('block')) return 'High risk';
+    if (sev.includes('flag')) return 'Caution';
+    if (cert.tier === 'L0') return 'Under review';
+    return 'Clear';
+}
+
 adminRouter.post('/', verifyAdminRole, async (req, res) => {
     try {
         const { listingId, radiusM, lat, lng, forceNew, requiredShots, propertyType, property_type, createdBy } =
@@ -146,15 +167,11 @@ publicRouter.get('/certificates/:id', async (req, res) => {
         if (!cert) return res.status(404).json({ error: 'Not found' });
         res.json({
             id: cert.id,
-            listing_id: cert.listingId,
-            tier: cert.tier,
+            verdict: publicCertVerdict(cert),
             badge: cert.badge,
-            trust_score: cert.trustScore,
-            coverage: cert.coverage,
-            findings_summary: cert.findingsSummary,
+            findings: publicCertFindings(cert.findingsSummary),
             issued_at: cert.issuedAt,
-            issuer: cert.issuer,
-            decision_source: cert.decisionSource,
+            issuer: 'Propabridge',
         });
     } catch (err) {
         res.status(errStatus(err)).json({ error: err.message });

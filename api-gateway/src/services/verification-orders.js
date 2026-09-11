@@ -161,7 +161,6 @@ function customerReport(row) {
         findings: json.findings || [],
         evidence: json.evidence || [],
         gaps: json.gaps || [],
-        questions: json.questions || [],
         summary: json.summary || null,
         next_step: json.next_step || null,
         payment: pay,
@@ -222,11 +221,6 @@ function buildReportText(row, report) {
     const findingLines = (report.findings || [])
         .map((f) => `• ${f.label} — ${sanitizeCustomerText(f.text)}`)
         .join('\n');
-    const evidenceLines = (report.evidence || [])
-        .filter((e) => e && e.text)
-        .map((e) => `• ${e.label}: ${sanitizeCustomerText(e.text)}`)
-        .join('\n');
-    const gaps = (report.gaps || []).filter(Boolean);
     const pay = report.payment || paymentBlock(row);
     return [
         `*${report.verdict || 'Caution'}* · ${row.public_id}`,
@@ -235,8 +229,6 @@ function buildReportText(row, report) {
         id.price_label ? `Listed at ${id.price_label}` : null,
         '',
         findingLines ? `*Findings*\n${findingLines}` : null,
-        evidenceLines ? `*Evidence*\n${evidenceLines}` : null,
-        gaps.length ? `*Gap*\n${gaps[0]}` : null,
         '',
         `GTBank *${pay.account_number}* · ₦50,000 / US$75 · narration ${pay.narration}`,
         reportPageUrl(row.public_id),
@@ -826,7 +818,7 @@ async function runChecks(row) {
     const listingUrl = String(row.listing_url || (isHttpUrl(row.location_text) ? row.location_text : '') || '').trim();
     let listing = null;
     if (listingUrl) {
-        listing = await withTimeout(fetchPublicListing(listingUrl), 10000, null);
+        listing = await withTimeout(fetchPublicListing(listingUrl), 12000, null);
         if (listing) checks.listing = { source: listing.source, fetched: listing.fetched, area: listing.area };
     }
 
@@ -876,27 +868,32 @@ async function runChecks(row) {
                 if (lat == null || lng == null) return { status: 'not_run', note: 'no coordinates' };
                 try {
                     const { runSentinelAtCoords } = require('./verification');
-                    return await runSentinelAtCoords(lat, lng, row.public_id, { timeoutMs: 16000 });
+                    return await runSentinelAtCoords(lat, lng, row.public_id, { timeoutMs: 26000 });
                 } catch (e) {
                     return { status: 'not_run', note: e.message };
                 }
             })(),
-            18000,
+            28000,
             { status: 'not_run', note: 'timeout' }
         ),
         withTimeout(
             (async () => {
                 const first = photoUrls[0];
+                const second = photoUrls[1];
                 if (!first) return { status: 'not_run', note: 'no photos' };
                 try {
                     const { classifyCaptureShotFromUrl } = require('./captureVisionGate');
-                    const qa = await classifyCaptureShotFromUrl(first, 'exterior_front');
+                    let qa = await classifyCaptureShotFromUrl(first, 'exterior_front');
+                    if ((!qa || qa.available === false || qa.junk) && second) {
+                        const alt = await classifyCaptureShotFromUrl(second, 'exterior_front');
+                        if (alt && alt.available !== false) qa = alt;
+                    }
                     return { status: qa.available === false ? 'not_run' : 'complete', qa };
                 } catch (e) {
                     return { status: 'not_run', note: e.message };
                 }
             })(),
-            12000,
+            18000,
             { status: 'not_run', note: 'timeout' }
         ),
         withTimeout(
@@ -1011,77 +1008,66 @@ async function runChecks(row) {
         photoText = vision.reason || 'Listing photo does not look like a real property shot.';
     } else if (vision.ok) {
         photoStatus = 'ok';
-        photoText = vision.reason || 'Listing photos look like a real property, not a screenshot.';
+        photoText = vision.reason || 'Listing photos look like a real house, not a screenshot.';
     } else {
         photoStatus = 'caution';
         photoText = vision.reason || 'Photo check was inconclusive.';
     }
 
     const sentinel = checks.sentinel || {};
-    let sentText = 'Change-over-time not run.';
+    let sentText = 'Satellite change-over-time not run.';
     let sentStatus = 'not_run';
     if (sentinel.status === 'complete' && sentinel.analysis) {
         sentStatus = 'ok';
-        sentText = sanitizeCustomerText(sentinel.analysis.plain_english || 'Sentinel ran at this pin.');
-        if (sentinel.analysis.structure_present === false && listing && listing.property_type && listing.property_type !== 'land') {
+        sentText = sanitizeCustomerText(
+            sentinel.analysis.plain_english || 'Satellite scenes were read at this pin.'
+        );
+        if (sentinel.analysis.structure_present === true) {
+            sentText =
+                sentText ||
+                'Satellite change check shows built cover at the pin.';
+        }
+        if (
+            sentinel.analysis.structure_present === false &&
+            listing &&
+            listing.property_type &&
+            listing.property_type !== 'land'
+        ) {
             sentStatus = 'caution';
+            sentText = sentText || 'Satellite does not show a building at the claimed pin.';
         }
     } else if (sentinel.status === 'no_coverage') {
         sentStatus = 'not_run';
-        sentText = 'Change-over-time: no clear satellite scenes.';
+        sentText = 'No clear satellite scenes at this pin.';
     }
 
-    let buildStatus = locationOk ? 'ok' : 'caution';
-    let buildText;
-    if (checks.catalog && checks.catalog.physical_construction_status) {
-        buildText = `On-file construction note: ${checks.catalog.physical_construction_status}.`;
-    } else if (sentinel.status === 'complete' && sentinel.analysis && sentinel.analysis.structure_present === true) {
-        buildText = 'Satellite change check shows built signal at the pin.';
-    } else if (locationOk) {
-        buildText = 'Mapped area is consistent with a built neighbourhood. Construction stage is not certified from this desk check.';
-        buildStatus = 'ok';
-    } else {
-        buildText = 'Not enough pin evidence to comment on construction.';
-        buildStatus = 'caution';
+    let listingStatus = 'caution';
+    let listingText = listingUrl ? 'Listing page could not be read.' : 'No listing link was sent.';
+    if (listing) {
+        listingStatus = listing.fetched || listing.claimed ? 'ok' : 'caution';
+        const claimBits = [
+            listing.source,
+            listing.claimed,
+            listing.price_ngn ? `listed at ${formatNairaClaim(listing.price_ngn)}` : null,
+        ].filter(Boolean);
+        listingText = claimBits.length
+            ? `${claimBits.join(' — ')}.`
+            : listing.title || 'Listing fields were parsed from the URL.';
+        if (checks.street_view === true && pinArea) {
+            listingText += ` Street-level imagery exists near ${pinArea.label}.`;
+        }
     }
 
-    let accessStatus = locationOk ? 'ok' : 'caution';
-    let accessText;
-    if (!locationOk) {
-        accessText = 'No reliable pin — access not assessed.';
-    } else if (checks.street_view === true) {
-        accessText = `Street-level imagery exists near the pin${pinArea ? ` (${pinArea.label})` : ''}. Gates and flooding are not confirmed from a desk check.`;
-    } else if (checks.street_view === false) {
-        accessText = 'No street-level imagery at the pin. Access still needs a site visit.';
-        accessStatus = 'caution';
-    } else {
-        accessText = 'Street-level imagery not run.';
-        accessStatus = 'not_run';
-    }
-
-    const priceOp = checks.price && checks.price.opinion;
-    let priceFinding = null;
-    if (!listing || listing.price_ngn == null) {
-        priceFinding = finding('price', 'Price', 'not_run', 'Listed price not parsed.');
-    } else if (!priceOp || checks.price.status === 'not_run' || priceOp.confidence === 'unmeasured') {
-        priceFinding = finding('price', 'Price', 'not_run', `Listed ${formatNairaClaim(listing.price_ngn)} — comps not run.`);
-    } else {
-        const mom = priceOp.mom_summary || priceOp.finding && priceOp.finding.message;
-        priceFinding = finding(
-            'price',
-            'Price',
-            priceOp.material_gap ? 'caution' : 'ok',
-            sanitizeCustomerText(mom || `Listed ${formatNairaClaim(listing.price_ngn)}.`)
-        );
-    }
+    const gapText =
+        'Title / Certificate of Occupancy is not in this remote check. Instruct a lawyer before you pay.';
 
     const findings = [
         finding('location', 'Location', locationStatus, locationText),
+        finding('listing', 'Listing', listingStatus, listingText),
+        finding('satellite', 'Satellite', sentStatus, sentText),
         finding('photos', 'Photos', photoStatus, photoText),
-        finding('construction', 'Construction', buildStatus, buildText),
-        finding('access', 'Access', accessStatus, accessText),
-        priceFinding,
-    ].filter(Boolean);
+        finding('gaps', 'Gaps', 'gap', gapText),
+    ];
 
     const evidence = [
         {
@@ -1121,8 +1107,7 @@ async function runChecks(row) {
         },
     ];
 
-    const notRunOnce = findings.some((f) => f.status === 'not_run') || evidence.some((e) => e.status === 'not_run');
-    const gaps = ['Title / C of O is not in this remote check — instruct a lawyer before you pay.'];
+    const gaps = [gapText];
 
     const photosJunk = Boolean(vision && vision.junk);
     const vacantVsHouse =
@@ -1151,13 +1136,8 @@ async function runChecks(row) {
         formatted_address: formatted,
     };
 
-    const questions = findingsToQuestions(findings, gaps);
     const needsHuman = !locationOk || Boolean(cityBlock) || photosJunk || checks.document_count > 0;
-    const summaryParts = [identity.claimed, locationText];
-    if (notRunOnce && findings.some((f) => f.status === 'not_run')) {
-        summaryParts.push('Some checks were not run.');
-    }
-    const summary = summaryParts.filter(Boolean).slice(0, 2).join(' ');
+    const summary = [identity.claimed, locationText].filter(Boolean).slice(0, 2).join(' ');
 
     const report = {
         verdict,
@@ -1166,7 +1146,6 @@ async function runChecks(row) {
         findings,
         evidence,
         gaps,
-        questions,
         summary,
         disclaimer:
             'Remote ground-truth check from the listing, maps, and public imagery. Not a land-registry search and not a legal title authentication.',
