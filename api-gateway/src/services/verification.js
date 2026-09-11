@@ -5,8 +5,8 @@
  * Two public functions:
  *
  *   createSubmission(client, { listingId, agencyId, body })
- *     → inserts the verification row, runs the cheap anomaly checks,
- *       writes findings, returns { verification, findings }.
+ *     → inserts the verification row (no anomaly checks). Call
+ *       runAnomalyChecks after COMMIT so the pool is not held open.
  *
  *   runAnomalyChecks(client, verificationId)
  *     → idempotent re-run of the detector against the current verification
@@ -43,6 +43,7 @@ const {
     checkConstraintClientError,
 } = require('../utils/normalizeVerificationEnums');
 const { isPriceFindingCode } = require('./priceIntelligence');
+const { parseCityAndAddress } = require('./normalizeLocation');
 
 const FIELDS = [
     'submitted_by_agency_id', 'submitted_by_user_id', 'submission_channel', 'intent',
@@ -67,8 +68,16 @@ const JSONB_FIELDS = new Set(['title_chain', 'installment_terms', 'directors']);
 const ARRAY_FIELDS = new Set(['estate_amenities']);
 
 function pickFields(body) {
+    const src = {
+        ...body,
+        address_line: body.address_line || body.location || body.address,
+        property_type: body.property_type || body.propertyType,
+        asking_price_ngn: body.asking_price_ngn ?? body.price ?? body.askingPrice,
+        bedrooms: body.bedrooms ?? body.beds,
+        bathrooms: body.bathrooms ?? body.baths,
+    };
     const out = {};
-    for (const f of FIELDS) if (body[f] !== undefined) out[f] = body[f];
+    for (const f of FIELDS) if (src[f] !== undefined) out[f] = src[f];
     return out;
 }
 
@@ -694,7 +703,8 @@ async function createSubmission(client, { listingId, agencyId, userId, body }) {
     }
 
     const verification = await insertVerification(client, listingId, fields);
-    const findings = await runAnomalyChecks(client, verification.id);
+    // Anomaly / spatial / capture-QA checks run AFTER the caller COMMITs so
+    // they never hold a pooled connection inside BEGIN…COMMIT.
 
     // Write the §2 plot polygon if the client sent GeoJSON. Done after the
     // initial insert so the column update can use ST_GeomFromGeoJSON without
@@ -719,7 +729,7 @@ async function createSubmission(client, { listingId, agencyId, userId, body }) {
         }
     }
 
-    return { verification, findings };
+    return { verification, findings: [] };
 }
 
 // Calls the fraud-service /geospatial/cross-check endpoint and writes the
@@ -865,14 +875,15 @@ function sanitizeSubmissionFields(body) {
         fields.address_line = body.address_line || body.location || body.address || null;
     }
     if (!fields.city) {
-        fields.city = body.city || null;
+        const parsed = parseCityAndAddress(body.city, fields.address_line);
+        fields.city = parsed.city || inferCityFallback(fields.address_line);
     }
 
-    if (fields.property_type !== undefined || body.property_type !== undefined) {
+    if (fields.property_type !== undefined || body.property_type !== undefined || body.propertyType !== undefined) {
         setNormalizedField(
             fields,
             'property_type',
-            verificationPropertyType(fields.property_type ?? body.property_type),
+            verificationPropertyType(fields.property_type ?? body.property_type ?? body.propertyType),
         );
     }
 
@@ -926,6 +937,15 @@ function sanitizeSubmissionFields(body) {
     if (fields.floors !== undefined) fields.floors = parseIntMaybe(fields.floors);
 
     return fields;
+}
+
+function inferCityFallback(addressLine) {
+    const raw = String(addressLine || '').trim();
+    if (!raw) return null;
+    const parts = raw.split(',').map((p) => p.trim()).filter(Boolean);
+    const last = parts[parts.length - 1];
+    if (last && last.length <= 40) return last;
+    return 'Unspecified';
 }
 
 /** Best-effort body for pickFields when backfilling a verification row from `properties`. */

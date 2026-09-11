@@ -42,6 +42,7 @@ const { sendWhatsApp, templates } = require('../services/twilio');
 const { getPropertyMedia, syncPropertyMedia, resolvePropertyMedia } = require('../services/db');
 const verification = require('../services/verification');
 const { putObject } = require('../services/media/objectStore');
+const { parseCityAndAddress } = require('../services/normalizeLocation');
 
 const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
 
@@ -594,7 +595,14 @@ router.post('/listings/bulk-upload', verifyAgencyToken, csvUpload.single('file')
 
 router.post('/listings', verifyAgencyToken, async (req, res) => {
     const b = req.body || {};
+    const parsedLoc = parseCityAndAddress(
+        b.city,
+        b.address_line || b.location || b.address || null,
+    );
+    const addressLine = parsedLoc.address_line || b.address_line || b.location || b.address || null;
+    const cityVal = parsedLoc.city || b.city || null;
     const client = await pool.connect();
+    let released = false;
     try {
         await client.query('BEGIN');
 
@@ -636,11 +644,13 @@ router.post('/listings', verifyAgencyToken, async (req, res) => {
                 req.agency.agency_id,
                 b.title || null,
                 normalizeListingType(b.type || b.transaction_type || null),
-                b.property_type ? normalizePropertyType(b.property_type) : null,
+                b.property_type || b.propertyType
+                    ? normalizePropertyType(b.property_type || b.propertyType)
+                    : null,
                 b.asking_price_ngn != null ? String(b.asking_price_ngn) : (b.price || null),
-                b.address_line || b.location || null,
-                b.neighborhood || b.neighbourhood || null,
-                b.city || null,
+                addressLine,
+                b.neighborhood || b.neighbourhood || parsedLoc.neighbourhood || null,
+                cityVal,
                 b.bedrooms != null ? String(b.bedrooms) : null,
                 b.bathrooms != null ? String(b.bathrooms) : null,
                 b.size_sqm != null ? String(b.size_sqm) : null,
@@ -703,17 +713,27 @@ router.post('/listings', verifyAgencyToken, async (req, res) => {
         }
 
         // 2. The verification record + anomaly checks.
-        const { verification: ver, findings } = await verification.createSubmission(client, {
+        const { verification: ver } = await verification.createSubmission(client, {
             listingId: String(listing.id),
             agencyId: req.agency.agency_id,
             userId: req.agency.user_id || null,
-            body: b,
+            body: { ...b, address_line: addressLine, city: cityVal, location: addressLine },
         });
 
         await client.query('COMMIT');
-        res.status(201).json({ listing, verification: ver, findings });
+        client.release();
+        released = true;
+
+        setImmediate(() => {
+            verification.runAnomalyChecks(pool, ver.id).catch((e) => {
+                console.warn('[agency listings] background anomaly checks failed:', e.message);
+            });
+        });
+        res.status(201).json({ listing, verification: ver, findings: [], checks_queued: true });
     } catch (err) {
-        await client.query('ROLLBACK');
+        if (!released) {
+            await client.query('ROLLBACK').catch(() => {});
+        }
         const clientErr = verification.checkConstraintClientError(err) || err;
         const status = clientErr.status || (err.code === '23514' ? 400 : 500);
         res.status(status).json({
@@ -722,7 +742,7 @@ router.post('/listings', verifyAgencyToken, async (req, res) => {
             constraint: clientErr.constraint || err.constraint,
         });
     } finally {
-        client.release();
+        if (!released) client.release();
     }
 });
 

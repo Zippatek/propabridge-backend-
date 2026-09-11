@@ -19,10 +19,15 @@ router.get('/', async (req, res) => {
         if (db.isMock) {
             healthcheck.checks.database = 'MOCK';
         } else {
-            const client = await db.pool.connect();
-            await client.query('SELECT 1');
-            client.release();
-            healthcheck.checks.database = 'CONNECTED';
+            const result = await db.healthCheck(2000);
+            if (result.ok) {
+                healthcheck.checks.database = 'CONNECTED';
+                healthcheck.checks.database_ms = result.ms;
+            } else {
+                healthcheck.checks.database = 'DISCONNECTED';
+                healthcheck.checks.database_error = result.error;
+                healthcheck.status = 'DEGRADED';
+            }
         }
     } catch (e) {
         healthcheck.checks.database = 'DISCONNECTED';
