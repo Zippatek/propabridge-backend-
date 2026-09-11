@@ -1,0 +1,298 @@
+/**
+ * Paid Property Verification orders.
+ *
+ * Public:
+ *   POST /verification-orders
+ *   GET  /verification-orders/public/:publicId
+ *   POST /verification-orders/:publicId/pay
+ *   POST /verification-orders/webhooks/paystack
+ *
+ * Admin / ADK:
+ *   GET    /admin/verification-orders
+ *   GET    /admin/verification-orders/sprint
+ *   PUT    /admin/verification-sprint
+ *   GET    /admin/verification-orders/:id
+ *   PATCH  /admin/verification-orders/:id
+ *   POST   /admin/verification-orders/:id/mark-paid
+ *   POST   /admin/verification-orders/:id/run-checks
+ *   POST   /admin/verification-orders/:id/send-report
+ *   POST   /admin/verification-orders/:id/quote
+ */
+
+const express = require('express');
+const crypto = require('crypto');
+const svc = require('../services/verification-orders');
+
+const publicRouter = express.Router();
+const adminRouter = express.Router();
+
+const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
+const ADK_SECRET =
+    process.env.ADK_INTERNAL_SECRET || process.env.CRON_SECRET || 'propa_cron_secret_v1';
+const PAYSTACK_SECRET = process.env.PAYSTACK_SECRET_KEY || '';
+
+function requireAdmin(req, res, next) {
+    if (req.headers['x-admin-token'] === ADMIN_TOKEN) return next();
+    return res.status(401).json({ error: 'Unauthorized' });
+}
+
+function requireAdkOrAdmin(req, res, next) {
+    const tok = req.headers['x-admin-token'] || req.headers['x-adk-secret'];
+    if (tok === ADMIN_TOKEN || tok === ADK_SECRET) return next();
+    return res.status(401).json({ error: 'Unauthorized' });
+}
+
+function verifyPaystackSignature(req) {
+    const signature = req.headers['x-paystack-signature'];
+    const raw = Buffer.isBuffer(req.rawBody)
+        ? req.rawBody
+        : Buffer.from(JSON.stringify(req.body || {}));
+    if (!PAYSTACK_SECRET || !signature) return false;
+    const expected = crypto.createHmac('sha512', PAYSTACK_SECRET).update(raw).digest('hex');
+    return signature === expected;
+}
+
+publicRouter.post('/', async (req, res) => {
+    try {
+        const { row, missing } = await svc.createOrUpdateIntake(req.body || {});
+        const prompt = svc.intakePrompt(missing, row);
+        res.status(201).json({
+            ok: true,
+            order: svc.customerSafeOrder(row),
+            missing,
+            prompt,
+            payment_how_to: missing.length === 0 ? svc.paymentHowTo(row) : null,
+        });
+    } catch (err) {
+        console.error('[verification-orders] POST failed:', err.message);
+        res.status(500).json({ error: 'Could not start verification job' });
+    }
+});
+
+publicRouter.get('/public/:publicId', async (req, res) => {
+    try {
+        const row = await svc.getByPublicId(req.params.publicId);
+        if (!row) return res.status(404).json({ error: 'Report not found' });
+        const includeReport = ['report_ready', 'delivered', 'needs_human', 'in_progress', 'paid'].includes(
+            row.status
+        );
+        res.json({
+            ok: true,
+            order: svc.customerSafeOrder(row, { includeReport }),
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+publicRouter.post('/webhooks/paystack', async (req, res) => {
+    try {
+        if (!verifyPaystackSignature(req)) {
+            return res.status(401).send('invalid signature');
+        }
+        res.sendStatus(200);
+        const event = req.body || {};
+        if (event.event !== 'charge.success') return;
+        const reference = event.data && event.data.reference;
+        await svc.applyPaidByReference(reference, event.data);
+    } catch (err) {
+        console.error('[verification-orders] paystack webhook:', err.message);
+        if (!res.headersSent) res.sendStatus(200);
+    }
+});
+
+publicRouter.post('/:publicId/pay', async (req, res) => {
+    try {
+        const row = await svc.getByPublicId(req.params.publicId);
+        if (!row) return res.status(404).json({ error: 'Job not found' });
+        const updated = await svc.initializePayment(row, { email: req.body && req.body.email });
+        res.json({
+            ok: true,
+            order: svc.customerSafeOrder(updated),
+            payment_how_to: svc.paymentHowTo(updated),
+            paystack_configured: svc.paystackConfigured(),
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+publicRouter.patch('/:publicId', async (req, res) => {
+    try {
+        const existing = await svc.getByPublicId(req.params.publicId);
+        if (!existing) return res.status(404).json({ error: 'Job not found' });
+        if (!['intake', 'quoted'].includes(existing.status)) {
+            return res.status(409).json({ error: 'Job is no longer in intake' });
+        }
+        const { row, missing } = await svc.createOrUpdateIntake({
+            ...(req.body || {}),
+            public_id: existing.public_id,
+        });
+        res.json({
+            ok: true,
+            order: svc.customerSafeOrder(row),
+            missing,
+            prompt: svc.intakePrompt(missing, row),
+            payment_how_to: missing.length === 0 ? svc.paymentHowTo(row) : null,
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+adminRouter.get('/sprint', requireAdkOrAdmin, async (_req, res) => {
+    try {
+        const metrics = await svc.sprintMetrics();
+        res.json({ ok: true, ...metrics });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+adminRouter.put('/sprint', requireAdmin, async (req, res) => {
+    try {
+        const settings = await svc.updateSprintSettings(req.body || {}, 'admin');
+        const metrics = await svc.sprintMetrics();
+        res.json({ ok: true, settings, ...metrics });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+adminRouter.get('/', requireAdkOrAdmin, async (req, res) => {
+    try {
+        const rows = await svc.listOrders({
+            status: req.query.status,
+            source: req.query.source,
+            q: req.query.q,
+            limit: req.query.limit,
+        });
+        res.json({
+            ok: true,
+            count: rows.length,
+            data: rows,
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+adminRouter.get('/by-phone/:phone', requireAdkOrAdmin, async (req, res) => {
+    try {
+        const row = await svc.findActiveByPhone(req.params.phone);
+        res.json({ ok: true, order: row || null });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+adminRouter.get('/:id', requireAdkOrAdmin, async (req, res) => {
+    try {
+        const row =
+            (await svc.getById(req.params.id)) || (await svc.getByPublicId(req.params.id));
+        if (!row) return res.status(404).json({ error: 'Not found' });
+        res.json({ ok: true, data: row, customer: svc.customerSafeOrder(row, { includeReport: true }) });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+adminRouter.patch('/:id', requireAdkOrAdmin, async (req, res) => {
+    try {
+        const existing =
+            (await svc.getById(req.params.id)) || (await svc.getByPublicId(req.params.id));
+        if (!existing) return res.status(404).json({ error: 'Not found' });
+        if (req.body && (req.body.location_text || req.body.buyer_type || req.body.media_urls)) {
+            const { row } = await svc.createOrUpdateIntake({
+                ...(req.body || {}),
+                public_id: existing.public_id,
+            });
+            const patched = await svc.adminPatch(row.id, req.body || {});
+            return res.json({ ok: true, data: patched || row });
+        }
+        const row = await svc.adminPatch(existing.id, req.body || {});
+        if (!row) return res.status(404).json({ error: 'Not found' });
+        res.json({ ok: true, data: row });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+adminRouter.post('/:id/quote', requireAdkOrAdmin, async (req, res) => {
+    try {
+        const existing =
+            (await svc.getById(req.params.id)) || (await svc.getByPublicId(req.params.id));
+        if (!existing) return res.status(404).json({ error: 'Not found' });
+        let row = await svc.applyQuote(existing);
+        if (row.quote_type === 'standard') {
+            row = await svc.initializePayment(row, { email: req.body && req.body.email });
+        }
+        res.json({
+            ok: true,
+            data: row,
+            customer: svc.customerSafeOrder(row),
+            payment_how_to: svc.paymentHowTo(row),
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+adminRouter.post('/:id/mark-paid', requireAdmin, async (req, res) => {
+    try {
+        const existing =
+            (await svc.getById(req.params.id)) || (await svc.getByPublicId(req.params.id));
+        if (!existing) return res.status(404).json({ error: 'Not found' });
+        const row = await svc.markPaid(existing, {
+            by: (req.body && req.body.by) || 'admin',
+            note: req.body && req.body.note,
+            provider: (req.body && req.body.provider) || 'manual',
+        });
+        setImmediate(() => {
+            svc.runChecksAndMaybeReport(row)
+                .then((ready) => svc.sendReport(ready))
+                .catch((e) =>
+                    console.error('[verification-orders] checks after mark-paid:', e.message)
+                );
+        });
+        res.json({ ok: true, data: row });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+adminRouter.post('/:id/run-checks', requireAdkOrAdmin, async (req, res) => {
+    try {
+        const existing =
+            (await svc.getById(req.params.id)) || (await svc.getByPublicId(req.params.id));
+        if (!existing) return res.status(404).json({ error: 'Not found' });
+        const row = await svc.runChecksAndMaybeReport(existing);
+        res.json({
+            ok: true,
+            data: row,
+            customer: svc.customerSafeOrder(row, { includeReport: true }),
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+adminRouter.post('/:id/send-report', requireAdkOrAdmin, async (req, res) => {
+    try {
+        const existing =
+            (await svc.getById(req.params.id)) || (await svc.getByPublicId(req.params.id));
+        if (!existing) return res.status(404).json({ error: 'Not found' });
+        const result = await svc.sendReport(existing, { force: Boolean(req.body && req.body.force) });
+        res.json({
+            ok: true,
+            sent: result.sent,
+            send_error: result.sendError,
+            data: result.row,
+            customer: svc.customerSafeOrder(result.row, { includeReport: true }),
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+module.exports = { publicRouter, adminRouter };

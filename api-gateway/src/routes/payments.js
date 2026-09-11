@@ -100,8 +100,13 @@ router.post('/webhook', express.raw({ type: 'application/json' }), async (req, r
 
   const event = req.body;
   if (event.event === 'charge.success') {
-    // This is already handled nicely by landmap.js webhooks, but if you have a separate flow here,
-    // you can apply it. To avoid double-processing, we will let landmap.js handle it if it relates to plots.
+    const reference = event.data && event.data.reference;
+    try {
+      const vo = require('../services/verification-orders');
+      await vo.applyPaidByReference(reference, event.data);
+    } catch (e) {
+      console.error('[payments webhook] verification order apply failed:', e.message);
+    }
   } else if (event.event === 'assign.success') {
     console.log('✅ Virtual account assigned:', event.data.account_number);
   }

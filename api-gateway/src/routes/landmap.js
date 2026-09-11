@@ -568,7 +568,17 @@ async function applySuccessfulCharge(data) {
             `SELECT * FROM payments WHERE paystack_reference = $1 FOR UPDATE`,
             [reference]
         );
-        if (pay.length === 0) { await client.query('ROLLBACK'); return; }
+        if (pay.length === 0) {
+            await client.query('ROLLBACK');
+            try {
+                const vo = require('../services/verification-orders');
+                const applied = await vo.applyPaidByReference(reference, data);
+                if (applied) return;
+            } catch (e) {
+                console.error('[Paystack webhook] verification order apply failed:', e.message);
+            }
+            return;
+        }
         const payment = pay[0];
         if (payment.status === 'success') { await client.query('ROLLBACK'); return; } // idempotent
 

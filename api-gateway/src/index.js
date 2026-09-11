@@ -111,7 +111,8 @@ app.use((req, res, next) => {
     p === '/health' ||
     p.startsWith('/health/') ||
     p.startsWith('/partners/public/') ||
-    p.startsWith('/affiliates/public/')
+    p.startsWith('/affiliates/public/') ||
+    p.startsWith('/verification-orders')
   ) {
     return next();
   }
@@ -217,6 +218,11 @@ app.use('/api',           verifyTrustedProxy, require('./routes/api'));
 app.use('/leads',         require('./routes/leads'));
 app.use('/landmap',       require('./routes/landmap'));
 app.use('/payments',      require('./routes/payments'));
+{
+  const verificationOrders = require('./routes/verification-orders');
+  app.use('/verification-orders', verificationOrders.publicRouter);
+  app.use('/admin/verification-orders', verificationOrders.adminRouter);
+}
 app.use('/upload',        verifyTrustedProxy, require('./routes/upload'));
 app.use('/notifications', verifyTrustedProxy, require('./routes/notifications'));
 app.use('/call-recordings', verifyTrustedProxy, require('./routes/call-recordings'));
