@@ -13,11 +13,11 @@
  *
  *   • Rule-based  — exact, cheap; field-level checks (missing required, absurd
  *                   values, slug duplicates, etc).
- *   • AI-based    — Gemini Flash (gemini-3.5-flash) called in batches of 5,
+ *   • AI-based    — Amazon Nova Lite (Bedrock) called in batches of 5,
  *                   strictly told to never fabricate facts.
 
  *
- * The AI batch scan layer is best-effort: if GOOGLE_API_KEY / GEMINI_API_KEY is not
+ * The AI batch scan layer is best-effort: if AWS_BEARER_TOKEN_BEDROCK is not
  * set or the call fails, we still return rule findings.
  *
  * The AI-assisted Autofix suggestion layer uses Anthropic Claude (claude-3-5-sonnet-20241022)
@@ -237,21 +237,12 @@ function highestSeverity(issues) {
     return 'none';
 }
 
-// ─── AI batch check (Google Gemini REST) ───────────────────────────────────
+// ─── AI batch check (Amazon Nova / Bedrock) ───────────────────────────────────
 
-const GEMINI_REST_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
+const { bedrockConfigured, converse, parseJsonFromModel } = require('../services/bedrock');
 
-function getGeminiApiKey() {
-    return String(process.env.GOOGLE_API_KEY || process.env.GEMINI_API_KEY || '').trim();
-}
-
-function geminiPropertyAuditModel() {
-    return String(process.env.GEMINI_PROPERTY_AUDIT_MODEL || '').trim() || 'gemini-3.5-flash';
-}
-
-function geminiPropertyAutofixModel() {
-    const alt = String(process.env.GEMINI_PROPERTY_AUTOFIX_MODEL || '').trim();
-    return alt || geminiPropertyAuditModel();
+function getAuditLlmReady() {
+    return bedrockConfigured();
 }
 
 /**
@@ -275,53 +266,25 @@ function extractJsonObjectString(text) {
     return m ? m[0] : null;
 }
 
-function geminiResponseText(respJson) {
-    const parts = respJson?.candidates?.[0]?.content?.parts;
-    if (!Array.isArray(parts)) return '';
-    return parts.map(p => (p && typeof p.text === 'string' ? p.text : '')).join('').trim();
-}
-
 /**
- * @param {{ model: string, systemInstruction: string, userText: string, maxOutputTokens: number }} p
+ * @param {{ systemInstruction: string, userText: string, maxOutputTokens: number }} p
  */
-async function geminiGenerateContent({ model, systemInstruction, userText, maxOutputTokens }) {
-    const apiKey = getGeminiApiKey();
-    if (!apiKey) {
+async function auditGenerateContent({ systemInstruction, userText, maxOutputTokens }) {
+    if (!bedrockConfigured()) {
         return { ok: false, status: 0, bodyText: '', error: 'no_api_key' };
     }
-    const url = `${GEMINI_REST_BASE}/${encodeURIComponent(model)}:generateContent`;
-    const body = {
-        systemInstruction: { parts: [{ text: systemInstruction }] },
-        contents: [{ role: 'user', parts: [{ text: userText }] }],
-        generationConfig: {
-            maxOutputTokens,
-            responseMimeType: 'application/json',
-        },
-    };
     try {
-        const res = await fetch(url, {
-            method: 'POST',
-            headers: {
-                'content-type': 'application/json',
-                'x-goog-api-key': apiKey,
-            },
-            body: JSON.stringify(body),
+        const text = await converse({
+            prompt: userText,
+            system: systemInstruction,
+            tier: 'text',
+            temperature: 0.1,
+            maxTokens: maxOutputTokens || 2048,
         });
-        const bodyText = await res.text().catch(() => '');
-        if (!res.ok) {
-            return { ok: false, status: res.status, bodyText };
-        }
-        let json;
-        try {
-            json = JSON.parse(bodyText);
-        } catch {
-            return { ok: false, status: res.status, bodyText: 'Invalid JSON from Gemini' };
-        }
-        const text = geminiResponseText(json);
         if (!text) {
-            return { ok: false, status: res.status, bodyText: bodyText.slice(0, 400) };
+            return { ok: false, status: 0, bodyText: '', error: 'no_text_in_response' };
         }
-        return { ok: true, status: res.status, text };
+        return { ok: true, status: 200, text };
     } catch (e) {
         return { ok: false, status: 0, bodyText: e.message || String(e) };
     }
@@ -378,19 +341,17 @@ function compactRow(p) {
 }
 
 async function aiBatchCheck(batch) {
-    if (!getGeminiApiKey()) return null;
-    const model = geminiPropertyAuditModel();
+    if (!getAuditLlmReady()) return null;
     const userText = `Return ONLY raw JSON (no markdown). Rows:\n${JSON.stringify(batch.map(compactRow))}`;
     try {
-        const out = await geminiGenerateContent({
-            model,
+        const out = await auditGenerateContent({
             systemInstruction: `${AI_SYSTEM}\n\nYou must return ONLY raw JSON with no markdown fences.`,
             userText,
-            maxOutputTokens: 8192,
+            maxOutputTokens: 4096,
         });
         if (!out.ok) {
             console.warn(
-                '[property-audit ai] Gemini batch unavailable; continuing with rules only.',
+                '[property-audit ai] Nova batch unavailable; continuing with rules only.',
                 out.status,
                 String(out.bodyText || '').slice(0, 200)
             );
@@ -401,7 +362,7 @@ async function aiBatchCheck(batch) {
         const parsed = JSON.parse(jsonStr);
         return Array.isArray(parsed.results) ? parsed.results : null;
     } catch (e) {
-        console.warn('[property-audit ai] Gemini batch failed; continuing with rules only:', e.message);
+        console.warn('[property-audit ai] Nova batch failed; continuing with rules only:', e.message);
         return null;
     }
 }
@@ -768,19 +729,7 @@ function parseIssueRef(ref) {
     return { auditId: s };
 }
 
-const ANTHROPIC_URL = 'https://api.anthropic.com/v1/messages';
-const ANTHROPIC_MODEL = 'claude-3-5-sonnet-20241022';
-
 async function aiAutofixSuggest(row, targetFields, userContext) {
-    const apiKey = process.env.ANTHROPIC_API_KEY;
-    if (!apiKey) {
-        return {
-            ok: false,
-            message: 'ANTHROPIC_API_KEY not configured',
-            provider_detail: undefined
-        };
-    }
-
     const uc = userContext && String(userContext).trim() ? String(userContext).trim().slice(0, 2000) : '';
     const payload = {
         row: rowJsonForAutofixAi(row),
@@ -788,54 +737,34 @@ async function aiAutofixSuggest(row, targetFields, userContext) {
     };
     if (uc) payload.user_context = uc;
 
-    const body = {
-        model: ANTHROPIC_MODEL,
-        max_tokens: 2500,
-        system: AI_AUTOFIX_SYSTEM,
-        messages: [
-            {
-                role: 'user',
-                content: JSON.stringify(payload),
-            },
-        ],
-    };
-    try {
-        const res = await fetch(ANTHROPIC_URL, {
-            method: 'POST',
-            headers: {
-                'content-type': 'application/json',
-                'x-api-key': apiKey,
-                'anthropic-version': '2023-06-01',
-            },
-            body: JSON.stringify(body),
-        });
-        if (!res.ok) {
-            const t = await res.text().catch(() => '');
-            console.error('[property-audit autofix ai]', res.status, t);
-            return {
-                ok: false,
-                message: `Anthropic error (${res.status})`,
-                provider_detail: truncateProviderDetail(t)
-            };
-        }
-        const json = await res.json();
-        const text = (json.content || []).filter(c => c.type === 'text').map(c => c.text).join('').trim();
-        const m = text.match(/\{[\s\S]*\}/);
-        if (!m) {
-            return {
-                ok: false,
-                message: 'AI returned no JSON object',
-                provider_detail: truncateProviderDetail(text)
-            };
-        }
-        const parsed = JSON.parse(m[0]);
-        return { ok: true, parsed };
-    } catch (e) {
-        console.error('[property-audit autofix ai] failed:', e.message);
+    if (!bedrockConfigured()) {
         return {
             ok: false,
-            message: e.message || 'Anthropic request failed',
+            message: 'AI autofix is not configured (Amazon Nova / Bedrock)',
             provider_detail: undefined
+        };
+    }
+    try {
+        const text = await converse({
+            prompt: JSON.stringify(payload),
+            system: AI_AUTOFIX_SYSTEM,
+            tier: 'text',
+            temperature: 0.2,
+            maxTokens: 2500,
+        });
+        const parsed = parseJsonFromModel(text);
+        if (parsed) return { ok: true, parsed };
+        return {
+            ok: false,
+            message: 'AI returned no JSON object',
+            provider_detail: truncateProviderDetail(text),
+        };
+    } catch (e) {
+        console.error('[property-audit autofix ai] Nova failed:', e.message);
+        return {
+            ok: false,
+            message: e.message || 'Nova request failed',
+            provider_detail: undefined,
         };
     }
 }

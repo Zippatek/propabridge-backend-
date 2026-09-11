@@ -1427,7 +1427,7 @@ const VISION_OUTPUT_DISCIPLINE = `Rules for "anomalies" — follow exactly:
  *
  * The read-and-network half of the persisted, listing-attached version of the
  * admin "manual-satellite-analysis" sandbox. Pulls the listing's coordinates /
- * polygon / type from the DB, then runs the Gemini dual-image (satellite +
+ * polygon / type from the DB, then runs Amazon Nova Pro dual-image (satellite +
  * Street View) reconciliation against the Open Buildings footprints. Writes
  * nothing — the caller decides when to open a transaction and persist, so the
  * ~40 s of image fetches plus model inference never sit inside BEGIN…COMMIT.
@@ -1438,9 +1438,12 @@ const VISION_OUTPUT_DISCIPLINE = `Rules for "anomalies" — follow exactly:
 async function analyzeSatelliteVision(client, verificationId) {
     const https = require('https');
     const googleKey = process.env.GOOGLE_MAPS_KEY || process.env.GOOGLE_MAPS_API_KEY || process.env.GOOGLE_CLOUD_API_KEY || '';
-    const geminiKey = process.env.GEMINI_API_KEY || '';
-    if (!googleKey || !geminiKey) {
-        return { status: 'unavailable', note: 'GOOGLE_MAPS_KEY / GEMINI_API_KEY not configured' };
+    const { bedrockConfigured, converseJson } = require('./bedrock');
+    if (!googleKey) {
+        return { status: 'unavailable', note: 'GOOGLE_MAPS_KEY not configured' };
+    }
+    if (!bedrockConfigured()) {
+        return { status: 'unavailable', note: 'Amazon Nova (Bedrock) is not configured' };
     }
 
     // 1. Geometry + type from the verification/listing record.
@@ -1528,11 +1531,7 @@ async function analyzeSatelliteVision(client, verificationId) {
     const ptl = propType.toLowerCase();
     const isLand = ['land', 'plots', 'plot'].includes(ptl);
 
-    // 4. Gemini reconciliation.
-    const { GoogleGenerativeAI } = require('@google/generative-ai');
-    const genAI = new GoogleGenerativeAI(geminiKey);
-    const model = genAI.getGenerativeModel({ model: process.env.GEMINI_VISION_MODEL || 'gemini-3.5-flash' });
-
+    // 4. Amazon Nova Pro reconciliation (Bedrock Converse image bytes).
     const scopeLine = declaredPolygon
         ? 'The BRIGHT BLUE OUTLINE is the DECLARED BOUNDARY for this listing. Analyse ONLY what is inside it.'
         : 'No declared boundary provided — analyse only within ~40m of the image centre.';
@@ -1564,17 +1563,24 @@ Return ONLY valid JSON:
 
 ${VISION_OUTPUT_DISCIPLINE}`;
 
-    const parts = [{ inlineData: { data: satBuf.toString('base64'), mimeType: 'image/png' } }];
-    if (svAvailable && svBuf) parts.push({ inlineData: { data: svBuf.toString('base64'), mimeType: 'image/jpeg' } });
-    parts.push({ text: prompt });
+    const images = [{ bytes: satBuf, mimeType: 'image/png' }];
+    if (svAvailable && svBuf) images.push({ bytes: svBuf, mimeType: 'image/jpeg' });
 
     let analysis;
     try {
-        const result = await model.generateContent(parts);
-        const raw = result.response.text().trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
-        analysis = JSON.parse(raw);
+        analysis = await converseJson({
+            prompt,
+            images,
+            tier: 'vision',
+            temperature: 0.1,
+            maxTokens: 2048,
+        });
     } catch (e) {
-        return { status: 'error', note: `Gemini failed: ${e.message}` };
+        const msg = String(e.message || e);
+        const safe = /429|prepayment|AI Studio|credits/i.test(msg)
+            ? 'AI Vision is temporarily unavailable. Try again shortly.'
+            : `AI Vision failed: ${msg}`.slice(0, 280);
+        return { status: 'error', note: safe };
     }
 
     // Model output is untrusted input. Strip watermark readings and prompt
@@ -1595,7 +1601,7 @@ ${VISION_OUTPUT_DISCIPLINE}`;
 
 /**
  * Persist the outcome of analyzeSatelliteVision. Pure writes, no network — safe
- * to run inside a short transaction after the ~40 s Gemini round trip finished.
+ * to run inside a short transaction after the ~40 s Nova round trip finished.
  */
 async function persistSatelliteVisionResult(client, verificationId, result) {
     if (!result || result.status !== 'complete' || !result.analysis) return result;

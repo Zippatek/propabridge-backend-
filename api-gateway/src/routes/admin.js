@@ -1,7 +1,6 @@
 const express = require('express');
 const https = require('https');
 const router = express.Router();
-const { GoogleGenerativeAI } = require('@google/generative-ai');
 const { pool } = require('../config/database');
 const { normalizeListingType } = require('../utils/normalizeListingType');
 const { normalizePropertyType } = require('../utils/normalizePropertyType');
@@ -2549,7 +2548,7 @@ router.post('/manual-footprint-check', verifyAdminRole, async (req, res) => {
 });
 
 // ── POST /admin/manual-satellite-analysis ────────────────────────────────────
-// Runs Gemini Vision on the satellite image of raw coordinates. Gemini is the
+// Runs Amazon Nova Pro Vision on the satellite image of raw coordinates. Nova is the
 // LIVE GROUND TRUTH — what it sees on current satellite imagery is the primary
 // verification. Open Buildings (2023 snapshot) + OSM (live community-edited)
 // serve as corroborating reference datasets, not the source of truth.
@@ -2561,11 +2560,13 @@ router.post('/manual-satellite-analysis', verifyAdminRole, async (req, res) => {
         return res.status(400).json({ error: 'Valid latitude and longitude are required.' });
     }
 
-    const googleKey = process.env.GOOGLE_MAPS_KEY || process.env.GOOGLE_MAPS_API_KEY || process.env.GOOGLE_CLOUD_API_KEY || process.env.GEMINI_API_KEY || '';
+    const googleKey = process.env.GOOGLE_MAPS_KEY || process.env.GOOGLE_MAPS_API_KEY || process.env.GOOGLE_CLOUD_API_KEY || '';
     if (!googleKey) return res.status(503).json({ error: 'No Google API key configured for Maps Static API.' });
 
-    const geminiKey = process.env.GEMINI_API_KEY;
-    if (!geminiKey) return res.status(503).json({ error: 'GEMINI_API_KEY not configured.' });
+    const { bedrockConfigured, converseJson } = require('../services/bedrock');
+    if (!bedrockConfigured()) {
+        return res.status(503).json({ error: 'AI Vision is not configured (Amazon Nova / Bedrock).' });
+    }
 
     try {
         // Parse declared polygon if provided
@@ -2702,11 +2703,7 @@ router.post('/manual-satellite-analysis', verifyAdminRole, async (req, res) => {
             fetchJson(streetViewMetaUrl).catch(() => null),
         ]);
 
-        const base64Image = imageBuffer.toString('base64');
         const streetViewAvailable = streetViewMeta?.status === 'OK';
-        const base64StreetView = (streetViewAvailable && streetViewBuffer)
-            ? streetViewBuffer.toString('base64')
-            : null;
         const propType = property_type || 'property';
         const propTypeLower = propType.toLowerCase();
 
@@ -2751,10 +2748,7 @@ router.post('/manual-satellite-analysis', verifyAdminRole, async (req, res) => {
                 .map(p => ({ name: p.name, types: (p.types || []).slice(0, 2), vicinity: p.vicinity }));
         }
 
-        // 4. Gemini Vision — live ground truth prompt
-        const genAI = new GoogleGenerativeAI(geminiKey);
-        const model = genAI.getGenerativeModel({ model: process.env.GEMINI_VISION_MODEL || 'gemini-3.1-pro-preview' });
-
+        // 4. Amazon Nova Pro — live ground truth prompt
         const totalOverlays = overlayPaths.length;
         const hasDeclared = !!declaredPolygon;
 
@@ -2845,21 +2839,25 @@ Return ONLY valid JSON in this exact shape — all counts refer to ONLY what's i
 
 ${verification.VISION_OUTPUT_DISCIPLINE}`;
 
-        // Build the content parts
-        const contentParts = [
-            { inlineData: { data: base64Image, mimeType: 'image/png' } },
-        ];
-        if (base64StreetView) {
-            contentParts.push({ inlineData: { data: base64StreetView, mimeType: 'image/jpeg' } });
+        const images = [{ bytes: imageBuffer, mimeType: 'image/png' }];
+        if (streetViewAvailable && streetViewBuffer) {
+            images.push({ bytes: streetViewBuffer, mimeType: 'image/jpeg' });
         }
-        contentParts.push({ text: prompt });
 
-        const result = await model.generateContent(contentParts);
-
-        const raw = result.response.text().trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
         let analysis;
-        try { analysis = JSON.parse(raw); } catch {
-            return res.status(500).json({ error: 'Gemini returned non-JSON.', raw });
+        try {
+            analysis = await converseJson({
+                prompt,
+                images,
+                tier: 'vision',
+                temperature: 0.1,
+                maxTokens: 2048,
+            });
+        } catch (e) {
+            return res.status(502).json({
+                error: 'AI Vision analysis failed. Try again shortly.',
+                detail: String(e.message || e).slice(0, 280),
+            });
         }
 
         // Model output is untrusted input. Strip watermark readings ("Imagery date

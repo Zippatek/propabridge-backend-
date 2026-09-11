@@ -56,12 +56,14 @@ publicRouter.post('/', async (req, res) => {
     try {
         const { row, missing } = await svc.createOrUpdateIntake(req.body || {});
         const prompt = svc.intakePrompt(missing, row);
+        const includeReport = Boolean(row && (row.report_text || row.report_json));
         res.status(201).json({
             ok: true,
-            order: svc.customerSafeOrder(row),
+            order: svc.customerSafeOrder(row, { includeReport: true }),
             missing,
             prompt,
             payment_how_to: missing.length === 0 ? svc.paymentHowTo(row) : null,
+            report_text: includeReport ? row.report_text : null,
         });
     } catch (err) {
         console.error('[verification-orders] POST failed:', err.message);

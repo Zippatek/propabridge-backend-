@@ -1,5 +1,5 @@
 /**
- * Capture photo content QA — Gemini vision gate so laptop screens, selfies,
+ * Capture photo content QA — Amazon Nova vision gate so laptop screens, selfies,
  * documents, and other junk cannot count as property live-capture evidence.
  */
 
@@ -120,8 +120,8 @@ async function fetchUrlBuffer(url, { maxBytes = 4_000_000 } = {}) {
  * }>}
  */
 async function classifyCaptureShot({ buffer, mimeType = 'image/jpeg', expectedKind } = {}) {
-    const geminiKey = process.env.GEMINI_API_KEY || '';
-    if (!geminiKey) {
+    const { bedrockConfigured, converseJson } = require('./bedrock');
+    if (!bedrockConfigured()) {
         return {
             ok: true,
             available: false,
@@ -129,7 +129,7 @@ async function classifyCaptureShot({ buffer, mimeType = 'image/jpeg', expectedKi
             expected: expectedScene(expectedKind),
             expected_match: null,
             confidence: 0,
-            reason: 'GEMINI_API_KEY not configured — content QA skipped',
+            reason: 'AI Vision not configured — content QA skipped',
             junk: false,
         };
     }
@@ -147,13 +147,6 @@ async function classifyCaptureShot({ buffer, mimeType = 'image/jpeg', expectedKi
     }
 
     const expected = expectedScene(expectedKind);
-    const { GoogleGenerativeAI } = require('@google/generative-ai');
-    const genAI = new GoogleGenerativeAI(geminiKey);
-    const model = genAI.getGenerativeModel({
-        model: process.env.GEMINI_CAPTURE_QA_MODEL
-            || process.env.GEMINI_VISION_MODEL
-            || 'gemini-3.5-flash',
-    });
 
     const prompt = `You are a property live-capture fraud gate for Nigerian real-estate verification.
 
@@ -182,16 +175,16 @@ Rules:
 - Be strict: laptop screens and selfies are NEVER property evidence (except title_document may be paper under a phone camera).`;
 
     try {
-        const result = await model.generateContent([
-            {
-                inlineData: {
-                    data: buffer.toString('base64'),
-                    mimeType: mimeType.includes('png') ? 'image/png' : 'image/jpeg',
-                },
-            },
-            { text: prompt },
-        ]);
-        const analysis = parseModelJson(result.response.text());
+        const analysis = await converseJson({
+            prompt,
+            images: [{
+                bytes: buffer,
+                mimeType: mimeType.includes('png') ? 'image/png' : 'image/jpeg',
+            }],
+            tier: 'vision',
+            temperature: 0.1,
+            maxTokens: 512,
+        });
         const category = String(analysis.category || 'irrelevant').toLowerCase().trim();
         const confidence = Math.max(0, Math.min(1, Number(analysis.confidence) || 0));
         let junk = JUNK_CATEGORIES.has(category);

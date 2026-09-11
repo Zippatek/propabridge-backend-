@@ -248,7 +248,7 @@ app.get('/api-status', async (req, res) => {
     status: 'running',
     databaseMode: dbConfig.isMock ? 'pg-mem (mock)' : 'postgres (real)',
     databaseVersion: dbVersion,
-    ai: process.env.GEMINI_API_KEY ? 'Gemini connected' : 'Gemini key not set',
+    ai: process.env.AWS_BEARER_TOKEN_BEDROCK ? 'Amazon Nova (Bedrock) connected' : 'Bedrock token not set',
     whatsapp: (() => {
       try {
         const { getWhatsAppStatus } = require('./services/twilio');

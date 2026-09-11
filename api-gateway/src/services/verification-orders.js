@@ -48,24 +48,16 @@ function publicIdFromUuid(id) {
 }
 
 function bankTransferInstructions(currency) {
-    const name = (process.env.VERIFICATION_BANK_ACCOUNT_NAME || '').trim();
-    const number = (process.env.VERIFICATION_BANK_ACCOUNT || '').trim();
-    const bank = (process.env.VERIFICATION_BANK_NAME || '').trim();
     const extra = (process.env.VERIFICATION_USD_INSTRUCTIONS || '').trim();
-    if (name && number && bank) {
-        const lines = [
-            `Bank transfer: ${bank}`,
-            `Account name: ${name}`,
-            `Account number: ${number}`,
-            currency === 'USD' && extra ? extra : null,
-            'Use your job ID as the narration. Reply PAID here after you transfer — we will confirm and start the check.',
-        ].filter(Boolean);
-        return lines.join('\n');
-    }
-    return (
-        'If the payment link does not open, reply here and we will send bank / transfer details immediately. ' +
-        'Never send property money to a seller until you have this report.'
-    );
+    const lines = [
+        'Bank transfer: GTBank',
+        'Account name: Propabridge',
+        'Account number: 3004158365',
+        currency === 'USD' && extra ? extra : null,
+        'Nigeria ₦50,000 · Diaspora US$75. Use your job ID as the narration. Reply PAID after you transfer.',
+        'Paystack is not required.',
+    ].filter(Boolean);
+    return lines.join('\n');
 }
 
 function isComplexRequest(text) {
@@ -228,25 +220,19 @@ function missingSlots(row) {
     const hasListing = Boolean(String(row.listing_url || '').trim());
     const photosIncoming = Boolean(row.slots && row.slots.listing_or_photos);
     if (!hasMedia && !hasListing && !photosIncoming) missing.push('listing_or_photos');
-    if (!String(row.seller_details || row.seller_name || '').trim()) missing.push('seller');
     if (!row.buyer_type) missing.push('buyer_type');
     return missing;
 }
 
 function paymentHowTo(row) {
     const fee = formatMoney(row.amount, row.currency);
-    const timeline = 'Typical remote check: under 48 hours after payment. Complex jobs are quoted separately.';
-    const link = row.authorization_url
-        ? `Pay here: ${row.authorization_url}`
-        : 'We will send a Paystack payment link as soon as checkout is ready.';
-    const bank = bankTransferInstructions(row.currency);
     return [
         `Fee: *${fee}* (${row.quote_type === 'custom' ? 'custom quote' : 'pilot price'}).`,
-        timeline,
-        link,
-        bank,
+        'Read the report first. Then pay Propabridge *GTBank Account 3004158365*.',
+        'Nigeria ₦50,000 · Diaspora US$75. Manual transfer is enough — Paystack is not required.',
+        bankTransferInstructions(row.currency),
         `Job ID: *${row.public_id}*`,
-        'After payment, we run the checks we can actually do (location, photos, public imagery) and send your report. We do not authenticate title at a land registry.',
+        'We do not authenticate title at a land registry.',
     ].join('\n');
 }
 
@@ -448,6 +434,11 @@ async function createOrUpdateIntake(body = {}) {
                 console.warn('[verification-orders] paystack init skipped:', err.message);
                 return row;
             });
+        }
+        try {
+            row = await runChecksAndMaybeReport(row);
+        } catch (err) {
+            console.warn('[verification-orders] report-first checks skipped:', err.message);
         }
         if (!row.qualified_at) {
             const { rows } = await pool.query(
@@ -1105,7 +1096,7 @@ function intakePrompt(missing, row) {
         location: 'Where is the property? Send the address, estate name, area, and city (Abuja / Kaduna / Minna or other).',
         listing_or_photos:
             'Send the listing link and/or photos of the property (gate, street, building, any documents you already have).',
-        seller: 'Who is selling or showing it? Name, phone, and agency if any.',
+        seller: 'Who is selling or showing it? Name, phone, and agency if any. (Optional — type skip if you do not have it.)',
         buyer_type:
             'Are you buying from *inside Nigeria* or from *abroad* (diaspora)? This sets the fee: ₦50,000 vs US$75.',
     };

@@ -1,7 +1,7 @@
 /**
  * Document OCR → verification findings.
  *
- * Prefer Gemini (already on Cloud Run). Optional fraud-service Cloud Vision
+ * Prefer Amazon Nova Pro vision (Bedrock). Optional fraud-service Cloud Vision
  * path when FRAUD_SERVICE_URL + INTERNAL_API_KEY are set.
  *
  * Honesty: OCR proves the *document text* matches (or doesn't) the form fields.
@@ -11,7 +11,7 @@
 'use strict';
 
 const crypto = require('crypto');
-const { GoogleGenerativeAI } = require('@google/generative-ai');
+const { bedrockConfigured, converse } = require('./bedrock');
 
 async function ocrViaFraudService(documentUrl) {
     const base = process.env.FRAUD_SERVICE_URL;
@@ -35,17 +35,13 @@ async function ocrViaFraudService(documentUrl) {
     }
 }
 
-async function ocrViaGemini(documentUrl) {
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) return null;
-    const modelName = process.env.GEMINI_OCR_MODEL || process.env.GEMINI_VISION_MODEL || 'gemini-2.5-flash';
+async function ocrViaNova(documentUrl) {
+    if (!bedrockConfigured()) return null;
     try {
         const imgRes = await fetch(documentUrl, { signal: AbortSignal.timeout(30_000) });
         if (!imgRes.ok) throw new Error(`fetch_doc_${imgRes.status}`);
         const buf = Buffer.from(await imgRes.arrayBuffer());
         const contentType = imgRes.headers.get('content-type') || 'image/jpeg';
-        const genAI = new GoogleGenerativeAI(apiKey);
-        const model = genAI.getGenerativeModel({ model: modelName });
         const prompt = `You extract fields from a Nigerian land/title document (C of O, Governor's Consent, Deed of Assignment, survey plan, or similar).
 Return ONLY JSON:
 {
@@ -62,21 +58,23 @@ Return ONLY JSON:
   "notes": string
 }
 Do NOT claim the title is valid or registered. Only extract visible text.`;
-        const result = await model.generateContent([
-            { text: prompt },
-            { inlineData: { data: buf.toString('base64'), mimeType: contentType.split(';')[0] } },
-        ]);
-        const text = result.response.text() || '';
+        const text = await converse({
+            prompt,
+            images: [{ bytes: buf, mimeType: contentType.split(';')[0] }],
+            tier: 'vision',
+            temperature: 0.1,
+            maxTokens: 1024,
+        });
         const match = text.match(/\{[\s\S]*\}/);
         if (!match) return { extracted_text: text, parsed_fields: { readable: false } };
         const parsed = JSON.parse(match[0]);
         return {
             extracted_text: text.slice(0, 4000),
             parsed_fields: parsed,
-            engine: 'gemini',
+            engine: 'nova',
         };
     } catch (e) {
-        console.warn('[documentOcr] Gemini OCR failed:', e.message);
+        console.warn('[documentOcr] Nova OCR failed:', e.message);
         return null;
     }
 }
@@ -131,11 +129,11 @@ async function runDocumentOcrCheck(client, verificationId, {
     const v = vr[0];
 
     let ocr = await ocrViaFraudService(documentUrl);
-    if (!ocr) ocr = await ocrViaGemini(documentUrl);
+    if (!ocr) ocr = await ocrViaNova(documentUrl);
     if (!ocr) {
         return {
             status: 'unavailable',
-            note: 'OCR engines unavailable (set GEMINI_API_KEY or FRAUD_SERVICE_URL)',
+            note: 'OCR engines unavailable (Amazon Nova / Bedrock or FRAUD_SERVICE_URL)',
         };
     }
 
@@ -286,6 +284,7 @@ async function runDocumentOcrCheck(client, verificationId, {
 
 module.exports = {
     runDocumentOcrCheck,
-    ocrViaGemini,
+    ocrViaNova,
+    ocrViaGemini: ocrViaNova,
     ocrViaFraudService,
 };

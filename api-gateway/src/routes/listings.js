@@ -4,7 +4,6 @@ const https = require('https');
 const multer = require('multer');
 const { v4: uuidv4 } = require('uuid');
 const { uploadToCDN } = require('../services/media/uploadToCDN');
-const { GoogleGenerativeAI } = require('@google/generative-ai');
 const { pool } = require('../config/database');
 const { getProductionPool, isPromotionEnabled } = require('../config/productionPool');
 const { getProperties, getProperty, syncPropertyMedia, findOrCreateAgencyByName } = require('../services/db');
@@ -1171,9 +1170,8 @@ router.get('/:id/satellite-analysis', requireAdmin, async (req, res) => {
             return res.status(400).json({ error: 'Listing has no coordinates for satellite analysis.' });
         }
 
-        // Resolve Google Maps key — try dedicated key first, then fall back to GEMINI_API_KEY
-        // (works when the GCP project has both Maps Static and Generative AI enabled)
-        const googleKey = process.env.GOOGLE_MAPS_KEY || process.env.GOOGLE_MAPS_API_KEY || process.env.GOOGLE_CLOUD_API_KEY || process.env.GEMINI_API_KEY || '';
+        // Maps Static still uses Google; do not use Gemini keys for Maps.
+        const googleKey = process.env.GOOGLE_MAPS_KEY || process.env.GOOGLE_MAPS_API_KEY || process.env.GOOGLE_CLOUD_API_KEY || '';
 
         if (!googleKey) {
             return res.status(503).json({ error: 'No Google API key configured for Maps Static API.' });
@@ -1209,18 +1207,16 @@ router.get('/:id/satellite-analysis', requireAdmin, async (req, res) => {
             return res.status(502).json({ error: `Google Maps returned non-image content-type: ${imgContentType}` });
         }
 
-        const base64Image = imageBuffer.toString('base64');
         const mimeType = imgContentType.split(';')[0].trim(); // e.g. "image/jpeg" or "image/png"
 
-        // 3. Send to Gemini Vision for deep analysis
-        const geminiKey = process.env.GEMINI_API_KEY;
-        if (!geminiKey) return res.status(503).json({ error: 'GEMINI_API_KEY not configured.' });
-
-        const genAI = new GoogleGenerativeAI(geminiKey);
-        const model = genAI.getGenerativeModel({ model: process.env.GEMINI_VISION_MODEL || 'gemini-3.5-flash' });
+        // 3. Amazon Nova Pro vision on the Maps Static chip (imagery still from Google Maps).
+        const { bedrockConfigured, converseJson } = require('../services/bedrock');
+        if (!bedrockConfigured()) {
+            return res.status(503).json({ error: 'AI Vision is not configured (Amazon Nova / Bedrock).' });
+        }
 
         const propertyType = l.property_type || 'property';
-        // Strip TEST / internal QA annotations from titles so Gemini does not
+        // Strip TEST / internal QA annotations from titles so the model does not
         // treat seed-script labels (e.g. "coords mismatch") as imagery anomalies.
         const rawTitle = String(l.title || '');
         const sanitizedTitle = rawTitle
@@ -1262,19 +1258,20 @@ Perform a comprehensive satellite analysis and return ONLY valid JSON with this 
 
 Be thorough but honest. If visibility is poor or you are uncertain, say so. Never fabricate details.`;
 
-        const result = await model.generateContent([
-            { inlineData: { data: base64Image, mimeType } },
-            { text: prompt },
-        ]);
-
-        const raw = result.response.text().trim();
-        // Strip markdown code fences if Gemini wraps in ```json
-        const jsonStr = raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
         let analysis;
         try {
-            analysis = JSON.parse(jsonStr);
-        } catch {
-            return res.status(500).json({ error: 'Gemini returned non-JSON response.', raw });
+            analysis = await converseJson({
+                prompt,
+                images: [{ bytes: imageBuffer, mimeType }],
+                tier: 'vision',
+                temperature: 0.1,
+                maxTokens: 2048,
+            });
+        } catch (e) {
+            return res.status(502).json({
+                error: 'AI Vision analysis failed. Try again shortly.',
+                detail: String(e.message || e).slice(0, 280),
+            });
         }
 
         // 4. Derive findings from analysis
