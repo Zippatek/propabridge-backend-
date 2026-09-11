@@ -158,7 +158,10 @@ function customerReport(row) {
             'Remote ground-truth check from the listing, maps, and public imagery. Not a land-registry search and not a legal title authentication.',
         verdict: json.verdict || null,
         identity: json.identity || null,
-        findings: json.findings || [],
+        findings: (json.findings || []).map((f) => ({
+            ...f,
+            text: sanitizeCustomerText(f.text),
+        })),
         evidence: json.evidence || [],
         gaps: json.gaps || [],
         summary: json.summary || null,
@@ -208,7 +211,13 @@ function sanitizeCustomerText(text) {
     s = s.replace(/\bgemini[- ]?\w*/gi, '');
     s = s.replace(/\b429\b/g, '');
     s = s.replace(/\bmodel[_ ]?name\b/gi, '');
-    return s.replace(/\s{2,}/g, ' ').trim();
+    s = s.replace(/\(recent NDBI\)/gi, '');
+    s = s.replace(/\bNDBI\b/gi, '');
+    s = s.replace(/Delta since \d{4}:\s*[-0-9.]+/gi, '');
+    s = s.replace(/\(delta\s*[-0-9.]+\)/gi, '');
+    s = s.replace(/\bSentinel\b/gi, 'Satellite');
+    s = s.replace(/\bmaitama\b/g, 'Maitama');
+    return s.replace(/\s{2,}/g, ' ').replace(/\s+\./g, '.').trim();
 }
 
 function formatNairaClaim(n) {
@@ -1019,22 +1028,22 @@ async function runChecks(row) {
     let sentStatus = 'not_run';
     if (sentinel.status === 'complete' && sentinel.analysis) {
         sentStatus = 'ok';
-        sentText = sanitizeCustomerText(
-            sentinel.analysis.plain_english || 'Satellite scenes were read at this pin.'
-        );
         if (sentinel.analysis.structure_present === true) {
-            sentText =
-                sentText ||
-                'Satellite change check shows built cover at the pin.';
-        }
-        if (
+            sentText = 'Satellite change check shows built cover at the pin.';
+        } else if (
             sentinel.analysis.structure_present === false &&
             listing &&
             listing.property_type &&
             listing.property_type !== 'land'
         ) {
             sentStatus = 'caution';
-            sentText = sentText || 'Satellite does not show a building at the claimed pin.';
+            sentText = 'Satellite does not show a building at the claimed pin.';
+        } else if (sentinel.analysis.structure_present === false) {
+            sentText = 'Satellite looks like low-built or vacant land at this pin.';
+        } else {
+            sentText = sanitizeCustomerText(
+                sentinel.analysis.plain_english || 'Satellite scenes were read at this pin.'
+            );
         }
     } else if (sentinel.status === 'no_coverage') {
         sentStatus = 'not_run';
