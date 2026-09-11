@@ -1831,7 +1831,7 @@ async function attachSentinelChips(raw, listingId) {
     }
 }
 
-function spawnSentinelPython(lat, lng, listingId) {
+function spawnSentinelPython(lat, lng, listingId, timeoutMs) {
     return new Promise((resolve) => {
         const pyCandidates = [
             process.env.EE_PYTHON,
@@ -1877,9 +1877,10 @@ function spawnSentinelPython(lat, lng, listingId) {
                 return;
             }
 
+            const killAfter = Number(timeoutMs) > 0 ? Number(timeoutMs) : 110000;
             const timer = setTimeout(() => {
                 try { proc.kill('SIGKILL'); } catch { /* ignore */ }
-            }, 110000);
+            }, killAfter);
 
             proc.stdout.on('data', (d) => { stdout += d.toString(); });
             proc.stderr.on('data', (d) => { stderr += d.toString(); });
@@ -2508,6 +2509,53 @@ async function computeTrustScore(client, verificationId) {
     return { trust_score: score, trust_score_band: band, breakdown };
 }
 
+/**
+ * Sentinel at an arbitrary pin (verification orders have no listing_verifications row).
+ * Short timeout so the customer report can return; "not run" is an honest status.
+ */
+async function runSentinelAtCoords(lat, lng, listingKey, { timeoutMs = 18000 } = {}) {
+    if (lat == null || lng == null || !Number.isFinite(Number(lat)) || !Number.isFinite(Number(lng))) {
+        return { status: 'not_run', note: 'no coordinates' };
+    }
+    let eeEnabled = true;
+    try {
+        const { isEarthEngineEnabled } = require('./platformSettings');
+        eeEnabled = await isEarthEngineEnabled();
+    } catch (e) {
+        console.warn('[sentinel] earth_engine flag check failed (continuing ON):', e && e.message);
+        eeEnabled = true;
+    }
+    if (!eeEnabled) return { status: 'not_run', note: 'paused' };
+
+    const defaultKey = path.join(os.homedir(), '.config/earthengine/propabridge-ee.json');
+    const hasCreds = !!(
+        process.env.EARTHENGINE_SA_KEY_JSON ||
+        (process.env.GOOGLE_APPLICATION_CREDENTIALS &&
+            fs.existsSync(process.env.GOOGLE_APPLICATION_CREDENTIALS)) ||
+        fs.existsSync(defaultKey)
+    );
+    if (!hasCreds) {
+        return { status: 'not_run', note: 'credentials not mounted' };
+    }
+
+    const rawSpawn = await spawnSentinelPython(lat, lng, listingKey, timeoutMs);
+    const raw = await attachSentinelChips(rawSpawn, listingKey);
+    if (!raw || raw.ok === false) {
+        const err = raw && raw.error;
+        if (err === 'insufficient_cloud_free_scenes') {
+            return { status: 'no_coverage', note: err, analysis: raw };
+        }
+        return { status: 'not_run', note: err || 'sentinel_failed', analysis: raw };
+    }
+    return {
+        status: 'complete',
+        analysis: {
+            ...raw,
+            plain_english: plainEnglishSentinel(raw, false),
+        },
+    };
+}
+
 module.exports = {
     createSubmission,
     runAnomalyChecks,
@@ -2517,6 +2565,7 @@ module.exports = {
     analyzeSatelliteVision,
     persistSatelliteVisionResult,
     runSentinelTemporalCheck,
+    runSentinelAtCoords,
     needsSentinelTemporal,
     persistSentinelChips,
     sanitizeVisionAnomalies,

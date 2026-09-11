@@ -10,6 +10,8 @@ const crypto = require('crypto');
 const https = require('https');
 const { pool } = require('../config/database');
 const { geocode } = require('./maps');
+const { fetchPublicListing } = require('./listingFetch');
+const { evaluateLocationLadder, nearestAreaToPin } = require('./locationConsistency');
 
 const PRICE_NGN = 50000;
 const PRICE_USD = 75;
@@ -47,17 +49,29 @@ function publicIdFromUuid(id) {
     return `VO-${hex}`;
 }
 
+function paymentBlock(row) {
+    const extra = (process.env.VERIFICATION_USD_INSTRUCTIONS || '').trim();
+    return {
+        bank: 'GTBank',
+        account_name: 'Propabridge',
+        account_number: '3004158365',
+        amount_ngn: PRICE_NGN,
+        amount_usd: PRICE_USD,
+        narration: row.public_id,
+        note: extra || null,
+    };
+}
+
 function bankTransferInstructions(currency) {
     const extra = (process.env.VERIFICATION_USD_INSTRUCTIONS || '').trim();
-    const lines = [
-        'Bank transfer: GTBank',
-        'Account name: Propabridge',
-        'Account number: 3004158365',
-        currency === 'USD' && extra ? extra : null,
-        'Nigeria ₦50,000 · Diaspora US$75. Use your job ID as the narration. Reply PAID after you transfer.',
-        'Paystack is not required.',
-    ].filter(Boolean);
-    return lines.join('\n');
+    return [
+        'GTBank 3004158365',
+        'Nigeria ₦50,000 · Diaspora US$75',
+        extra && currency === 'USD' ? extra : null,
+        'Narration = your job ID.',
+    ]
+        .filter(Boolean)
+        .join(' · ');
 }
 
 function isComplexRequest(text) {
@@ -135,31 +149,47 @@ function reportPageUrl(publicId) {
 
 function customerReport(row) {
     const json = row.report_json && typeof row.report_json === 'object' ? row.report_json : {};
+    const pay = json.payment && typeof json.payment === 'object' ? json.payment : paymentBlock(row);
     return {
         job_id: row.public_id,
-        headline: 'Property Verification — Before you send the money, verify the property.',
+        headline: json.headline || 'Property check',
         disclaimer:
-            'Propabridge does not sell real estate. We verify ground truth from photos, location, and public imagery. This is not a land-registry search and not a legal title authentication.',
+            json.disclaimer ||
+            'Remote ground-truth check from the listing, maps, and public imagery. Not a land-registry search and not a legal title authentication.',
         verdict: json.verdict || null,
+        identity: json.identity || null,
+        findings: json.findings || [],
+        evidence: json.evidence || [],
+        gaps: json.gaps || [],
         questions: json.questions || [],
         summary: json.summary || null,
         next_step: json.next_step || null,
+        payment: pay,
+        map_image_url: json.map_image_url || null,
+        photo_urls: json.photo_urls || [],
         generated_at: json.generated_at || row.report_ready_at || null,
     };
 }
 
+function mapVerdictFromFindings(findings, flags = {}) {
+    if (flags.highRisk) return 'High risk';
+    const rows = findings || [];
+    const location = rows.find((f) => f.key === 'location');
+    const hasCaution = rows.some((f) => f.status === 'caution');
+    if (flags.highRisk === false && location && location.status === 'ok' && !hasCaution) return 'Clear';
+    if (hasCaution || (location && location.status !== 'ok')) return 'Caution';
+    return 'Caution';
+}
+
+/** @deprecated kept for older report_json that only stored questions */
 function mapVerdict(questions) {
     const labels = (questions || []).map((q) => q.status);
-    const high =
-        labels.filter((s) => s === 'Could not verify').length >= 2 ||
-        labels.some((q, i) => questions[i]?.severity === 'high');
+    const high = labels.filter((s) => s === 'Could not verify').length >= 2;
+    if (high) return 'High risk';
     const caution =
-        labels.includes('Could not verify') ||
-        labels.includes('Requires legal/title confirmation') ||
-        labels.includes('Evidence found');
-    if (high) return 'High Risk';
+        labels.includes('Could not verify') || labels.includes('Evidence found');
     if (caution) return 'Caution';
-    if (labels.length && labels.every((s) => s === 'Verified')) return 'Safe';
+    if (labels.length && labels.every((s) => s === 'Verified')) return 'Clear';
     return 'Caution';
 }
 
@@ -182,32 +212,36 @@ function sanitizeCustomerText(text) {
     return s.replace(/\s{2,}/g, ' ').trim();
 }
 
+function formatNairaClaim(n) {
+    if (n == null || !Number.isFinite(Number(n))) return null;
+    return `₦${Number(n).toLocaleString('en-NG')}`;
+}
+
 function buildReportText(row, report) {
-    const qLines = (report.questions || [])
-        .map((q, i) => `${i + 1}. ${q.question}\n   ${q.status} — ${sanitizeCustomerText(q.answer)}`)
-        .join('\n\n');
+    const id = report.identity || {};
+    const findingLines = (report.findings || [])
+        .map((f) => `• ${f.label} — ${sanitizeCustomerText(f.text)}`)
+        .join('\n');
+    const evidenceLines = (report.evidence || [])
+        .filter((e) => e && e.text)
+        .map((e) => `• ${e.label}: ${sanitizeCustomerText(e.text)}`)
+        .join('\n');
+    const gaps = (report.gaps || []).filter(Boolean);
+    const pay = report.payment || paymentBlock(row);
     return [
-        '*Propabridge Property Check*',
-        `Job *${row.public_id}*`,
+        `*${report.verdict || 'Caution'}* · ${row.public_id}`,
+        id.claimed || id.area || row.location_text || null,
+        id.source ? `Source: ${id.source}` : null,
+        id.price_label ? `Listed at ${id.price_label}` : null,
         '',
-        `*Verdict: ${report.verdict}*`,
+        findingLines ? `*Findings*\n${findingLines}` : null,
+        evidenceLines ? `*Evidence*\n${evidenceLines}` : null,
+        gaps.length ? `*Gap*\n${gaps[0]}` : null,
         '',
-        report.disclaimer,
-        '',
-        row.location_text ? `*Location*\n${row.location_text}` : null,
-        '',
-        '*What we checked*',
-        qLines,
-        '',
-        report.summary ? `*In plain English*\n${sanitizeCustomerText(report.summary)}` : null,
-        '',
-        `*Full report*\n${reportPageUrl(row.public_id)}`,
-        '',
-        report.next_step,
-        '',
-        'If this helped, reply with the name of someone buying property who should verify before they pay.',
+        `GTBank *${pay.account_number}* · ₦50,000 / US$75 · narration ${pay.narration}`,
+        reportPageUrl(row.public_id),
     ]
-        .filter((x) => x != null)
+        .filter((x) => x != null && String(x).trim() !== '')
         .join('\n')
         .replace(/\n{3,}/g, '\n\n')
         .trim();
@@ -225,15 +259,7 @@ function missingSlots(row) {
 }
 
 function paymentHowTo(row) {
-    const fee = formatMoney(row.amount, row.currency);
-    return [
-        `Fee: *${fee}* (${row.quote_type === 'custom' ? 'custom quote' : 'pilot price'}).`,
-        'Read the report first. Then pay Propabridge *GTBank Account 3004158365*.',
-        'Nigeria ₦50,000 · Diaspora US$75. Manual transfer is enough — Paystack is not required.',
-        bankTransferInstructions(row.currency),
-        `Job ID: *${row.public_id}*`,
-        'We do not authenticate title at a land registry.',
-    ].join('\n');
+    return `GTBank 3004158365 · Nigeria ₦50,000 · Diaspora US$75 · narration ${row.public_id}`;
 }
 
 async function getByPublicId(publicId) {
@@ -315,6 +341,9 @@ async function createOrUpdateIntake(body = {}) {
         media_urls: mergeJsonArray(existing?.media_urls, body.media_urls),
         document_urls: mergeJsonArray(existing?.document_urls, body.document_urls),
     };
+    if (!patch.listing_url && isHttpUrl(patch.location_text)) {
+        patch.listing_url = String(patch.location_text).trim();
+    }
     if (body.seller_name || body.seller_phone || body.seller_details) {
         patch.seller_details =
             body.seller_details ||
@@ -660,12 +689,17 @@ async function lookupCatalogListing(listingUrl) {
     }
 }
 
-async function streetViewAvailable(lat, lng) {
-    const key =
+function mapsKey() {
+    return (
         process.env.GOOGLE_MAPS_KEY ||
         process.env.GOOGLE_MAPS_API_KEY ||
         process.env.GOOGLE_CLOUD_API_KEY ||
-        '';
+        ''
+    ).trim();
+}
+
+async function streetViewAvailable(lat, lng) {
+    const key = mapsKey();
     if (!key || lat == null || lng == null) return null;
     try {
         const url = `https://maps.googleapis.com/maps/api/streetview/metadata?location=${lat},${lng}&key=${key}`;
@@ -677,56 +711,229 @@ async function streetViewAvailable(lat, lng) {
     }
 }
 
+function withTimeout(promise, ms, fallback) {
+    let timer;
+    const wrapped = Promise.resolve(promise).catch((e) => {
+        console.warn('[verification-orders] check failed:', e && e.message);
+        return fallback;
+    });
+    return Promise.race([
+        wrapped,
+        new Promise((resolve) => {
+            timer = setTimeout(() => resolve(fallback), ms);
+        }),
+    ]).finally(() => clearTimeout(timer));
+}
+
+function isHttpUrl(s) {
+    return /^https?:\/\//i.test(String(s || '').trim());
+}
+
+async function persistStaticMapChip(publicId, lat, lng) {
+    const key = mapsKey();
+    if (!key || lat == null || lng == null) return null;
+    try {
+        const url =
+            `https://maps.googleapis.com/maps/api/staticmap?center=${lat},${lng}` +
+            `&zoom=16&size=640x360&maptype=hybrid&markers=color:0x001A40%7C${lat},${lng}&key=${key}`;
+        const res = await fetch(url);
+        if (!res.ok) return null;
+        const buf = Buffer.from(await res.arrayBuffer());
+        if (buf.length < 400) return null;
+        const { putObject } = require('./media/objectStore');
+        return putObject({
+            key: `verify/${String(publicId).replace(/[^a-zA-Z0-9._-]/g, '_')}/map.jpg`,
+            buffer: buf,
+            contentType: 'image/jpeg',
+            cacheControl: 'public, max-age=86400',
+            isPublic: true,
+        });
+    } catch (e) {
+        console.warn('[verification-orders] static map skipped:', e.message);
+        return null;
+    }
+}
+
+function listingGeocodeQuery(row, listing) {
+    const typed = String(row.location_text || '').trim();
+    const typedIsUrl = isHttpUrl(typed);
+    const parts = [
+        !typedIsUrl ? typed : null,
+        listing && listing.area,
+        listing && listing.address,
+        row.estate_name,
+        row.city,
+        'Nigeria',
+    ].filter(Boolean);
+    return uniqueJoin(parts);
+}
+
+function uniqueJoin(parts) {
+    const seen = new Set();
+    const out = [];
+    for (const p of parts) {
+        const k = String(p).trim().toLowerCase();
+        if (!k || seen.has(k)) continue;
+        seen.add(k);
+        out.push(String(p).trim());
+    }
+    return out.join(', ');
+}
+
+function finding(key, label, status, text, extra = {}) {
+    return { key, label, status, text, ...extra };
+}
+
+function findingsToQuestions(findings, gaps) {
+    const statusMap = {
+        ok: 'Verified',
+        caution: 'Evidence found',
+        not_run: 'Could not verify',
+        gap: 'Requires legal/title confirmation',
+    };
+    const qs = (findings || []).map((f) => ({
+        question: `${f.label}: ${f.text}`,
+        status: statusMap[f.status] || 'Evidence found',
+        answer: f.detail || f.text,
+    }));
+    if (gaps && gaps[0]) {
+        qs.push({
+            question: 'Title / C of O',
+            status: 'Requires legal/title confirmation',
+            answer: gaps[0],
+        });
+    }
+    return qs;
+}
+
 async function runChecks(row) {
     const checks = {
         ran_at: new Date().toISOString(),
         geocode: null,
         street_view: null,
         catalog: null,
+        listing: null,
+        sentinel: null,
+        vision: null,
+        price: null,
+        map_image_url: null,
         media_count: Array.isArray(row.media_urls) ? row.media_urls.length : 0,
         document_count: Array.isArray(row.document_urls) ? row.document_urls.length : 0,
         needs_human: [],
         errors: [],
     };
 
-    const locQuery = [row.location_text, row.estate_name, row.city, 'Nigeria'].filter(Boolean).join(', ');
+    const listingUrl = String(row.listing_url || (isHttpUrl(row.location_text) ? row.location_text : '') || '').trim();
+    let listing = null;
+    if (listingUrl) {
+        listing = await withTimeout(fetchPublicListing(listingUrl), 10000, null);
+        if (listing) checks.listing = { source: listing.source, fetched: listing.fetched, area: listing.area };
+    }
+
+    try {
+        checks.catalog = await lookupCatalogListing(listingUrl || row.listing_url);
+    } catch {
+        checks.errors.push('catalog_lookup');
+    }
+
+    const locQuery = listingGeocodeQuery(row, listing);
     let lat = row.lat;
     let lng = row.lng;
+    let formatted = null;
     try {
         const coords = await geocode(locQuery);
         if (coords && coords.lat != null) {
             lat = coords.lat;
             lng = coords.lng;
-            checks.geocode = { ok: true, formatted: locQuery };
+            formatted = coords.formatted || locQuery;
+            checks.geocode = { ok: true, formatted, lat, lng };
         } else {
-            checks.geocode = { ok: false };
+            checks.geocode = { ok: false, query: locQuery };
             checks.needs_human.push('location');
         }
-    } catch (e) {
+    } catch {
         checks.geocode = { ok: false };
         checks.errors.push('geocode_unavailable');
         checks.needs_human.push('location');
     }
 
-    try {
-        checks.street_view = await streetViewAvailable(lat, lng);
-    } catch {
-        checks.street_view = null;
-        checks.needs_human.push('street_view');
+    const photoUrls = [];
+    for (const m of Array.isArray(row.media_urls) ? row.media_urls : []) {
+        const u = typeof m === 'string' ? m : m && m.url;
+        if (u && isHttpUrl(u)) photoUrls.push(u);
+    }
+    if (listing && Array.isArray(listing.images)) {
+        for (const u of listing.images) {
+            if (u && isHttpUrl(u) && !photoUrls.includes(u)) photoUrls.push(u);
+        }
     }
 
-    try {
-        checks.catalog = await lookupCatalogListing(row.listing_url);
-    } catch (e) {
-        checks.errors.push('catalog_lookup');
-    }
+    const parallel = await Promise.all([
+        withTimeout(streetViewAvailable(lat, lng), 6000, null),
+        withTimeout(persistStaticMapChip(row.public_id, lat, lng), 8000, null),
+        withTimeout(
+            (async () => {
+                if (lat == null || lng == null) return { status: 'not_run', note: 'no coordinates' };
+                try {
+                    const { runSentinelAtCoords } = require('./verification');
+                    return await runSentinelAtCoords(lat, lng, row.public_id, { timeoutMs: 16000 });
+                } catch (e) {
+                    return { status: 'not_run', note: e.message };
+                }
+            })(),
+            18000,
+            { status: 'not_run', note: 'timeout' }
+        ),
+        withTimeout(
+            (async () => {
+                const first = photoUrls[0];
+                if (!first) return { status: 'not_run', note: 'no photos' };
+                try {
+                    const { classifyCaptureShotFromUrl } = require('./captureVisionGate');
+                    const qa = await classifyCaptureShotFromUrl(first, 'exterior_front');
+                    return { status: qa.available === false ? 'not_run' : 'complete', qa };
+                } catch (e) {
+                    return { status: 'not_run', note: e.message };
+                }
+            })(),
+            12000,
+            { status: 'not_run', note: 'timeout' }
+        ),
+        withTimeout(
+            (async () => {
+                const asking = listing && listing.price_ngn;
+                const city = row.city || (listing && /abuja/i.test(String(listing.area || '')) ? 'Abuja' : null);
+                if (!asking && !city) return { status: 'not_run', note: 'no price' };
+                const client = await pool.connect();
+                try {
+                    const { computePriceOpinion } = require('./priceIntelligence');
+                    const opinion = await computePriceOpinion(client, {
+                        asking_price_ngn: asking,
+                        city,
+                        neighborhood: listing && listing.area,
+                        property_type: (listing && listing.property_type) || 'house',
+                        bedrooms: listing && listing.bedrooms,
+                        listing_type: (listing && listing.listing_type) || 'rent',
+                        latitude: lat,
+                        longitude: lng,
+                    });
+                    return { status: 'complete', opinion };
+                } catch (e) {
+                    return { status: 'not_run', note: e.message };
+                } finally {
+                    client.release();
+                }
+            })(),
+            8000,
+            { status: 'not_run', note: 'timeout' }
+        ),
+    ]);
 
-    if (checks.document_count > 0) {
-        checks.needs_human.push('documents');
-    }
-    if (checks.media_count === 0 && !row.listing_url) {
-        checks.needs_human.push('photos');
-    }
+    checks.street_view = parallel[0];
+    checks.map_image_url = parallel[1];
+    checks.sentinel = parallel[2];
+    checks.vision = parallel[3];
+    checks.price = parallel[4];
 
     if (lat != null && lng != null && (row.lat !== lat || row.lng !== lng)) {
         await pool.query(`UPDATE verification_orders SET lat = $2, lng = $3, updated_at = NOW() WHERE id = $1`, [
@@ -735,82 +942,239 @@ async function runChecks(row) {
             lng,
         ]);
     }
+    if (listing && listing.area && isHttpUrl(row.location_text)) {
+        try {
+            await pool.query(
+                `UPDATE verification_orders SET location_text = $2, city = COALESCE(city, $3), updated_at = NOW() WHERE id = $1`,
+                [row.id, listing.area, /abuja/i.test(listing.area) ? 'Abuja' : row.city]
+            );
+            row.location_text = listing.area;
+        } catch {
+            /* ignore */
+        }
+    }
 
     const locationOk = Boolean(checks.geocode && checks.geocode.ok);
-    const photosPresent = checks.media_count > 0 || Boolean(row.listing_url);
-    const catalogVerified = checks.catalog && String(checks.catalog.verification_status || '').toLowerCase() === 'verified';
+    const claimedArea = (listing && (listing.area || listing.address)) || row.estate_name || (!isHttpUrl(row.location_text) ? row.location_text : null);
+    const claimedCity = row.city || (claimedArea && /abuja|fct/i.test(claimedArea) ? 'Abuja' : null);
+    let ladder = [];
+    if (locationOk) {
+        try {
+            ladder = evaluateLocationLadder({
+                lat,
+                lng,
+                city: claimedCity,
+                neighborhood: claimedArea,
+                addressLine: claimedArea,
+                title: listing && listing.title,
+            });
+        } catch {
+            ladder = [];
+        }
+    }
+    const cityBlock = ladder.find((f) => f.code === 'geo.city_pin_mismatch');
+    const areaFlag = ladder.find((f) => f.code === 'geo.area_pin_mismatch');
+    const pinArea = locationOk && claimedCity ? nearestAreaToPin(claimedCity, lat, lng) : null;
 
-    const questions = [
+    let locationText;
+    let locationStatus;
+    if (!locationOk) {
+        locationStatus = 'caution';
+        locationText = 'Could not match the listing to a map pin from what was sent.';
+    } else if (cityBlock) {
+        locationStatus = 'caution';
+        locationText = sanitizeCustomerText(cityBlock.message);
+    } else if (pinArea && pinArea.distance_m < 2500 && claimedArea && new RegExp(pinArea.label, 'i').test(claimedArea)) {
+        locationStatus = 'ok';
+        locationText = `Pin matches ${pinArea.label}${claimedCity ? `, ${claimedCity}` : ''}${/diplomatic/i.test(String(claimedArea)) ? ' (diplomatic zone)' : ''}.`;
+    } else if (areaFlag) {
+        locationStatus = 'caution';
+        locationText = `Pin is nearer ${pinArea ? pinArea.label : 'another district'} than the claimed area — same city, needs a closer look.`;
+    } else {
+        locationStatus = 'ok';
+        locationText = formatted
+            ? `Pin matches ${formatted.replace(/, Nigeria$/i, '')}.`
+            : 'Address geocodes in Nigeria.';
+    }
+
+    const vision = checks.vision && checks.vision.qa;
+    let photoStatus = 'not_run';
+    let photoText = 'Photo authenticity not run.';
+    if (!photoUrls.length) {
+        photoStatus = 'caution';
+        photoText = 'No listing photos retrieved.';
+    } else if (!vision || checks.vision.status === 'not_run') {
+        photoStatus = 'not_run';
+        photoText = `${photoUrls.length} listing photo${photoUrls.length === 1 ? '' : 's'} retrieved — authenticity not run.`;
+    } else if (vision.junk) {
+        photoStatus = 'caution';
+        photoText = vision.reason || 'Listing photo does not look like a real property shot.';
+    } else if (vision.ok) {
+        photoStatus = 'ok';
+        photoText = vision.reason || 'Listing photos look like a real property, not a screenshot.';
+    } else {
+        photoStatus = 'caution';
+        photoText = vision.reason || 'Photo check was inconclusive.';
+    }
+
+    const sentinel = checks.sentinel || {};
+    let sentText = 'Change-over-time not run.';
+    let sentStatus = 'not_run';
+    if (sentinel.status === 'complete' && sentinel.analysis) {
+        sentStatus = 'ok';
+        sentText = sanitizeCustomerText(sentinel.analysis.plain_english || 'Sentinel ran at this pin.');
+        if (sentinel.analysis.structure_present === false && listing && listing.property_type && listing.property_type !== 'land') {
+            sentStatus = 'caution';
+        }
+    } else if (sentinel.status === 'no_coverage') {
+        sentStatus = 'not_run';
+        sentText = 'Change-over-time: no clear satellite scenes.';
+    }
+
+    let buildStatus = locationOk ? 'ok' : 'caution';
+    let buildText;
+    if (checks.catalog && checks.catalog.physical_construction_status) {
+        buildText = `On-file construction note: ${checks.catalog.physical_construction_status}.`;
+    } else if (sentinel.status === 'complete' && sentinel.analysis && sentinel.analysis.structure_present === true) {
+        buildText = 'Satellite change check shows built signal at the pin.';
+    } else if (locationOk) {
+        buildText = 'Mapped area is consistent with a built neighbourhood. Construction stage is not certified from this desk check.';
+        buildStatus = 'ok';
+    } else {
+        buildText = 'Not enough pin evidence to comment on construction.';
+        buildStatus = 'caution';
+    }
+
+    let accessStatus = locationOk ? 'ok' : 'caution';
+    let accessText;
+    if (!locationOk) {
+        accessText = 'No reliable pin — access not assessed.';
+    } else if (checks.street_view === true) {
+        accessText = `Street-level imagery exists near the pin${pinArea ? ` (${pinArea.label})` : ''}. Gates and flooding are not confirmed from a desk check.`;
+    } else if (checks.street_view === false) {
+        accessText = 'No street-level imagery at the pin. Access still needs a site visit.';
+        accessStatus = 'caution';
+    } else {
+        accessText = 'Street-level imagery not run.';
+        accessStatus = 'not_run';
+    }
+
+    const priceOp = checks.price && checks.price.opinion;
+    let priceFinding = null;
+    if (!listing || listing.price_ngn == null) {
+        priceFinding = finding('price', 'Price', 'not_run', 'Listed price not parsed.');
+    } else if (!priceOp || checks.price.status === 'not_run' || priceOp.confidence === 'unmeasured') {
+        priceFinding = finding('price', 'Price', 'not_run', `Listed ${formatNairaClaim(listing.price_ngn)} — comps not run.`);
+    } else {
+        const mom = priceOp.mom_summary || priceOp.finding && priceOp.finding.message;
+        priceFinding = finding(
+            'price',
+            'Price',
+            priceOp.material_gap ? 'caution' : 'ok',
+            sanitizeCustomerText(mom || `Listed ${formatNairaClaim(listing.price_ngn)}.`)
+        );
+    }
+
+    const findings = [
+        finding('location', 'Location', locationStatus, locationText),
+        finding('photos', 'Photos', photoStatus, photoText),
+        finding('construction', 'Construction', buildStatus, buildText),
+        finding('access', 'Access', accessStatus, accessText),
+        priceFinding,
+    ].filter(Boolean);
+
+    const evidence = [
         {
-            question: 'Does this place actually exist at the stated location?',
-            status: pickStatus({
-                ok: locationOk && (checks.street_view === true || catalogVerified),
-                evidence: locationOk,
-                failed: !locationOk,
-            }),
-            answer: locationOk
-                ? checks.street_view
-                    ? 'The address geocodes in Nigeria and street-level imagery exists nearby. That supports the location claim; it does not prove ownership.'
-                    : 'We matched the address to a map location. Street-level imagery was not confirmed, so treat the pin as supporting evidence, not proof of title.'
-                : 'We could not confidently match the address to a map location from what was provided. A human will follow up.',
+            kind: 'map',
+            label: 'Map / satellite',
+            status: checks.map_image_url || locationOk ? 'ok' : 'not_run',
+            text: locationOk
+                ? formatted || 'Pin geocoded.'
+                : 'Map chip not run.',
+            image_url: checks.map_image_url || null,
         },
         {
-            question: 'Do the photos or listing match what we can independently see?',
-            status: pickStatus({
-                ok: catalogVerified && photosPresent,
-                evidence: photosPresent,
-                failed: !photosPresent,
-            }),
-            answer: catalogVerified
-                ? 'This listing already has a Propabridge verification trail. Photos/listing were compared against that record. Still not a government title stamp.'
-                : photosPresent
-                  ? 'We received photos or a listing link and logged them as evidence. Automated image matching is limited on this pilot; a reviewer checks consistency with the stated location.'
-                  : 'No listing link or photos were attached, so we could not compare appearance.',
+            kind: 'photos',
+            label: 'Listing photos',
+            status: photoStatus,
+            text: photoText,
+            count: photoUrls.length,
         },
         {
-            question: 'Is development / construction consistent with the claim?',
-            status: pickStatus({
-                ok: Boolean(checks.catalog && checks.catalog.physical_construction_status),
-                evidence: locationOk,
-                legal: false,
-                failed: !locationOk && !photosPresent,
-            }),
-            answer: checks.catalog && checks.catalog.physical_construction_status
-                ? `On-file construction note for a matching Propabridge listing: ${checks.catalog.physical_construction_status}. Confirm on site before paying.`
-                : locationOk
-                  ? 'Public map/imagery can show whether a structure or vacant land sits near the pin. Fine construction-stage claims still need eyes on site.'
-                  : 'Not enough location or photo evidence to comment on development status.',
+            kind: 'sentinel',
+            label: 'Change over time',
+            status: sentStatus,
+            text: sentText,
+            image_url: sentinel.analysis && sentinel.analysis.chip_urls && sentinel.analysis.chip_urls.t1
+                ? sentinel.analysis.chip_urls.t1
+                : null,
         },
         {
-            question: 'Are there obvious access or surroundings concerns?',
-            status: pickStatus({
-                ok: locationOk && checks.street_view === true,
-                evidence: locationOk,
-                failed: !locationOk,
-            }),
-            answer: locationOk
-                ? 'We can see the mapped area. Access, flooding, and estate gates are not fully knowable from a desk check — flag anything that looks inconsistent in the photos to our team.'
-                : 'Without a reliable pin we cannot comment on access.',
-        },
-        {
-            question: 'What still needs a lawyer or title professional?',
-            status: 'Requires legal/title confirmation',
-            answer: 'Ownership, C of O / R of O, consent, family land disputes, and registry status are legal questions. Propabridge does not authenticate title at AGIS or any land registry. Take this report to your lawyer before you send purchase money.',
+            kind: 'listing',
+            label: 'Listing fields',
+            status: listing && listing.fetched ? 'ok' : listing ? 'caution' : 'not_run',
+            text: listing
+                ? [listing.source, listing.claimed, listing.price_ngn ? formatNairaClaim(listing.price_ngn) : null]
+                      .filter(Boolean)
+                      .join(' · ')
+                : 'Listing page not fetched.',
         },
     ];
 
-    const verdict = mapVerdict(questions);
-    const needsHuman = checks.needs_human.length > 0 || !locationOk;
-    const summary = needsHuman
-        ? 'We completed every automated check we can do today and queued a human reviewer for the gaps. You will not be left without a written report.'
-        : 'Remote checks are complete. Use the statuses above — they describe evidence, not legal title.';
+    const notRunOnce = findings.some((f) => f.status === 'not_run') || evidence.some((e) => e.status === 'not_run');
+    const gaps = ['Title / C of O is not in this remote check — instruct a lawyer before you pay.'];
+
+    const photosJunk = Boolean(vision && vision.junk);
+    const vacantVsHouse =
+        sentinel.status === 'complete' &&
+        sentinel.analysis &&
+        sentinel.analysis.structure_present === false &&
+        listing &&
+        listing.property_type &&
+        listing.property_type !== 'land';
+    const highRisk = Boolean(cityBlock) || photosJunk || vacantVsHouse || (!locationOk && !listing);
+    const verdict = mapVerdictFromFindings(findings, { highRisk });
+
+    const identity = {
+        title: (listing && listing.title) || (listing && listing.claimed) || null,
+        claimed: (listing && listing.claimed) || claimedArea || row.location_text || null,
+        area: claimedArea || null,
+        city: claimedCity || null,
+        source: (listing && listing.source) || (listingUrl ? 'Listing URL' : null),
+        source_url: listingUrl || null,
+        listing_type: (listing && listing.listing_type) || null,
+        bedrooms: listing && listing.bedrooms,
+        bathrooms: listing && listing.bathrooms,
+        property_type: listing && listing.property_type,
+        price_ngn: listing && listing.price_ngn,
+        price_label: listing && listing.price_ngn ? formatNairaClaim(listing.price_ngn) : null,
+        formatted_address: formatted,
+    };
+
+    const questions = findingsToQuestions(findings, gaps);
+    const needsHuman = !locationOk || Boolean(cityBlock) || photosJunk || checks.document_count > 0;
+    const summaryParts = [identity.claimed, locationText];
+    if (notRunOnce && findings.some((f) => f.status === 'not_run')) {
+        summaryParts.push('Some checks were not run.');
+    }
+    const summary = summaryParts.filter(Boolean).slice(0, 2).join(' ');
 
     const report = {
         verdict,
+        headline: verdict,
+        identity,
+        findings,
+        evidence,
+        gaps,
         questions,
         summary,
+        disclaimer:
+            'Remote ground-truth check from the listing, maps, and public imagery. Not a land-registry search and not a legal title authentication.',
+        payment: paymentBlock(row),
+        map_image_url: checks.map_image_url || null,
+        photo_urls: photoUrls.slice(0, 4),
         generated_at: new Date().toISOString(),
-        next_step: 'Do not send purchase money until you and your lawyer are satisfied. If you want another property checked, start a new VERIFY job.',
+        next_step: null,
         evidence_statuses_allowed: EVIDENCE_STATUSES,
     };
 
@@ -1086,10 +1450,9 @@ function intakePrompt(missing, row) {
         return {
             kind: 'quoted',
             text: [
-                `Thanks — job *${row.public_id}* is ready.`,
-                row.quote_notes,
+                `Job *${row.public_id}* is ready.`,
                 paymentHowTo(row),
-            ].join('\n\n'),
+            ].join('\n'),
         };
     }
     const ask = {

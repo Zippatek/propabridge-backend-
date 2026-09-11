@@ -78,7 +78,13 @@ async function geocode(address) {
         const url = `https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(address)}&key=${API_KEY}`;
         const response = await axios.get(url);
         if (response.data.status === 'OK' && response.data.results.length > 0) {
-            return response.data.results[0].geometry.location;
+            const r = response.data.results[0];
+            return {
+                lat: r.geometry.location.lat,
+                lng: r.geometry.location.lng,
+                formatted: r.formatted_address || address,
+                types: r.types || [],
+            };
         }
     } catch (err) {
         console.error('[Maps API] Geocode failed:', err.message);
