@@ -147,6 +147,14 @@ function reportPageUrl(publicId) {
     return `${DASHBOARD_PUBLIC.replace(/\/$/, '')}/verify/report/${publicId}`;
 }
 
+const DEFAULT_LIMITS = [
+    'This is an independent, evidence-based check. It is not a legal opinion and not title insurance.',
+    'We did not search any land registry and we have no connection to AGIS or any government records system.',
+    'Imagery and mapping show location and physical condition. They are not conclusive as to boundaries, plot extent, or who owns the land.',
+    'A check that found nothing is not proof that nothing exists. It means nothing was visible in the sources we could reach.',
+    'Nothing here replaces a lawyer, a registered surveyor, or a physical inspection, and nothing here is a financial guarantee.',
+];
+
 function customerReport(row) {
     const json = row.report_json && typeof row.report_json === 'object' ? row.report_json : {};
     const pay = json.payment && typeof json.payment === 'object' ? json.payment : paymentBlock(row);
@@ -155,16 +163,37 @@ function customerReport(row) {
         headline: json.headline || 'Property check',
         disclaimer:
             json.disclaimer ||
-            'Remote ground-truth check from the listing, maps, and public imagery. Not a land-registry search and not a legal title authentication.',
+            'Independent, evidence-based property check from maps, satellite and street imagery, and public listing data. Not a land-registry search, not a legal opinion, and not title insurance.',
         verdict: json.verdict || null,
+        recommendation: json.recommendation || null,
+        issued_at: json.issued_at || row.report_ready_at || null,
+        turnaround: json.turnaround || null,
         identity: json.identity || null,
+        answers: (json.answers || []).map((a) => ({
+            ...a,
+            finding: sanitizeCustomerText(a.finding),
+            recommendation: a.recommendation ? sanitizeCustomerText(a.recommendation) : null,
+        })),
         findings: (json.findings || []).map((f) => ({
             ...f,
             text: sanitizeCustomerText(f.text),
         })),
-        evidence: json.evidence || [],
+        evidence: (json.evidence || []).map((e) => ({
+            ...e,
+            text: sanitizeCustomerText(e.text),
+        })),
+        sections: (json.sections || []).map((s) => ({
+            ...s,
+            text: sanitizeCustomerText(s.text),
+        })),
+        checklist: json.checklist || [],
+        limits: json.limits && json.limits.length ? json.limits : DEFAULT_LIMITS,
+        legal_next: json.legal_next || [],
+        price_note: json.price_note ? sanitizeCustomerText(json.price_note) : null,
+        duplicate_pin_note: json.duplicate_pin_note || null,
+        requests: json.requests || [],
         gaps: json.gaps || [],
-        summary: json.summary || null,
+        summary: json.summary ? sanitizeCustomerText(json.summary) : null,
         next_step: json.next_step || null,
         payment: pay,
         map_image_url: json.map_image_url || null,
@@ -215,9 +244,24 @@ function sanitizeCustomerText(text) {
     s = s.replace(/\bNDBI\b/gi, '');
     s = s.replace(/Delta since \d{4}:\s*[-0-9.]+/gi, '');
     s = s.replace(/\(delta\s*[-0-9.]+\)/gi, '');
-    s = s.replace(/\bSentinel\b/gi, 'Satellite');
-    s = s.replace(/\bmaitama\b/g, 'Maitama');
-    return s.replace(/\s{2,}/g, ' ').replace(/\s+\./g, '.').trim();
+    s = s.replace(/\bdelta\s*[-0-9.]+/gi, '');
+    s = s.replace(/\bSentinel(?:-2)?\b/gi, 'Satellite');
+    s = s.replace(/\bEarth Engine\b/gi, 'satellite analysis');
+    s = s.replace(/\bBedrock\b/gi, '');
+    s = s.replace(/\bVerification OS\b/gi, 'this check');
+    s = s.replace(/\bTrust score\b/gi, '');
+    s = s.replace(/\bMachine API\b/gi, '');
+    s = s.replace(/\bcontent[_ ]hash\b/gi, '');
+    // Area labels come from an internal slug table in lower case.
+    s = s.replace(
+        /\b(maitama|asokoro|wuse|wuye|gwarinpa|garki|jabi|utako|katampe|lokogoma|lugbe|kubwa|karu|nyanya|gudu|durumi|apo|kado|life ?camp|guzape|mabushi|dawaki|karsana|jahi|kaura|galadimawa)\b/g,
+        (m) => m.charAt(0).toUpperCase() + m.slice(1)
+    );
+    return s
+        .replace(/\s{2,}/g, ' ')
+        .replace(/\s+([.,])/g, '$1')
+        .replace(/\.{2,}/g, '.')
+        .trim();
 }
 
 function formatNairaClaim(n) {
@@ -227,20 +271,24 @@ function formatNairaClaim(n) {
 
 function buildReportText(row, report) {
     const id = report.identity || {};
-    const findingLines = (report.findings || [])
-        .map((f) => `• ${f.label} — ${sanitizeCustomerText(f.text)}`)
-        .join('\n');
+    const answers = report.answers && report.answers.length ? report.answers : null;
+    const bodyLines = answers
+        ? answers.map((a) => `• ${a.status} — ${sanitizeCustomerText(a.finding)}`).join('\n')
+        : (report.findings || []).map((f) => `• ${f.label} — ${sanitizeCustomerText(f.text)}`).join('\n');
     const pay = report.payment || paymentBlock(row);
     return [
         `*${report.verdict || 'Caution'}* · ${row.public_id}`,
         id.claimed || id.area || row.location_text || null,
-        id.source ? `Source: ${id.source}` : null,
-        id.price_label ? `Listed at ${id.price_label}` : null,
+        report.recommendation ? sanitizeCustomerText(report.recommendation) : null,
         '',
-        findingLines ? `*Findings*\n${findingLines}` : null,
+        bodyLines || null,
+        report.requests && report.requests.length ? `\n*To finish this report we need*\n${report.requests.map((r) => `• ${r}`).join('\n')}` : null,
         '',
-        `GTBank *${pay.account_number}* · ₦50,000 / US$75 · narration ${pay.narration}`,
+        'Full report with map, satellite and street images:',
         reportPageUrl(row.public_id),
+        '',
+        `GTBank *${pay.account_number}* · ₦50,000 Nigeria / US$75 diaspora · narration ${pay.narration}`,
+        'Not a land-registry search and not a legal opinion. Title still needs your lawyer.',
     ]
         .filter((x) => x != null && String(x).trim() !== '')
         .join('\n')
@@ -726,6 +774,48 @@ function withTimeout(promise, ms, fallback) {
     ]).finally(() => clearTimeout(timer));
 }
 
+/** Hard ceiling per check so one slow provider never blanks the whole report. */
+const CHECK_TIMEOUT_MS = 25000;
+/** Earth Engine spawns a Python process; it needs a little more headroom. */
+const SATELLITE_TIMEOUT_MS = 30000;
+
+/**
+ * Run one named check under a hard timeout and always resolve.
+ *
+ * The returned envelope is what the admin fold and the sprint dashboard read, so
+ * a failure is recorded as a failure rather than silently becoming "not run".
+ *
+ * @returns {Promise<{ state: 'ok'|'timeout'|'error', ms: number, error?: string, value: any }>}
+ */
+async function runCheck(name, fn, { timeoutMs = CHECK_TIMEOUT_MS } = {}) {
+    const started = Date.now();
+    let timer;
+    try {
+        const value = await Promise.race([
+            Promise.resolve().then(fn),
+            new Promise((_, reject) => {
+                timer = setTimeout(() => {
+                    const err = new Error(`${name} timed out after ${timeoutMs}ms`);
+                    err.code = 'timeout';
+                    reject(err);
+                }, timeoutMs);
+            }),
+        ]);
+        return { state: 'ok', ms: Date.now() - started, value };
+    } catch (e) {
+        const timedOut = e && e.code === 'timeout';
+        console.warn(`[verification-orders] check ${name} ${timedOut ? 'timed out' : 'failed'}:`, e && e.message);
+        return {
+            state: timedOut ? 'timeout' : 'error',
+            ms: Date.now() - started,
+            error: String((e && e.message) || 'failed').slice(0, 240),
+            value: null,
+        };
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
 function isHttpUrl(s) {
     return /^https?:\/\//i.test(String(s || '').trim());
 }
@@ -751,6 +841,220 @@ async function persistStaticMapChip(publicId, lat, lng) {
         console.warn('[verification-orders] static map skipped:', e.message);
         return null;
     }
+}
+
+/** Title-case an area label so "maitama" never reaches a paying customer. */
+function prettyArea(label) {
+    return String(label || '')
+        .split(/([\s/-]+)/)
+        .map((part) => (/^[\s/-]+$/.test(part) ? part : part.charAt(0).toUpperCase() + part.slice(1)))
+        .join('')
+        .trim();
+}
+
+/** Amenity buckets a buyer actually asks about. */
+const POI_BUCKETS = {
+    school: ['school', 'primary_school', 'secondary_school', 'university'],
+    hospital: ['hospital', 'doctor', 'clinic', 'pharmacy', 'health'],
+    market: ['supermarket', 'grocery_or_supermarket', 'market', 'shopping_mall', 'store'],
+    worship: ['mosque', 'church', 'place_of_worship'],
+    police: ['police'],
+    transport: ['bus_station', 'transit_station', 'taxi_stand'],
+    fuel: ['gas_station'],
+    bank: ['bank', 'atm'],
+};
+
+function bucketFor(types) {
+    for (const [bucket, matches] of Object.entries(POI_BUCKETS)) {
+        if ((types || []).some((t) => matches.includes(t))) return bucket;
+    }
+    return null;
+}
+
+async function placesNearby(lat, lng, { type, radius = 1500 } = {}) {
+    const key = mapsKey();
+    const url =
+        `https://maps.googleapis.com/maps/api/place/nearbysearch/json` +
+        `?location=${lat},${lng}&radius=${radius}${type ? `&type=${type}` : ''}&key=${key}`;
+    const res = await fetch(url, { signal: AbortSignal.timeout(11000) });
+    const data = await res.json();
+    if (data.status !== 'OK' && data.status !== 'ZERO_RESULTS') return null;
+    return data.results || [];
+}
+
+/**
+ * Access, surroundings and services from Google Places.
+ *
+ * One broad sweep classifies most amenities for free; only hospital and police are
+ * requested explicitly, because a buyer always asks and they are often missed.
+ */
+async function nearbyContext(lat, lng) {
+    const key = mapsKey();
+    if (!key || lat == null || lng == null) return { status: 'not_run', note: 'no key or coordinates' };
+    const { getDistanceFromLatLonInKm } = require('./maps');
+
+    const [broad, hospitals, police] = await Promise.all([
+        placesNearby(lat, lng),
+        placesNearby(lat, lng, { type: 'hospital', radius: 4000 }),
+        placesNearby(lat, lng, { type: 'police', radius: 6000 }),
+    ]);
+    if (!broad && !hospitals && !police) return { status: 'not_run', note: 'places unavailable' };
+
+    const seen = new Set();
+    const all = [];
+    for (const list of [broad || [], hospitals || [], police || []]) {
+        for (const p of list) {
+            if (!p.geometry || !p.geometry.location) continue;
+            if ((p.types || []).includes('locality') || (p.types || []).includes('political')) continue;
+            const id = p.place_id || p.name;
+            if (seen.has(id)) continue;
+            seen.add(id);
+            all.push({
+                name: p.name,
+                bucket: bucketFor(p.types),
+                types: (p.types || [])
+                    .filter((t) => t !== 'point_of_interest' && t !== 'establishment')
+                    .slice(0, 2),
+                distance_m: Math.round(
+                    getDistanceFromLatLonInKm(lat, lng, p.geometry.location.lat, p.geometry.location.lng) * 1000
+                ),
+            });
+        }
+    }
+    all.sort((a, b) => a.distance_m - b.distance_m);
+
+    const amenities = {};
+    for (const p of all) {
+        if (!p.bucket) continue;
+        if (!amenities[p.bucket] || p.distance_m < amenities[p.bucket].distance_m) {
+            amenities[p.bucket] = { name: p.name, distance_m: p.distance_m };
+        }
+    }
+
+    return {
+        status: 'complete',
+        count: all.length,
+        places: all.slice(0, 10),
+        amenities,
+    };
+}
+
+/**
+ * Is the named agent or agency in our own verified network?
+ * "Not found" is an honest finding, not an accusation.
+ */
+async function agencyCrossCheck(row) {
+    const needle = String(row.seller_details || row.seller_name || '').trim();
+    if (!needle || needle.length < 3) return { status: 'not_run', note: 'no seller name supplied' };
+    const words = needle
+        .split(/[\s·,|]+/)
+        .filter((w) => w.length > 3 && !/^\+?\d+$/.test(w))
+        .slice(0, 4);
+    if (!words.length) return { status: 'not_run', note: 'no searchable name' };
+
+    const like = `%${words[0]}%`;
+    try {
+        const { rows } = await pool.query(
+            `SELECT name, status
+               FROM agencies
+              WHERE name ILIKE $1
+              LIMIT 3`,
+            [like]
+        );
+        return {
+            status: 'complete',
+            searched: words[0],
+            in_network: rows.length > 0,
+            matches: rows.map((r) => ({ name: r.name, status: r.status })),
+        };
+    } catch (e) {
+        return { status: 'not_run', note: e.message };
+    }
+}
+
+/**
+ * Building footprints at the pin from OpenStreetMap.
+ * Independent of Earth Engine, so "is there a structure here" survives an EE outage.
+ */
+async function footprintAtPin(lat, lng) {
+    if (lat == null || lng == null) return { status: 'not_run', note: 'no coordinates' };
+    const { fetchOsmBuildings, approxAreaM2 } = require('./overpass');
+    const features = await fetchOsmBuildings(lat, lng, 90);
+    const areas = (features || [])
+        .map((f) => approxAreaM2((f.geometry && f.geometry.coordinates && f.geometry.coordinates[0]) || []))
+        .filter((a) => Number.isFinite(a) && a > 0);
+    return {
+        status: 'complete',
+        source: 'openstreetmap',
+        building_count: features ? features.length : 0,
+        largest_m2: areas.length ? Math.round(Math.max(...areas)) : null,
+    };
+}
+
+/**
+ * Has another pin in our own records already been placed on this spot?
+ *
+ * Framed carefully: an overlapping pin is a prompt to look harder, never a claim
+ * that the land was sold twice. Only a lawyer and the registry can establish that.
+ */
+async function overlappingPins(lat, lng, publicId) {
+    if (lat == null || lng == null) return { status: 'not_run', note: 'no coordinates' };
+    const { rows } = await pool.query(
+        `SELECT public_id, location_text,
+                ROUND(ST_Distance(
+                    ST_SetSRID(ST_MakePoint(lng, lat), 4326)::geography,
+                    ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography
+                )::numeric, 0) AS distance_m
+           FROM verification_orders
+          WHERE lat IS NOT NULL AND lng IS NOT NULL
+            AND public_id <> $3
+            AND status <> 'cancelled'
+            AND ST_DWithin(
+                    ST_SetSRID(ST_MakePoint(lng, lat), 4326)::geography,
+                    ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography,
+                    60)
+          ORDER BY distance_m ASC
+          LIMIT 3`,
+        [lng, lat, publicId]
+    );
+    return { status: 'complete', count: rows.length, matches: rows };
+}
+
+/** OCR uploaded documents for text consistency only — never a registry claim. */
+async function documentConsistency(row) {
+    const docs = (Array.isArray(row.document_urls) ? row.document_urls : [])
+        .map((d) => (typeof d === 'string' ? d : d && d.url))
+        .filter((u) => u && isHttpUrl(u))
+        .slice(0, 2);
+    if (!docs.length) return { status: 'no_documents' };
+
+    const { ocrViaNova } = require('./documentOcr');
+    const results = [];
+    for (const url of docs) {
+        const ocr = await ocrViaNova(url);
+        if (!ocr) {
+            results.push({ url, status: 'not_run' });
+            continue;
+        }
+        const f = ocr.parsed_fields || {};
+        results.push({
+            url,
+            status: 'complete',
+            document_kind: f.document_kind || null,
+            readable: f.readable !== false,
+            title_file_no: f.title_file_no || null,
+            title_holder_name: f.title_holder_name || null,
+            plot_number: f.plot_number || null,
+            address_text: f.address_text || null,
+        });
+    }
+    const done = results.filter((r) => r.status === 'complete');
+    return {
+        status: done.length ? 'complete' : 'not_run',
+        documents: results,
+        missing_file_number: done.length ? done.every((r) => !r.title_file_no) : null,
+        unreadable: done.length ? done.every((r) => r.readable === false) : null,
+    };
 }
 
 function listingGeocodeQuery(row, listing) {
@@ -805,15 +1109,35 @@ function findingsToQuestions(findings, gaps) {
     return qs;
 }
 
+/**
+ * Report engine v2.
+ *
+ * Every check runs in parallel behind a hard per-check timeout and records its own
+ * state, so one dead provider degrades a single line instead of blanking the report.
+ *
+ * Structure follows consumer report craft that already works: an executive verdict
+ * and recommendation first (vehicle-history reports), observation → significance →
+ * recommendation per finding plus an explicit scope-and-limits section (home
+ * inspection standards), and a named check list so the buyer can see exactly what
+ * was and was not looked at (Nigerian land-verification competitors sell this as a
+ * "20-point checklist"). Absence of a red flag is never presented as proof.
+ */
 async function runChecks(row) {
     const checks = {
         ran_at: new Date().toISOString(),
+        engine_version: 2,
+        status: {},
         geocode: null,
         street_view: null,
         catalog: null,
         listing: null,
+        satellite: null,
         sentinel: null,
-        vision: null,
+        footprint: null,
+        places: null,
+        photos: null,
+        documents: null,
+        dup_pins: null,
         price: null,
         map_image_url: null,
         media_count: Array.isArray(row.media_urls) ? row.media_urls.length : 0,
@@ -822,37 +1146,52 @@ async function runChecks(row) {
         errors: [],
     };
 
-    const listingUrl = String(row.listing_url || (isHttpUrl(row.location_text) ? row.location_text : '') || '').trim();
-    let listing = null;
-    if (listingUrl) {
-        listing = await withTimeout(fetchPublicListing(listingUrl), 12000, null);
-        if (listing) checks.listing = { source: listing.source, fetched: listing.fetched, area: listing.area };
+    const record = (name, envelope) => {
+        checks.status[name] = { state: envelope.state, ms: envelope.ms, error: envelope.error || null };
+        if (envelope.state !== 'ok') checks.errors.push(`${name}:${envelope.state}`);
+        return envelope.value;
+    };
+
+    // ── Stage 1: what does the seller actually claim? ────────────────────────
+    const listingUrl = String(
+        row.listing_url || (isHttpUrl(row.location_text) ? row.location_text : '') || ''
+    ).trim();
+
+    const [listingEnv, catalogEnv] = await Promise.all([
+        runCheck('listing', () => (listingUrl ? fetchPublicListing(listingUrl) : null), { timeoutMs: 14000 }),
+        runCheck('catalog', () => lookupCatalogListing(listingUrl || row.listing_url), { timeoutMs: 8000 }),
+    ]);
+    const listing = record('listing', listingEnv);
+    checks.catalog = record('catalog', catalogEnv);
+    if (listing) {
+        checks.listing = {
+            source: listing.source,
+            fetched: listing.fetched,
+            area: listing.area,
+            title: listing.title,
+            price_ngn: listing.price_ngn,
+            property_type: listing.property_type,
+            listing_type: listing.listing_type,
+            bedrooms: listing.bedrooms,
+            image_count: Array.isArray(listing.images) ? listing.images.length : 0,
+        };
     }
 
-    try {
-        checks.catalog = await lookupCatalogListing(listingUrl || row.listing_url);
-    } catch {
-        checks.errors.push('catalog_lookup');
-    }
-
+    // ── Stage 2: where is it? Everything downstream needs the pin. ───────────
     const locQuery = listingGeocodeQuery(row, listing);
     let lat = row.lat;
     let lng = row.lng;
     let formatted = null;
-    try {
-        const coords = await geocode(locQuery);
-        if (coords && coords.lat != null) {
-            lat = coords.lat;
-            lng = coords.lng;
-            formatted = coords.formatted || locQuery;
-            checks.geocode = { ok: true, formatted, lat, lng };
-        } else {
-            checks.geocode = { ok: false, query: locQuery };
-            checks.needs_human.push('location');
-        }
-    } catch {
-        checks.geocode = { ok: false };
-        checks.errors.push('geocode_unavailable');
+
+    const geoEnv = await runCheck('geocode', () => geocode(locQuery), { timeoutMs: 12000 });
+    const coords = record('geocode', geoEnv);
+    if (coords && coords.lat != null) {
+        lat = coords.lat;
+        lng = coords.lng;
+        formatted = coords.formatted || locQuery;
+        checks.geocode = { ok: true, formatted, lat, lng, query: locQuery };
+    } else {
+        checks.geocode = { ok: false, query: locQuery };
         checks.needs_human.push('location');
     }
 
@@ -861,53 +1200,70 @@ async function runChecks(row) {
         const u = typeof m === 'string' ? m : m && m.url;
         if (u && isHttpUrl(u)) photoUrls.push(u);
     }
+    const customerPhotoCount = photoUrls.length;
     if (listing && Array.isArray(listing.images)) {
         for (const u of listing.images) {
             if (u && isHttpUrl(u) && !photoUrls.includes(u)) photoUrls.push(u);
         }
     }
 
-    const parallel = await Promise.all([
-        withTimeout(streetViewAvailable(lat, lng), 6000, null),
-        withTimeout(persistStaticMapChip(row.public_id, lat, lng), 8000, null),
-        withTimeout(
-            (async () => {
+    const claim = {
+        property_type: listing && listing.property_type,
+        bedrooms: listing && listing.bedrooms,
+        listing_type: listing && listing.listing_type,
+        area: (listing && listing.area) || row.estate_name || row.location_text,
+    };
+
+    // Shared search budget: a ₦50,000 job cannot spend unbounded search credits.
+    const { createSearchBudget } = require('./webSearch');
+    const searchBudget = createSearchBudget(6);
+    const areaForSearch = (listing && listing.area) || row.estate_name || row.location_text;
+    const cityForSearch = row.city || (listing && /abuja/i.test(String(listing.area || '')) ? 'Abuja' : null);
+
+    // ── Stage 3: every evidence check at once, each on its own leash. ────────
+    const [
+        streetEnv,
+        mapEnv,
+        satelliteEnv,
+        footprintEnv,
+        placesEnv,
+        photosEnv,
+        priceEnv,
+        dupEnv,
+        docsEnv,
+        areaRiskEnv,
+        sellerRiskEnv,
+        dupListingEnv,
+        publicCompsEnv,
+        agencyEnv,
+    ] = await Promise.all([
+        runCheck('street_view', () => {
+            const { captureStreetView } = require('./streetView');
+            return captureStreetView(row.public_id, lat, lng);
+        }),
+        runCheck('map_image', () => persistStaticMapChip(row.public_id, lat, lng), { timeoutMs: 15000 }),
+        runCheck(
+            'satellite',
+            () => {
                 if (lat == null || lng == null) return { status: 'not_run', note: 'no coordinates' };
-                try {
-                    const { runSentinelAtCoords } = require('./verification');
-                    return await runSentinelAtCoords(lat, lng, row.public_id, { timeoutMs: 26000 });
-                } catch (e) {
-                    return { status: 'not_run', note: e.message };
-                }
-            })(),
-            28000,
-            { status: 'not_run', note: 'timeout' }
+                const { runSentinelAtCoords } = require('./verification');
+                return runSentinelAtCoords(lat, lng, row.public_id, { timeoutMs: SATELLITE_TIMEOUT_MS - 2000 });
+            },
+            { timeoutMs: SATELLITE_TIMEOUT_MS }
         ),
-        withTimeout(
-            (async () => {
-                const first = photoUrls[0];
-                const second = photoUrls[1];
-                if (!first) return { status: 'not_run', note: 'no photos' };
-                try {
-                    const { classifyCaptureShotFromUrl } = require('./captureVisionGate');
-                    let qa = await classifyCaptureShotFromUrl(first, 'exterior_front');
-                    if ((!qa || qa.available === false || qa.junk) && second) {
-                        const alt = await classifyCaptureShotFromUrl(second, 'exterior_front');
-                        if (alt && alt.available !== false) qa = alt;
-                    }
-                    return { status: qa.available === false ? 'not_run' : 'complete', qa };
-                } catch (e) {
-                    return { status: 'not_run', note: e.message };
-                }
-            })(),
-            18000,
-            { status: 'not_run', note: 'timeout' }
-        ),
-        withTimeout(
-            (async () => {
+        runCheck('footprint', () => footprintAtPin(lat, lng), { timeoutMs: 18000 }),
+        runCheck('places', () => nearbyContext(lat, lng), { timeoutMs: 14000 }),
+        runCheck('photos', () => {
+            const { analyzeListingPhotos } = require('./photoAuthenticity');
+            return analyzeListingPhotos(photoUrls, claim);
+        }),
+        runCheck(
+            'price',
+            async () => {
                 const asking = listing && listing.price_ngn;
-                const city = row.city || (listing && /abuja/i.test(String(listing.area || '')) ? 'Abuja' : null);
-                if (!asking && !city) return { status: 'not_run', note: 'no price' };
+                const city =
+                    row.city || (listing && /abuja/i.test(String(listing.area || '')) ? 'Abuja' : null);
+                if (!asking && !city) return { status: 'not_run', note: 'no price or city' };
                 const client = await pool.connect();
                 try {
                     const { computePriceOpinion } = require('./priceIntelligence');
@@ -922,29 +1278,83 @@ async function runChecks(row) {
                         longitude: lng,
                     });
                     return { status: 'complete', opinion };
-                } catch (e) {
-                    return { status: 'not_run', note: e.message };
                 } finally {
                     client.release();
                 }
-            })(),
-            8000,
-            { status: 'not_run', note: 'timeout' }
+            },
+            { timeoutMs: 12000 }
         ),
+        runCheck('dup_pins', () => overlappingPins(lat, lng, row.public_id), { timeoutMs: 10000 }),
+        runCheck('documents', () => documentConsistency(row)),
+        runCheck('area_risk', () => {
+            const { areaRiskNews } = require('./areaIntel');
+            return areaRiskNews({ area: areaForSearch, city: cityForSearch, budget: searchBudget });
+        }),
+        runCheck('seller_risk', () => {
+            const { sellerRiskNews } = require('./areaIntel');
+            return sellerRiskNews({
+                seller: row.seller_name || row.seller_details,
+                agency: null,
+                estate: row.estate_name || areaForSearch,
+                city: cityForSearch,
+                budget: searchBudget,
+            });
+        }),
+        runCheck('duplicate_listing', () => {
+            const { duplicateListingSearch } = require('./areaIntel');
+            return duplicateListingSearch({
+                listing,
+                area: areaForSearch,
+                city: cityForSearch,
+                budget: searchBudget,
+                sourceHost: listing && listing.host,
+            });
+        }),
+        runCheck('public_comps', () => {
+            const { publicCompsSearch } = require('./areaIntel');
+            return publicCompsSearch({ listing, area: areaForSearch, city: cityForSearch, budget: searchBudget });
+        }),
+        runCheck('agency', () => agencyCrossCheck(row), { timeoutMs: 8000 }),
     ]);
 
-    checks.street_view = parallel[0];
-    checks.map_image_url = parallel[1];
-    checks.sentinel = parallel[2];
-    checks.vision = parallel[3];
-    checks.price = parallel[4];
+    const street = record('street_view', streetEnv) || { status: 'not_run', images: [] };
+    checks.street_view = street;
+    checks.map_image_url = record('map_image', mapEnv);
+    const satellite = record('satellite', satelliteEnv) || { status: 'not_run' };
+    checks.satellite = satellite;
+    checks.sentinel = satellite; // legacy key for existing admin views
+    const footprint = record('footprint', footprintEnv) || { status: 'not_run' };
+    checks.footprint = footprint;
+    const places = record('places', placesEnv) || { status: 'not_run' };
+    checks.places = places;
+    const photos = record('photos', photosEnv) || { status: 'not_run', photos: [] };
+    checks.photos = photos;
+    checks.vision = photos; // legacy key
+    checks.price = record('price', priceEnv) || { status: 'not_run' };
+    const dupPins = record('dup_pins', dupEnv) || { status: 'not_run' };
+    checks.dup_pins = dupPins;
+    const documents = record('documents', docsEnv) || { status: 'no_documents' };
+    checks.documents = documents;
+    const areaRisk = record('area_risk', areaRiskEnv) || { status: 'not_run' };
+    checks.area_risk = areaRisk;
+    const sellerRisk = record('seller_risk', sellerRiskEnv) || { status: 'not_run' };
+    checks.seller_risk = sellerRisk;
+    const dupListing = record('duplicate_listing', dupListingEnv) || { status: 'not_run' };
+    checks.duplicate_listing = dupListing;
+    const publicComps = record('public_comps', publicCompsEnv) || { status: 'not_run' };
+    checks.public_comps = publicComps;
+    const agency = record('agency', agencyEnv) || { status: 'not_run' };
+    checks.agency = agency;
+    checks.search_budget = { max: searchBudget.max, used: searchBudget.used, queries: searchBudget.queries };
 
     if (lat != null && lng != null && (row.lat !== lat || row.lng !== lng)) {
-        await pool.query(`UPDATE verification_orders SET lat = $2, lng = $3, updated_at = NOW() WHERE id = $1`, [
-            row.id,
-            lat,
-            lng,
-        ]);
+        await pool
+            .query(`UPDATE verification_orders SET lat = $2, lng = $3, updated_at = NOW() WHERE id = $1`, [
+                row.id,
+                lat,
+                lng,
+            ])
+            .catch(() => {});
     }
     if (listing && listing.area && isHttpUrl(row.location_text)) {
         try {
@@ -958,9 +1368,63 @@ async function runChecks(row) {
         }
     }
 
+    return assembleReport(row, {
+        checks,
+        listing,
+        listingUrl,
+        lat,
+        lng,
+        formatted,
+        photoUrls,
+        customerPhotoCount,
+        street,
+        satellite,
+        footprint,
+        places,
+        photos,
+        documents,
+        dupPins,
+        areaRisk,
+        sellerRisk,
+        dupListing,
+        publicComps,
+        agency,
+    });
+}
+
+/** Turn raw check output into the customer report. Pure — no I/O. */
+function assembleReport(row, ctx) {
+    const {
+        checks,
+        listing,
+        listingUrl,
+        lat,
+        lng,
+        formatted,
+        photoUrls,
+        customerPhotoCount,
+        street,
+        satellite,
+        footprint,
+        places,
+        photos,
+        documents,
+        dupPins,
+        areaRisk = { status: 'not_run' },
+        sellerRisk = { status: 'not_run' },
+        dupListing = { status: 'not_run' },
+        publicComps = { status: 'not_run' },
+        agency = { status: 'not_run' },
+    } = ctx;
+
     const locationOk = Boolean(checks.geocode && checks.geocode.ok);
-    const claimedArea = (listing && (listing.area || listing.address)) || row.estate_name || (!isHttpUrl(row.location_text) ? row.location_text : null);
+    const claimedArea =
+        (listing && (listing.area || listing.address)) ||
+        row.estate_name ||
+        (!isHttpUrl(row.location_text) ? row.location_text : null);
     const claimedCity = row.city || (claimedArea && /abuja|fct/i.test(claimedArea) ? 'Abuja' : null);
+    const isLandClaim = /land|plot/i.test(String((listing && listing.property_type) || ''));
+
     let ladder = [];
     if (locationOk) {
         try {
@@ -978,161 +1442,386 @@ async function runChecks(row) {
     }
     const cityBlock = ladder.find((f) => f.code === 'geo.city_pin_mismatch');
     const areaFlag = ladder.find((f) => f.code === 'geo.area_pin_mismatch');
-    const pinArea = locationOk && claimedCity ? nearestAreaToPin(claimedCity, lat, lng) : null;
+    const rawPinArea = locationOk && claimedCity ? nearestAreaToPin(claimedCity, lat, lng) : null;
+    const pinArea = rawPinArea ? { ...rawPinArea, label: prettyArea(rawPinArea.label) } : null;
 
-    let locationText;
-    let locationStatus;
+    // ── Q1 · Does this place exist where the seller says? ────────────────────
+    const q1 = {};
     if (!locationOk) {
-        locationStatus = 'caution';
-        locationText = 'Could not match the listing to a map pin from what was sent.';
+        q1.status = 'Could not verify';
+        q1.finding = 'We could not turn what was sent into a map pin.';
+        q1.recommendation = 'Send the estate name, street, and nearest landmark, or a dropped pin on WhatsApp.';
     } else if (cityBlock) {
-        locationStatus = 'caution';
-        locationText = sanitizeCustomerText(cityBlock.message);
+        q1.status = 'Could not verify';
+        q1.finding = sanitizeCustomerText(cityBlock.message);
+        q1.recommendation = 'Ask the seller to confirm the town in writing before any payment.';
     } else if (pinArea && pinArea.distance_m < 2500 && claimedArea && new RegExp(pinArea.label, 'i').test(claimedArea)) {
-        locationStatus = 'ok';
-        locationText = `Pin matches ${pinArea.label}${claimedCity ? `, ${claimedCity}` : ''}${/diplomatic/i.test(String(claimedArea)) ? ' (diplomatic zone)' : ''}.`;
+        q1.status = 'Verified';
+        q1.finding = `The address resolves to ${pinArea.label}${claimedCity ? `, ${claimedCity}` : ''}, matching the advert.`;
+        q1.recommendation = null;
     } else if (areaFlag) {
-        locationStatus = 'caution';
-        locationText = `Pin is nearer ${pinArea ? pinArea.label : 'another district'} than the claimed area — same city, needs a closer look.`;
+        q1.status = 'Evidence found';
+        q1.finding = `The pin sits closer to ${pinArea ? pinArea.label : 'a different district'} than to the advertised area. Same city, different neighbourhood.`;
+        q1.recommendation = 'Ask the seller for the exact plot number and cadastral zone.';
     } else {
-        locationStatus = 'ok';
-        locationText = formatted
-            ? `Pin matches ${formatted.replace(/, Nigeria$/i, '')}.`
-            : 'Address geocodes in Nigeria.';
+        q1.status = 'Verified';
+        q1.finding = formatted
+            ? `The address resolves to ${formatted.replace(/, Nigeria$/i, '')}.`
+            : 'The address resolves inside Nigeria.';
+        q1.recommendation = null;
+    }
+    if (locationOk && street.status === 'ok') {
+        q1.finding += ` ${streetViewTextFor(street)}`;
+    } else if (locationOk && street.status === 'no_coverage') {
+        q1.finding += ' No street imagery exists at this location, so we could not put a camera on the road.';
     }
 
-    const vision = checks.vision && checks.vision.qa;
-    let photoStatus = 'not_run';
-    let photoText = 'Photo authenticity not run.';
-    if (!photoUrls.length) {
-        photoStatus = 'caution';
-        photoText = 'No listing photos retrieved.';
-    } else if (!vision || checks.vision.status === 'not_run') {
-        photoStatus = 'not_run';
-        photoText = `${photoUrls.length} listing photo${photoUrls.length === 1 ? '' : 's'} retrieved — authenticity not run.`;
-    } else if (vision.junk) {
-        photoStatus = 'caution';
-        photoText = vision.reason || 'Listing photo does not look like a real property shot.';
-    } else if (vision.ok) {
-        photoStatus = 'ok';
-        photoText = vision.reason || 'Listing photos look like a real house, not a screenshot.';
+    // ── Q2 · Does the physical reality match the claim and photos? ───────────
+    const { photoText } = require('./photoAuthenticity');
+    const q2 = {};
+    const photoLine = photoText(photos, customerPhotoCount);
+    if (photos.status === 'no_photos') {
+        q2.status = 'Could not verify';
+        q2.finding = photoLine;
+        q2.recommendation = 'Send photos of the gate, the building, and the street on WhatsApp and we will add this section at no extra cost.';
+    } else if (photos.contradicts_claim) {
+        q2.status = 'Evidence found';
+        q2.finding = photoLine;
+        q2.recommendation = 'Ask the seller to explain the difference, and do not pay on the strength of these photos.';
+    } else if (photos.suspect) {
+        q2.status = 'Evidence found';
+        q2.finding = photoLine;
+        q2.recommendation = 'Ask for fresh photos taken today with the gate and house number visible.';
+    } else if (photos.status === 'complete') {
+        q2.status = 'Verified';
+        q2.finding = photoLine;
+        q2.recommendation = null;
     } else {
-        photoStatus = 'caution';
-        photoText = vision.reason || 'Photo check was inconclusive.';
+        q2.status = 'Could not verify';
+        q2.finding = photoLine;
+        q2.recommendation = 'Send photos on WhatsApp so we can compare them against the site.';
+    }
+    if (street.status === 'ok' && street.images.length) {
+        q2.finding += ' Street-level imagery is attached below so you can compare it yourself.';
     }
 
-    const sentinel = checks.sentinel || {};
-    let sentText = 'Satellite change-over-time not run.';
-    let sentStatus = 'not_run';
-    if (sentinel.status === 'complete' && sentinel.analysis) {
-        sentStatus = 'ok';
-        if (sentinel.analysis.structure_present === true) {
-            sentText = 'Satellite change check shows built cover at the pin.';
-        } else if (
-            sentinel.analysis.structure_present === false &&
-            listing &&
-            listing.property_type &&
-            listing.property_type !== 'land'
-        ) {
-            sentStatus = 'caution';
-            sentText = 'Satellite does not show a building at the claimed pin.';
-        } else if (sentinel.analysis.structure_present === false) {
-            sentText = 'Satellite looks like low-built or vacant land at this pin.';
+    // ── Q3 · Is development consistent with the claim? ───────────────────────
+    const analysis = (satellite && satellite.analysis) || null;
+    const builtPresent = analysis ? analysis.structure_present : null;
+    const osmBuildings = footprint.status === 'complete' ? footprint.building_count : null;
+    const q3 = {};
+    if (satellite.status === 'complete' && analysis) {
+        if (builtPresent === true) {
+            q3.status = 'Verified';
+            q3.finding = 'Satellite imagery shows a built structure at this pin.';
+            q3.recommendation = null;
+        } else if (builtPresent === false && !isLandClaim && listing && listing.property_type) {
+            q3.status = 'Evidence found';
+            q3.finding = `Satellite imagery does not show a completed building at this pin, but the advert describes a ${listing.property_type}.`;
+            q3.recommendation = 'Do not pay until someone you trust stands on the plot and confirms what is built.';
+        } else if (builtPresent === false) {
+            q3.status = 'Verified';
+            q3.finding = 'Satellite imagery shows open or lightly built land at this pin, consistent with a land listing.';
+            q3.recommendation = null;
         } else {
-            sentText = sanitizeCustomerText(
-                sentinel.analysis.plain_english || 'Satellite scenes were read at this pin.'
-            );
+            q3.status = 'Evidence found';
+            q3.finding = 'Satellite imagery was read at this pin but the built signal is not clear enough to call.';
+            q3.recommendation = 'A short on-site visit would settle this.';
         }
-    } else if (sentinel.status === 'no_coverage') {
-        sentStatus = 'not_run';
-        sentText = 'No clear satellite scenes at this pin.';
+        if (analysis.change_detected) {
+            q3.finding += ' The site has visibly changed over the comparison period — see the before and after images.';
+        }
+    } else if (satellite.status === 'no_coverage') {
+        q3.status = 'Could not verify';
+        q3.finding = 'Cloud cover meant there were no clear satellite scenes for this pin.';
+        q3.recommendation = 'We can retry in the next clear-sky window.';
+    } else {
+        q3.status = 'Could not verify';
+        q3.finding = 'Satellite change analysis did not complete for this pin.';
+        q3.recommendation = null;
+    }
+    if (osmBuildings != null) {
+        q3.finding += osmBuildings > 0
+            ? ` Independent mapping data records ${osmBuildings} building outline${osmBuildings === 1 ? '' : 's'} within 90m.`
+            : ' Independent mapping data records no building outlines within 90m of the pin.';
     }
 
-    let listingStatus = 'caution';
-    let listingText = listingUrl ? 'Listing page could not be read.' : 'No listing link was sent.';
-    if (listing) {
-        listingStatus = listing.fetched || listing.claimed ? 'ok' : 'caution';
-        const claimBits = [
-            listing.source,
-            listing.claimed,
-            listing.price_ngn ? `listed at ${formatNairaClaim(listing.price_ngn)}` : null,
-        ].filter(Boolean);
-        listingText = claimBits.length
-            ? `${claimBits.join(' — ')}.`
-            : listing.title || 'Listing fields were parsed from the URL.';
-        if (checks.street_view === true && pinArea) {
-            listingText += ` Street-level imagery exists near ${pinArea.label}.`;
-        }
+    // ── Q4 · Access and surroundings ────────────────────────────────────────
+    const q4 = {};
+    if (places.status === 'complete' && places.places.length) {
+        const near = places.places.slice(0, 3).map((p) => `${p.name} (${p.distance_m}m)`);
+        q4.status = 'Verified';
+        q4.finding = `The pin sits in a built-up, serviced area. Nearest recorded landmarks: ${near.join(', ')}.`;
+        q4.recommendation = null;
+    } else if (places.status === 'complete') {
+        q4.status = 'Evidence found';
+        q4.finding = 'No mapped landmarks, businesses, or services were found within 1.5km of the pin. This looks like an undeveloped or outlying location.';
+        q4.recommendation = 'Confirm road access, power, and water before you commit.';
+    } else {
+        q4.status = 'Could not verify';
+        q4.finding = 'Surroundings data did not load for this pin.';
+        q4.recommendation = null;
+    }
+    if (street.status === 'ok' && street.distance_m != null) {
+        q4.finding += street.distance_m > 200
+            ? ` The nearest road with street imagery is about ${street.distance_m}m away, so road access to the plot itself is unconfirmed.`
+            : ' A public road runs within sight of the pin.';
+    } else if (street.status === 'no_coverage') {
+        q4.finding += ' Google has never driven a road at this location, which is itself a sign of limited access.';
     }
 
-    const gapText =
-        'Title / Certificate of Occupancy is not in this remote check. Instruct a lawyer before you pay.';
+    // ── Q5 · What still needs a lawyer ──────────────────────────────────────
+    const legalItems = [
+        'A land-registry title search to confirm who legally owns this land.',
+        'Whether the land is under government acquisition, committed, or in a right-of-way.',
+        'Any court case, mortgage, caveat, or family claim attached to the land.',
+        'Whether the person collecting your money is the person entitled to sell.',
+    ];
+    const docSummary = [];
+    if (documents.status === 'complete') {
+        const done = (documents.documents || []).filter((d) => d.status === 'complete');
+        const kinds = Array.from(new Set(done.map((d) => d.document_kind).filter(Boolean)));
+        if (kinds.length) docSummary.push(`We read ${kinds.join(' and ').replace(/_/g, ' ')}.`);
+        if (documents.missing_file_number) {
+            docSummary.push('No land file number is visible on what you uploaded — a registry search cannot be opened without it.');
+        }
+        if (documents.unreadable) {
+            docSummary.push('The upload was too unclear to read reliably.');
+        }
+        const holder = done.map((d) => d.title_holder_name).filter(Boolean)[0];
+        const seller = row.seller_name || row.seller_details;
+        if (holder && seller && !new RegExp(String(holder).split(/\s+/)[0], 'i').test(String(seller))) {
+            docSummary.push(`The name on the document (${holder}) is not the name you gave as the seller. This is a text comparison only, not a registry confirmation.`);
+        }
+    } else if (checks.document_count > 0) {
+        docSummary.push('Documents were uploaded but could not be read in this pass.');
+    } else {
+        docSummary.push('No documents were uploaded, so nothing could be cross-checked.');
+    }
 
-    const findings = [
-        finding('location', 'Location', locationStatus, locationText),
-        finding('listing', 'Listing', listingStatus, listingText),
-        finding('satellite', 'Satellite', sentStatus, sentText),
-        finding('photos', 'Photos', photoStatus, photoText),
-        finding('gaps', 'Gaps', 'gap', gapText),
+    const q5 = {
+        status: 'Requires legal/title confirmation',
+        finding: `${docSummary.join(' ')} Title and ownership sit outside this check.`,
+        recommendation: 'Instruct a Nigerian property lawyer to run a land-registry search and a court search in your own name before you transfer any money.',
+    };
+
+    // ── Extra sections. Each shows one line if it has nothing to add. ────────
+    const terrain = (analysis && analysis.terrain) || null;
+    const sections = [];
+
+    // Price against the area. We are not a valuer — this is a market signal.
+    const priceSection = buildPriceSection({
+        asking: listing && listing.price_ngn,
+        internal: checks.price,
+        publicComps,
+        area: claimedArea,
+    });
+    if (priceSection) sections.push(priceSection);
+
+    // Environment: terrain proxies plus what has actually been reported locally.
+    const envSection = buildEnvironmentSection({ terrain, areaRisk, isLandClaim });
+    sections.push(envSection);
+
+    // Infrastructure: observed amenities plus honest area context.
+    const { discoForLocation } = require('./areaIntel');
+    const infraSection = buildInfrastructureSection({
+        places,
+        street,
+        terrain,
+        disco: discoForLocation({ city: claimedCity, area: claimedArea, address: formatted }),
+    });
+    sections.push(infraSection);
+
+    // Seller, agency and duplicate-advert signals.
+    const securitySection = buildSecuritySection({ sellerRisk, agency, dupListing, dupPins, row });
+    sections.push(securitySection);
+
+    // ── Named check list — explicit scope, pass / attention / not run ────────
+    const stateOf = (s) => (s === 'Verified' ? 'pass' : s === 'Could not verify' ? 'not_run' : 'attention');
+    const checklist = [
+        { key: 'geocode', label: 'Address resolves to a real location', state: locationOk ? 'pass' : 'not_run' },
+        { key: 'pin_area', label: 'Pin matches the advertised neighbourhood', state: cityBlock || areaFlag ? 'attention' : locationOk ? 'pass' : 'not_run' },
+        { key: 'map', label: 'Map and aerial view of the pin', state: checks.map_image_url ? 'pass' : 'not_run' },
+        {
+            key: 'street',
+            label: 'Street-level imagery at or near the pin',
+            state: street.status === 'ok' ? 'pass' : 'not_run',
+            note: street.status === 'no_coverage' ? 'No street imagery at this location' : null,
+        },
+        {
+            key: 'satellite',
+            label: 'Satellite imagery, before and after',
+            state: satellite.status === 'complete' ? 'pass' : 'not_run',
+            note: satellite.status === 'no_coverage' ? 'No cloud-free scenes' : null,
+        },
+        { key: 'footprint', label: 'Independent building-outline data', state: footprint.status === 'complete' ? 'pass' : 'not_run' },
+        { key: 'photos', label: 'Advert photo authenticity', state: photos.status === 'complete' ? (photos.suspect || photos.contradicts_claim ? 'attention' : 'pass') : 'not_run', note: photos.status === 'no_photos' ? 'No photos available to check' : null },
+        { key: 'surroundings', label: 'Access and surroundings', state: places.status === 'complete' ? (places.places.length ? 'pass' : 'attention') : 'not_run' },
+        { key: 'price', label: 'Asking price against area comparables', state: sectionState(sections, 'price') },
+        { key: 'environment', label: 'Flood, erosion and demolition exposure', state: sectionState(sections, 'environment') },
+        { key: 'infrastructure', label: 'Roads, amenities and utility context', state: sectionState(sections, 'infrastructure') },
+        { key: 'seller_search', label: 'Seller and developer public-record search', state: sectionState(sections, 'security') },
+        {
+            key: 'agency',
+            label: 'Agent against our verified network',
+            state: agency.status === 'complete' ? (agency.in_network ? 'pass' : 'attention') : 'not_run',
+        },
+        {
+            key: 'duplicate_listing',
+            label: 'Same property advertised elsewhere',
+            state: dupListing.status === 'complete' ? (dupListing.count > 0 ? 'attention' : 'pass') : 'not_run',
+        },
+        { key: 'duplicate_pin', label: 'Other checks recorded at this same spot', state: dupPins.status === 'complete' ? (dupPins.count > 0 ? 'attention' : 'pass') : 'not_run' },
+        {
+            key: 'documents',
+            label: 'Document text consistency',
+            state: documents.status === 'complete' ? (documents.missing_file_number || documents.unreadable ? 'attention' : 'pass') : 'not_run',
+            note: documents.status === 'no_documents' ? 'No documents uploaded' : null,
+        },
+        { key: 'title_search', label: 'Land-registry title search', state: 'not_run', note: 'Requires a lawyer — outside this report' },
+        { key: 'court_search', label: 'Court and encumbrance search', state: 'not_run', note: 'Requires a lawyer — outside this report' },
+        { key: 'site_visit', label: 'Physical on-site inspection', state: 'not_run', note: 'Available as a separate field visit' },
     ];
 
-    const evidence = [
-        {
-            kind: 'map',
-            label: 'Map / satellite',
-            status: checks.map_image_url || locationOk ? 'ok' : 'not_run',
-            text: locationOk
-                ? formatted || 'Pin geocoded.'
-                : 'Map chip not run.',
-            image_url: checks.map_image_url || null,
-        },
-        {
-            kind: 'photos',
-            label: 'Listing photos',
-            status: photoStatus,
-            text: photoText,
-            count: photoUrls.length,
-        },
-        {
-            kind: 'sentinel',
-            label: 'Change over time',
-            status: sentStatus,
-            text: sentText,
-            image_url: sentinel.analysis && sentinel.analysis.chip_urls && sentinel.analysis.chip_urls.t1
-                ? sentinel.analysis.chip_urls.t1
-                : null,
-        },
-        {
-            kind: 'listing',
-            label: 'Listing fields',
-            status: listing && listing.fetched ? 'ok' : listing ? 'caution' : 'not_run',
-            text: listing
-                ? [listing.source, listing.claimed, listing.price_ngn ? formatNairaClaim(listing.price_ngn) : null]
-                      .filter(Boolean)
-                      .join(' · ')
-                : 'Listing page not fetched.',
-        },
+    // ── Scope and limits — what this report does not establish ───────────────
+    const limits = [
+        'This is an independent, evidence-based check. It is not a legal opinion and not title insurance.',
+        'We did not search any land registry. We have no connection to AGIS or any government records system, and no access to court, police, or EFCC databases.',
+        'Imagery and mapping show location and physical condition. They are not conclusive as to boundaries, plot extent, or who owns the land.',
+        'Flood and terrain figures are proxies from open elevation and satellite water data. They are not a flood-zone determination and no such determination is available to us.',
+        'Price figures are a market signal from listing prices. They are not a valuation; a formal valuation must be signed by a registered estate surveyor and valuer.',
+        'Search results are what third parties have published. We report the source and the date; we do not vouch for it.',
+        'A check that found nothing is not proof that nothing exists. It means nothing was visible in the sources we could reach.',
+        'Nothing here replaces a lawyer, a registered surveyor, or a physical inspection, and nothing here is a financial guarantee.',
     ];
 
-    const gaps = [gapText];
+    const answers = [
+        { key: 'exists', question: 'Does this place exist where the seller says?', ...q1 },
+        { key: 'matches', question: 'Does the physical reality match the claim and photos?', ...q2 },
+        { key: 'development', question: 'Is development consistent with the claim?', ...q3 },
+        { key: 'surroundings', question: 'Are there access or surroundings concerns?', ...q4 },
+        { key: 'legal', question: 'What still needs a lawyer or formal title confirmation?', ...q5 },
+    ].map((a) => ({
+        ...a,
+        finding: sanitizeCustomerText(a.finding),
+        recommendation: a.recommendation ? sanitizeCustomerText(a.recommendation) : null,
+    }));
 
-    const photosJunk = Boolean(vision && vision.junk);
+    // ── Verdict + the one line the buyer actually acts on ────────────────────
+    const photosJunk = Boolean(photos.suspect || photos.contradicts_claim);
     const vacantVsHouse =
-        sentinel.status === 'complete' &&
-        sentinel.analysis &&
-        sentinel.analysis.structure_present === false &&
+        satellite.status === 'complete' &&
+        analysis &&
+        analysis.structure_present === false &&
+        !isLandClaim &&
         listing &&
-        listing.property_type &&
-        listing.property_type !== 'land';
-    const highRisk = Boolean(cityBlock) || photosJunk || vacantVsHouse || (!locationOk && !listing);
-    const verdict = mapVerdictFromFindings(findings, { highRisk });
+        listing.property_type;
+    const priceFarUnder = sections.some((s) => s.key === 'price' && /below the middle of the band/.test(s.text || ''));
+    const highRisk =
+        Boolean(cityBlock) || Boolean(vacantVsHouse) || (!locationOk && !listing) || priceFarUnder;
+    const sectionAttention = sections.filter((s) => s.status === 'Evidence found').length;
+    const attention = answers.filter((a) => a.status === 'Evidence found').length + sectionAttention;
+    const unverified = answers.filter((a) => a.status === 'Could not verify').length;
+
+    let verdict;
+    if (highRisk) verdict = 'High risk';
+    else if (attention > 0 || unverified > 1) verdict = 'Caution';
+    else if (unverified === 1) verdict = 'Caution';
+    else verdict = 'Clear';
+
+    const recommendation =
+        verdict === 'High risk'
+            ? 'Do not send any money. What the advert claims and what we can see do not line up. Take this report to a lawyer first.'
+            : verdict === 'Caution'
+              ? 'Do not send money yet. The points marked below need an answer from the seller, and title still needs a lawyer.'
+              : 'Nothing in what we could check contradicts the advert. Title and ownership still need a lawyer before you transfer money.';
+
+    // Executive summary: the two or three lines a buyer forwards to family.
+    const headlineItems = [
+        ...answers.filter((a) => a.status === 'Evidence found').map((a) => a.finding),
+        ...sections.filter((s) => s.status === 'Evidence found').map((s) => firstSentence(s.text)),
+    ].slice(0, 3);
+    if (!headlineItems.length) {
+        headlineItems.push(answers[0].finding);
+    }
+
+    // ── Evidence, with images attached ───────────────────────────────────────
+    const chips = (analysis && analysis.chip_urls) || {};
+    const evidence = [];
+    if (checks.map_image_url) {
+        evidence.push({
+            kind: 'map',
+            label: 'Location',
+            status: 'ok',
+            text: formatted || 'Map pin for the address supplied.',
+            images: [{ url: checks.map_image_url, label: 'Map and aerial view of the pin' }],
+        });
+    }
+    if (street.status === 'ok' && street.images.length) {
+        evidence.push({
+            kind: 'street',
+            label: 'Street level',
+            status: 'ok',
+            text: streetViewTextFor(street),
+            images: street.images.map((im) => ({ url: im.url, label: im.label })),
+        });
+    } else {
+        evidence.push({
+            kind: 'street',
+            label: 'Street level',
+            status: 'not_run',
+            text:
+                street.status === 'no_coverage'
+                    ? 'No street imagery at this location.'
+                    : 'Street imagery was not available for this check.',
+            images: [],
+        });
+    }
+    if (chips.t0 || chips.t1) {
+        const timeline = [];
+        if (chips.t0) timeline.push({ url: chips.t0, label: labelForChip(analysis, 't0') });
+        if (chips.t1) timeline.push({ url: chips.t1, label: labelForChip(analysis, 't1') });
+        evidence.push({
+            kind: 'satellite',
+            label: 'Change over time',
+            status: 'ok',
+            text: sanitizeCustomerText(satelliteText(satellite, isLandClaim)),
+            images: timeline,
+        });
+    }
+    if (photos.status === 'complete' && photos.photos.length) {
+        evidence.push({
+            kind: 'photos',
+            label: 'Advert photos',
+            status: photos.suspect || photos.contradicts_claim ? 'caution' : 'ok',
+            text: sanitizeCustomerText(photoText(photos, customerPhotoCount)),
+            images: photos.photos
+                .filter((p) => p.status === 'complete')
+                .map((p) => ({
+                    url: p.url,
+                    label: p.concern || (p.scene ? `Advert photo — ${p.scene}` : 'Advert photo'),
+                })),
+        });
+    }
+
+    // ── What we still need from the customer ────────────────────────────────
+    const requests = [];
+    if (photos.status === 'no_photos') {
+        requests.push('Photos of the gate, the building, and the street — the advert published none we could pull.');
+    }
+    if (checks.document_count === 0) {
+        requests.push('Any title document you already have (C of O, Deed, survey plan) so we can check the text against your seller.');
+    }
+    if (!locationOk) {
+        requests.push('A dropped WhatsApp pin or the estate name and nearest landmark.');
+    }
 
     const identity = {
         title: (listing && listing.title) || (listing && listing.claimed) || null,
         claimed: (listing && listing.claimed) || claimedArea || row.location_text || null,
         area: claimedArea || null,
         city: claimedCity || null,
-        source: (listing && listing.source) || (listingUrl ? 'Listing URL' : null),
+        source: (listing && listing.source) || (listingUrl ? 'Listing URL' : 'Supplied by buyer'),
         source_url: listingUrl || null,
         listing_type: (listing && listing.listing_type) || null,
         bedrooms: listing && listing.bedrooms,
@@ -1141,21 +1830,47 @@ async function runChecks(row) {
         price_ngn: listing && listing.price_ngn,
         price_label: listing && listing.price_ngn ? formatNairaClaim(listing.price_ngn) : null,
         formatted_address: formatted,
+        seller: row.seller_details || row.seller_name || null,
     };
 
-    const needsHuman = !locationOk || Boolean(cityBlock) || photosJunk || checks.document_count > 0;
-    const summary = [identity.claimed, locationText].filter(Boolean).slice(0, 2).join(' ');
+    // Legacy shape so older report readers and the WhatsApp text keep working.
+    const findings = answers.map((a) =>
+        finding(a.key, legacyLabel(a.key), legacyStatus(a.status), a.finding)
+    );
+
+    const priceLine = priceSentence(checks.price);
+    const gaps = [
+        'Title and Certificate of Occupancy are not part of this remote check. Instruct a lawyer before you pay.',
+    ];
+
+    const needsHuman =
+        !locationOk || Boolean(cityBlock) || photosJunk || Boolean(vacantVsHouse) || dupPins.count > 0;
 
     const report = {
+        job_id: row.public_id,
         verdict,
         headline: verdict,
+        recommendation,
+        issued_at: new Date().toISOString(),
+        turnaround: 'Automated checks run immediately. Anything needing a person is back within 48 hours.',
         identity,
+        summary: headlineItems.map((t) => sanitizeCustomerText(t)).join(' '),
+        answers,
+        sections: sections.map((s) => ({ ...s, text: sanitizeCustomerText(s.text) })),
         findings,
         evidence,
+        checklist,
+        limits,
+        legal_next: legalItems,
+        price_note: priceLine,
+        duplicate_pin_note:
+            dupPins.status === 'complete' && dupPins.count > 0
+                ? `We have already run a check on ${dupPins.count} other job${dupPins.count === 1 ? '' : 's'} at this same spot. That is not evidence of a double sale, but it is a reason to have your lawyer search the title carefully.`
+                : null,
+        requests,
         gaps,
-        summary,
         disclaimer:
-            'Remote ground-truth check from the listing, maps, and public imagery. Not a land-registry search and not a legal title authentication.',
+            'Independent, evidence-based property check from maps, satellite and street imagery, public listing data, and anything you uploaded. Not a land-registry search, not a legal opinion, and not title insurance.',
         payment: paymentBlock(row),
         map_image_url: checks.map_image_url || null,
         photo_urls: photoUrls.slice(0, 4),
@@ -1167,6 +1882,422 @@ async function runChecks(row) {
     return { checks, report, needsHuman, lat, lng };
 }
 
+function naira(n) {
+    if (n == null || !Number.isFinite(Number(n))) return null;
+    const v = Number(n);
+    if (v >= 1e9) return `₦${(v / 1e9).toFixed(v >= 1e10 ? 0 : 1)}bn`;
+    if (v >= 1e6) return `₦${(v / 1e6).toFixed(v >= 1e8 ? 0 : 1)}m`;
+    if (v >= 1e3) return `₦${Math.round(v / 1e3)}k`;
+    return `₦${v.toLocaleString('en-NG')}`;
+}
+
+/**
+ * "Am I being overcharged because I live abroad?"
+ *
+ * Our own verified inventory first, live public asking prices only to widen a thin
+ * set. Sample size and date are always stated. A price far under the band is a
+ * red flag, not a bargain.
+ */
+function buildPriceSection({ asking, internal, publicComps, area }) {
+    const op = (internal && internal.status === 'complete' && internal.opinion) || null;
+    const internalN = op && Number(op.sample_size) ? Number(op.sample_size) : 0;
+    const publicN = publicComps && publicComps.status === 'complete' ? Number(publicComps.count) || 0 : 0;
+
+    let low = null;
+    let high = null;
+    let mid = null;
+    let basis = null;
+    let sampleN = 0;
+    const sources = [];
+
+    if (op && op.suggested_median_ngn != null && internalN >= 3) {
+        low = op.suggested_low_ngn;
+        high = op.suggested_high_ngn;
+        mid = op.suggested_median_ngn;
+        sampleN = internalN;
+        basis = 'our own verified listings in this city';
+    } else if (publicN >= 3) {
+        low = publicComps.low_ngn;
+        high = publicComps.high_ngn;
+        mid = publicComps.median_ngn;
+        sampleN = publicN;
+        basis = 'current public adverts for similar properties';
+        for (const s of publicComps.samples || []) sources.push({ title: s.title, url: s.url, source: s.source, date: s.date });
+    } else if (op && op.suggested_median_ngn != null) {
+        low = op.suggested_low_ngn;
+        high = op.suggested_high_ngn;
+        mid = op.suggested_median_ngn;
+        sampleN = internalN + publicN;
+        basis = 'a thin set of comparable listings';
+    } else if (publicN > 0) {
+        low = publicComps.low_ngn;
+            high = publicComps.high_ngn;
+        mid = publicComps.median_ngn;
+        sampleN = publicN;
+        basis = 'a thin set of public adverts';
+        for (const s of publicComps.samples || []) sources.push({ title: s.title, url: s.url, source: s.source, date: s.date });
+    }
+
+    if (!asking && !mid) {
+        return {
+            key: 'price',
+            label: 'Price against the area',
+            status: 'Could not verify',
+            text: 'The advert did not publish a price we could read, and we did not find enough comparable listings to build a band.',
+            sources: [],
+        };
+    }
+
+    const thin = sampleN > 0 && sampleN < 5;
+    const band = low != null && high != null ? `${naira(low)} – ${naira(high)}` : mid != null ? `around ${naira(mid)}` : null;
+    const bits = [];
+    let status = 'Evidence found';
+    let verdict = null;
+
+    if (asking) bits.push(`The advert asks ${naira(asking)}.`);
+    if (band) {
+        bits.push(
+            `Comparable ${area ? `${area} ` : ''}properties sit at ${band}${sampleN ? ` across ${sampleN} comparable${sampleN === 1 ? '' : 's'}` : ''}, based on ${basis}.`
+        );
+    }
+
+    if (asking && mid) {
+        const ratio = Number(asking) / Number(mid);
+        if (ratio >= 1.35) {
+            verdict = 'Above range';
+            status = 'Evidence found';
+            bits.push(`That puts the asking price roughly ${Math.round((ratio - 1) * 100)}% above the middle of the band. Ask what justifies the premium before you negotiate.`);
+        } else if (ratio <= 0.6) {
+            verdict = 'Below range — treat with caution';
+            status = 'Evidence found';
+            bits.push(
+                `That puts the asking price roughly ${Math.round((1 - ratio) * 100)}% below the middle of the band. A price this far under the market is a common feature of advance-fee and impersonation scams. Confirm ownership before you send anything.`
+            );
+        } else {
+            verdict = 'Within range';
+            status = thin ? 'Evidence found' : 'Verified';
+            bits.push('That is within the normal spread for this area.');
+        }
+    }
+
+    if (thin) {
+        bits.push(`Thin sample — ${sampleN} comparable${sampleN === 1 ? '' : 's'} is not enough for a confident figure. Treat this as a direction, not a number.`);
+    }
+    bits.push('This is a market signal from listing prices, not a valuation. A formal valuation must be signed by a registered estate surveyor and valuer.');
+
+    return {
+        key: 'price',
+        label: 'Price against the area',
+        status,
+        verdict,
+        text: bits.join(' '),
+        sources: sources.slice(0, 3),
+    };
+}
+
+/**
+ * Flooding, erosion and demolition exposure.
+ *
+ * Terrain values are proxies from open elevation and surface-water data. There is
+ * no Nigerian flood-zone API, so we never state a zone determination.
+ */
+function buildEnvironmentSection({ terrain, areaRisk, isLandClaim }) {
+    const bits = [];
+    const sources = [];
+    let status = 'Could not verify';
+    let concern = false;
+
+    if (terrain && terrain.ok) {
+        const relief = terrain.height_above_local_low_m;
+        const waterNear = terrain.water_occurrence_pct_within_1km;
+        const waterAt = terrain.water_occurrence_pct_at_plot;
+        const slope = terrain.slope_deg;
+        status = 'Verified';
+
+        if (relief != null) {
+            if (relief <= 2) {
+                concern = true;
+                bits.push(`The plot sits about ${relief}m above the lowest ground within 1km, which is low-lying for this catchment — the kind of ground that takes standing water in heavy rain.`);
+            } else if (relief <= 6) {
+                bits.push(`The plot sits about ${relief}m above the lowest ground within 1km — modest relief, so drainage on the plot itself matters.`);
+            } else {
+                bits.push(`The plot sits about ${relief}m above the lowest ground within 1km, which is comfortably elevated for this catchment.`);
+            }
+        }
+        if (waterAt != null && waterAt >= 5) {
+            concern = true;
+            bits.push('Open water has been observed on this plot itself in the long-term satellite record.');
+        } else if (waterNear != null && waterNear >= 20) {
+            concern = true;
+            bits.push('A watercourse or seasonal channel has been observed within 1km. Building on or near a drainage channel is the single most common trigger for demolition notices in Abuja.');
+        } else if (waterNear != null && waterNear > 0) {
+            bits.push('A seasonal water channel has been observed within 1km of the pin.');
+        }
+        if (slope != null && slope >= 12 && isLandClaim) {
+            bits.push(`The ground slopes at about ${slope}°, which adds retaining and erosion cost on a plot like this.`);
+        }
+    } else {
+        bits.push('Terrain and surface-water analysis did not complete for this pin.');
+    }
+
+    if (areaRisk && areaRisk.status === 'complete') {
+        const f = areaRisk.flood || {};
+        const d = areaRisk.demolition || {};
+        if (f.count > 0) {
+            concern = true;
+            status = 'Evidence found';
+            bits.push(`Flooding has been reported in this area by the Nigerian press.`);
+            sources.push(...(f.sources || []));
+        }
+        if (d.count > 0) {
+            concern = true;
+            status = 'Evidence found';
+            bits.push('Demolition or building-approval enforcement has been reported in this area.');
+            sources.push(...(d.sources || []));
+        }
+        if (!f.count && !d.count) {
+            bits.push('We found no press reporting of flooding, erosion, or demolition for this area. That is not proof none has occurred — only that nothing was reported in the sources we searched.');
+        }
+    }
+
+    if (concern) {
+        bits.push('Ask the seller for the building-approval and drainage setback position in writing.');
+    }
+
+    return {
+        key: 'environment',
+        label: 'Flood and demolition exposure',
+        status: concern ? 'Evidence found' : status,
+        text: bits.join(' '),
+        sources: dedupeSources(sources).slice(0, 4),
+    };
+}
+
+/** Roads, amenities and utility context that we can actually observe or attribute. */
+function buildInfrastructureSection({ places, street, terrain, disco }) {
+    const bits = [];
+    let status = 'Could not verify';
+
+    const am = (places && places.amenities) || {};
+    const labels = {
+        school: 'school',
+        hospital: 'hospital or clinic',
+        market: 'market or supermarket',
+        worship: 'mosque or church',
+        police: 'police station',
+        transport: 'transport stop',
+        fuel: 'filling station',
+        bank: 'bank or ATM',
+    };
+    const found = Object.entries(am)
+        .filter(([k]) => labels[k])
+        .sort((a, b) => a[1].distance_m - b[1].distance_m)
+        .map(([k, v]) => `${labels[k]} ${formatDistance(v.distance_m)}`);
+
+    if (found.length) {
+        status = 'Verified';
+        bits.push(`Nearest services: ${found.slice(0, 6).join(', ')}.`);
+    } else if (places && places.status === 'complete') {
+        status = 'Evidence found';
+        bits.push('No schools, clinics, markets, or filling stations are mapped within reach of this pin. That is normal for a new layout and a real cost if you intend to live there now.');
+    }
+
+    if (street && street.status === 'ok' && street.distance_m != null) {
+        bits.push(
+            street.distance_m <= 60
+                ? 'A public road runs at the pin, and the street imagery below shows its surface.'
+                : `The nearest road we could photograph is about ${street.distance_m}m from the pin, so the final access to the plot is unconfirmed.`
+        );
+    } else if (street && street.status === 'no_coverage') {
+        bits.push('No street imagery exists here, which usually means an unpaved or very new road.');
+    }
+
+    if (disco) {
+        bits.push(`Electricity in this area is distributed by ${disco}. We have no metering or billing access, so treat this as the responsible network, not a statement about supply hours.`);
+    }
+
+    if (terrain && terrain.ok && terrain.night_radiance != null) {
+        const lit = terrain.night_radiance;
+        bits.push(
+            lit >= 2
+                ? 'Night-time satellite light readings for this area are consistent with an occupied, electrified neighbourhood. This is a proxy, not a supply measurement.'
+                : lit >= 0.5
+                  ? 'Night-time satellite light readings are low to moderate, consistent with a partly built or lightly occupied area. This is a proxy, not a supply measurement.'
+                  : 'Night-time satellite light readings are very low, which is what an unoccupied or unelectrified area looks like from orbit. This is a proxy, not a supply measurement.'
+        );
+        if (lit < 0.5) status = 'Evidence found';
+    }
+
+    if (!bits.length) bits.push('Infrastructure context did not load for this pin.');
+
+    return {
+        key: 'infrastructure',
+        label: 'Infrastructure and services',
+        status,
+        text: bits.join(' '),
+        sources: [],
+    };
+}
+
+/** Seller reputation, network membership, and duplicate-advert signals. */
+function buildSecuritySection({ sellerRisk, agency, dupListing, dupPins, row }) {
+    const bits = [];
+    const sources = [];
+    let status = 'Verified';
+    let concern = false;
+
+    if (sellerRisk && sellerRisk.status === 'complete') {
+        const s = sellerRisk.seller || {};
+        const e = sellerRisk.estate || {};
+        if (s.count > 0) {
+            concern = true;
+            bits.push('Press or public records mention the name you gave in connection with a property complaint, dispute, or investigation. Read the sources yourself before drawing a conclusion — names repeat in Nigeria.');
+            sources.push(...(s.sources || []));
+        } else if (sellerRisk.seller_subject) {
+            bits.push(`We searched public reporting for "${sellerRisk.seller_subject}" and found no fraud complaint, court case, or enforcement mention. A clear search is not a character reference.`);
+        }
+        if (e.count > 0) {
+            concern = true;
+            bits.push('There is public reporting about this estate or developer worth reading before you commit.');
+            sources.push(...(e.sources || []));
+        }
+    } else if (!row.seller_details && !row.seller_name) {
+        bits.push('You did not tell us who is selling, so no reputation search was possible. Send the name and phone number and we will run it.');
+        status = 'Could not verify';
+    }
+
+    if (agency && agency.status === 'complete') {
+        bits.push(
+            agency.in_network
+                ? `The agency name matches ${agency.matches.map((m) => m.name).join(', ')} in our verified network.`
+                : 'This agent or agency is not in our verified network. That is common and is not a red flag on its own — most Nigerian agents are not registered with us.'
+        );
+    }
+
+    if (dupListing && dupListing.status === 'complete' && dupListing.count > 0) {
+        concern = true;
+        bits.push(
+            `The same property appears to be advertised in ${dupListing.count} other place${dupListing.count === 1 ? '' : 's'}. Multiple adverts are normal when agents share stock, but compare the prices and the named contact — a different price or a different "owner" is worth an explanation.`
+        );
+        sources.push(...(dupListing.listings || []));
+    }
+
+    if (dupPins && dupPins.status === 'complete' && dupPins.count > 0) {
+        concern = true;
+        bits.push(
+            `We have already run a separate check on this same spot for another buyer. That is not evidence of a double sale, and we will not tell you who. It is a reason to have your lawyer search the title carefully.`
+        );
+    }
+
+    if (!bits.length) bits.push('No seller or duplicate-advert signals were available for this job.');
+
+    return {
+        key: 'security',
+        label: 'Seller and fraud signals',
+        status: concern ? 'Evidence found' : status,
+        text: bits.join(' '),
+        sources: dedupeSources(sources).slice(0, 4),
+    };
+}
+
+function dedupeSources(list) {
+    const seen = new Set();
+    const out = [];
+    for (const s of list || []) {
+        if (!s || !s.url || seen.has(s.url)) continue;
+        seen.add(s.url);
+        out.push(s);
+    }
+    return out;
+}
+
+function formatDistance(m) {
+    if (m == null) return '';
+    return m >= 1000 ? `${(m / 1000).toFixed(1)}km away` : `${m}m away`;
+}
+
+function legacyLabel(key) {
+    return (
+        {
+            exists: 'Location',
+            matches: 'Photos',
+            development: 'Satellite',
+            surroundings: 'Surroundings',
+            legal: 'Gaps',
+        }[key] || key
+    );
+}
+
+function legacyStatus(status) {
+    if (status === 'Verified') return 'ok';
+    if (status === 'Evidence found') return 'caution';
+    if (status === 'Requires legal/title confirmation') return 'gap';
+    return 'not_run';
+}
+
+function streetViewTextFor(street) {
+    const { streetViewText } = require('./streetView');
+    return streetViewText(street);
+}
+
+/** Before/after chip captions from the Earth Engine window, when it reports one. */
+function labelForChip(analysis, key) {
+    const win = analysis && (analysis.windows || analysis.window_labels);
+    const explicit = win && win[key];
+    if (explicit) return String(explicit);
+    const year = analysis && (key === 't0' ? analysis.t0_year || analysis.baseline_year : analysis.t1_year);
+    if (year) return key === 't0' ? `Earlier — ${year}` : `Recent — ${year}`;
+    return key === 't0' ? 'Earlier satellite pass' : 'Most recent satellite pass';
+}
+
+function satelliteText(satellite, isLand) {
+    const a = satellite && satellite.analysis;
+    if (!a) return 'Satellite change analysis did not complete.';
+    if (a.structure_present === true) {
+        return a.change_detected
+            ? 'A structure is visible at this pin, and the site has become more built up since the earlier pass.'
+            : 'A structure is visible at this pin in the most recent satellite pass.';
+    }
+    if (a.structure_present === false) {
+        return isLand
+            ? 'The pin looks like open or lightly built land, consistent with a land listing.'
+            : 'Little built signal at this pin — worth confirming what is actually standing there.';
+    }
+    return 'Satellite scenes were read at this pin but the built signal is not clear enough to call.';
+}
+
+function sectionState(sections, key) {
+    const s = (sections || []).find((x) => x.key === key);
+    if (!s) return 'not_run';
+    if (s.status === 'Verified') return 'pass';
+    if (s.status === 'Could not verify') return 'not_run';
+    return 'attention';
+}
+
+function firstSentence(text) {
+    const m = String(text || '').match(/^[^.]+\./);
+    return m ? m[0] : String(text || '').slice(0, 160);
+}
+
+/** Only speak about price when there are enough comparables to mean anything. */
+function priceSentence(price) {
+    if (!price || price.status !== 'complete') return null;
+    const op = price.opinion || {};
+    if (op.suggested_median_ngn == null || !op.suggested_range_label) return null;
+    const bits = [`Similar properties in this area sit around ${op.suggested_range_label}.`];
+    if (op.asking_price_ngn && op.vs_asking_gap_pct != null) {
+        const pct = Math.round(Math.abs(Number(op.vs_asking_gap_pct)));
+        if (pct >= 25) {
+            bits.push(
+                Number(op.vs_asking_gap_pct) > 0
+                    ? `The asking price is about ${pct}% above that range — ask why.`
+                    : `The asking price is about ${pct}% below that range, which can be a sign of a rushed or distressed sale.`
+            );
+        }
+    }
+    bits.push('This is a comparables signal from our own inventory, not a valuation certificate.');
+    return bits.join(' ');
+}
 async function persistReport(row, { checks, report, needsHuman }) {
     const reportText = buildReportText(row, report);
     const nextStatus = needsHuman ? 'needs_human' : 'report_ready';

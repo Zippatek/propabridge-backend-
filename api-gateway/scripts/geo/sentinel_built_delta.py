@@ -52,6 +52,89 @@ def _init_ee(project: str):
                 pass
 
 
+def terrain_context(lat: float, lng: float) -> dict:
+    """
+    Terrain, surface-water and night-light context at the pin.
+
+    All of these are proxies, not authoritative determinations. There is no
+    Nigerian flood-zone API; local relief and observed surface water are the
+    honest signals available from the Earth Engine catalog.
+
+    Batched into two reduceRegion round-trips so the caller's timeout still holds.
+    """
+    import ee
+
+    point = ee.Geometry.Point([lng, lat])
+    plot = point.buffer(120)
+    catchment = point.buffer(1000)
+    out: dict = {}
+
+    try:
+        dem = ee.Image("USGS/SRTMGL1_003").select("elevation")
+        slope = ee.Terrain.slope(dem).rename("slope")
+        # Percent of observations where water was seen, 1984-present, 30 m.
+        water = (
+            ee.Image("JRC/GSW1_4/GlobalSurfaceWater")
+            .select("occurrence")
+            .unmask(0)
+            .rename("water_occurrence")
+        )
+        # Recent 12 monthly composites — a proxy for "is this area actually lit".
+        nightlight = (
+            ee.ImageCollection("NOAA/VIIRS/DNB/MONTHLY_V1/VCMSLCFG")
+            .select("avg_rad")
+            .sort("system:time_start", False)
+            .limit(12)
+            .mean()
+            .rename("night_radiance")
+        )
+
+        stack = dem.rename("elevation").addBands([slope, water, nightlight])
+        at_plot = stack.reduceRegion(ee.Reducer.mean(), plot, 30).getInfo() or {}
+        # Max water occurrence near the plot catches a seasonal channel the mean hides.
+        near = (
+            water.addBands(slope.rename("slope_max"))
+            .reduceRegion(ee.Reducer.max(), catchment, 30)
+            .getInfo()
+            or {}
+        )
+        low = dem.reduceRegion(ee.Reducer.min(), catchment, 30).getInfo() or {}
+
+        elev = at_plot.get("elevation")
+        floor = low.get("elevation")
+        out["elevation_m"] = round(elev, 1) if isinstance(elev, (int, float)) else None
+        out["slope_deg"] = (
+            round(at_plot["slope"], 2) if isinstance(at_plot.get("slope"), (int, float)) else None
+        )
+        out["water_occurrence_pct_at_plot"] = (
+            round(at_plot["water_occurrence"], 2)
+            if isinstance(at_plot.get("water_occurrence"), (int, float))
+            else None
+        )
+        out["water_occurrence_pct_within_1km"] = (
+            round(near["occurrence"], 2) if isinstance(near.get("occurrence"), (int, float)) else None
+        )
+        out["night_radiance"] = (
+            round(at_plot["night_radiance"], 3)
+            if isinstance(at_plot.get("night_radiance"), (int, float))
+            else None
+        )
+
+        # Height above the lowest ground within 1 km. Small values on flat, wet
+        # ground are where Abuja's seasonal flooding actually happens.
+        if isinstance(elev, (int, float)) and isinstance(floor, (int, float)):
+            out["height_above_local_low_m"] = round(elev - floor, 1)
+        else:
+            out["height_above_local_low_m"] = None
+
+        out["ok"] = True
+        out["source"] = "srtm-dem + jrc-global-surface-water + viirs-dnb"
+    except Exception as e:  # dataset rename / quota — never kill the main result
+        out = {"ok": False, "error": str(e)[:200]}
+
+    return out
+
+
 def compute(lat: float, lng: float, listing_id: str | None = None) -> dict:
     import ee
 
@@ -91,6 +174,8 @@ def compute(lat: float, lng: float, listing_id: str | None = None) -> dict:
             "error": "insufficient_cloud_free_scenes",
             "finding_code": "geo.temporal_structure",
             "note": "Cloud cover or missing scenes — do not invent a temporal pass.",
+            # Terrain does not depend on cloud-free optical scenes, so it still ships.
+            "terrain": terrain_context(lat, lng),
         }
 
     def ndbi(img):
@@ -147,6 +232,7 @@ def compute(lat: float, lng: float, listing_id: str | None = None) -> dict:
         "scenes_t0": n0_count,
         "scenes_t1": n1_count,
         "thumb_urls": thumbs,
+        "terrain": terrain_context(lat, lng),
         "finding_code": "geo.temporal_structure",
         "source": "sentinel-2-ndbi-delta",
         "note": (

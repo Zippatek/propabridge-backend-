@@ -52,13 +52,17 @@ jobs:
           TASK_DEF_ARN=$(aws ecs describe-services --cluster propabridge-prod --services propabridge-api-gateway --region ${{ env.AWS_REGION }} --query 'services[0].taskDefinition' --output text)
           aws ecs describe-task-definition --task-definition "$TASK_DEF_ARN" --region ${{ env.AWS_REGION }} > current_task_def.json
           BEDROCK_ARN=$(aws secretsmanager describe-secret --secret-id propabridge/prod/bedrock --region ${{ env.AWS_REGION }} --query ARN --output text)
-          jq --arg IMAGE "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" --arg BEDROCK "$BEDROCK_ARN:AWS_BEARER_TOKEN_BEDROCK::" '
+          APP_ARN=$(aws secretsmanager describe-secret --secret-id propabridge/prod/app --region ${{ env.AWS_REGION }} --query ARN --output text)
+          jq --arg IMAGE "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" \
+             --arg BEDROCK "$BEDROCK_ARN:AWS_BEARER_TOKEN_BEDROCK::" \
+             --arg SERPER "$APP_ARN:SERPER_API_KEY::" '
             .taskDefinition
             | .containerDefinitions[0].image = $IMAGE
             | .containerDefinitions[0].secrets = (
                 (.containerDefinitions[0].secrets // [])
-                | map(select(.name != "AWS_BEARER_TOKEN_BEDROCK"))
-                + [{"name": "AWS_BEARER_TOKEN_BEDROCK", "valueFrom": $BEDROCK}]
+                | map(select(.name != "AWS_BEARER_TOKEN_BEDROCK" and .name != "SERPER_API_KEY"))
+                + [{"name": "AWS_BEARER_TOKEN_BEDROCK", "valueFrom": $BEDROCK},
+                   {"name": "SERPER_API_KEY", "valueFrom": $SERPER}]
               )
             | del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)
           ' current_task_def.json > new_task_def.json
