@@ -30,6 +30,61 @@ function parseOptionalInt(v) {
     return Number.isFinite(n) ? n : null;
 }
 
+/** Slim list payload for marketplace cards — omit markdown, intel, and extra gallery. */
+function toMarketplaceCard(listing) {
+    const images = Array.isArray(listing.images) ? listing.images.slice(0, 2) : [];
+    const details = listing.details && typeof listing.details === 'object' && !Array.isArray(listing.details)
+        ? listing.details
+        : {};
+    return {
+        id: listing.id,
+        property_id: listing.property_id,
+        slug: listing.slug,
+        title: listing.title,
+        price: listing.price,
+        listing_type: listing.listing_type,
+        transaction_type: listing.transaction_type,
+        status: listing.status,
+        property_type: listing.property_type,
+        type: listing.type,
+        category: listing.category,
+        bedrooms: listing.bedrooms,
+        bathrooms: listing.bathrooms,
+        size_sqm: listing.size_sqm,
+        built_up_area_sqm: listing.built_up_area_sqm,
+        city: listing.city,
+        neighborhood: listing.neighborhood,
+        neighbourhood: listing.neighbourhood,
+        address: listing.address,
+        location: listing.location,
+        cover_image_url: listing.cover_image_url || images[0] || null,
+        images,
+        verified: listing.verified,
+        verification_status: listing.verification_status,
+        trust_score: listing.trust_score,
+        trust_score_band: listing.trust_score_band,
+        vos_tier: listing.vos_tier,
+        vos_badge: listing.vos_badge,
+        certificate_id: listing.certificate_id,
+        certificate_url: listing.certificate_url,
+        featured: listing.featured,
+        latitude: listing.latitude,
+        longitude: listing.longitude,
+        is_land: listing.is_land,
+        construction_status: listing.construction_status,
+        details: {
+            price_label: details.price_label,
+            pricing_unit: details.pricing_unit,
+            area_label: details.area_label,
+        },
+        price_label: listing.price_label || listing.priceLabel || details.price_label,
+        priceLabel: listing.priceLabel || listing.price_label || details.price_label,
+        areaLabel: listing.areaLabel || details.area_label,
+        created_at: listing.created_at,
+        updated_at: listing.updated_at,
+    };
+}
+
 function parseOptionalDate(v) {
     if (v === undefined || v === null || v === '') return null;
     const s = String(v).trim();
@@ -190,8 +245,11 @@ router.get('/', async (req, res) => {
         } catch (err) {
             console.error('[CDN Enforcement] Leak detected in /listings:', err.message);
         }
+
+        const view = String(req.query.view || '').toLowerCase();
+        const payload = view === 'card' ? listings.map(toMarketplaceCard) : listings;
         
-        res.json({ success: true, count: listings.length, data: listings });
+        res.json({ success: true, count: payload.length, data: payload });
     } catch (err) {
         console.error('GET /listings error:', err.message);
         res.status(500).json({ error: err.message });
