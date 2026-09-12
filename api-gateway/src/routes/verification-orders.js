@@ -67,6 +67,9 @@ publicRouter.post('/', async (req, res) => {
             report_text: includeReport ? row.report_text : null,
         });
     } catch (err) {
+        if (err && err.status === 404) {
+            return res.status(404).json({ error: 'Job not found' });
+        }
         console.error('[verification-orders] POST failed:', err.message);
         res.status(500).json({ error: 'Could not start verification job' });
     }

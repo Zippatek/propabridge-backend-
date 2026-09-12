@@ -400,11 +400,31 @@ function mergeJsonArray(existing, incoming) {
     return out;
 }
 
+function incomingEvidence(body = {}) {
+    const media = Array.isArray(body.media_urls) && body.media_urls.length > 0;
+    const docs = Array.isArray(body.document_urls) && body.document_urls.length > 0;
+    return Boolean(media || docs);
+}
+
+function shouldUpdateExistingOrder(existing, body = {}) {
+    if (!existing) return false;
+    if (['intake', 'quoted'].includes(existing.status)) return true;
+    if (body.public_id) return true;
+    return incomingEvidence(body);
+}
+
 async function createOrUpdateIntake(body = {}) {
     const source = ['whatsapp', 'web', 'dashboard'].includes(body.source) ? body.source : 'web';
     const phone = normalizePhone(body.contact_phone || body.whatsapp_from || body.phone);
     let existing = null;
-    if (body.public_id) existing = await getByPublicId(body.public_id);
+    if (body.public_id) {
+        existing = await getByPublicId(body.public_id);
+        if (!existing) {
+            const err = new Error('verification_order_not_found');
+            err.status = 404;
+            throw err;
+        }
+    }
     if (!existing && phone && body.resume !== false) existing = await findActiveByPhone(phone);
 
     const patch = {
@@ -454,7 +474,9 @@ async function createOrUpdateIntake(body = {}) {
     if (patch.buyer_type) slots.buyer_type = true;
 
     let row;
-    if (existing && ['intake', 'quoted'].includes(existing.status)) {
+    const priorMedia = Array.isArray(existing?.media_urls) ? existing.media_urls.length : 0;
+    const priorDocs = Array.isArray(existing?.document_urls) ? existing.document_urls.length : 0;
+    if (shouldUpdateExistingOrder(existing, body)) {
         const { rows } = await pool.query(
             `UPDATE verification_orders SET
                 contact_name = COALESCE($2, contact_name),
@@ -543,7 +565,16 @@ async function createOrUpdateIntake(body = {}) {
     }
 
     const missing = missingSlots(row);
-    if (missing.length === 0 && (row.status === 'intake' || row.status === 'quoted')) {
+    const newMediaArrived =
+        existing &&
+        (patch.media_urls.length > priorMedia || patch.document_urls.length > priorDocs);
+    if (newMediaArrived && existing && !['intake', 'quoted'].includes(existing.status)) {
+        setImmediate(() => {
+            runChecksAndMaybeReport(row).catch((err) =>
+                console.warn('[verification-orders] attach-media checks failed:', err.message)
+            );
+        });
+    } else if (missing.length === 0 && (row.status === 'intake' || row.status === 'quoted')) {
         row = await applyQuote(row);
         if (row.quote_type === 'standard' && row.amount) {
             row = await initializePayment(row).catch((err) => {
@@ -2808,6 +2839,7 @@ module.exports = {
     EVIDENCE_STATUSES,
     STATUSES,
     createOrUpdateIntake,
+    shouldUpdateExistingOrder,
     applyQuote,
     initializePayment,
     markPaid,
