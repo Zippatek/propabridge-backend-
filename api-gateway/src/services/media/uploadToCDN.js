@@ -56,13 +56,7 @@ async function uploadToCDN(buffer, contentType = 'image/jpeg', objectPrefix = 'p
     
     await s3Client.send(command);
 
-    const mode = (process.env.MEDIA_PUBLIC_MODE || 's3').toLowerCase();
-    
-    if (mode === 'cdn') {
-        return cdnPublicUrl(fileName);
-    } else {
-        return s3PublicUrl(fileName);
-    }
+    return cdnPublicUrl(fileName) || s3PublicUrl(fileName);
 }
 
 module.exports = {

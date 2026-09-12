@@ -1534,13 +1534,17 @@ async function analyzeSatelliteVision(client, verificationId) {
     const streetViewMetaUrl = `https://maps.googleapis.com/maps/api/streetview/metadata?location=${lat},${lng}&key=${googleKey}`;
 
     const getBuf = (url) => new Promise((resolve) => {
-        https.get(url, (r) => { 
+        const req = https.get(url, (r) => { 
             if (r.statusCode !== 200) { r.resume(); return resolve(null); }
             const c = []; r.on('data', d => c.push(d)); r.on('end', () => resolve(Buffer.concat(c))); r.on('error', () => resolve(null)); 
-        }).on('error', () => resolve(null));
+        });
+        req.on('error', () => resolve(null));
+        req.setTimeout(12000, () => { try { req.destroy(); } catch { /* ignore */ } resolve(null); });
     });
     const getJson = (url) => new Promise((resolve) => {
-        https.get(url, (r) => { const c = []; r.on('data', d => c.push(d)); r.on('end', () => { try { resolve(JSON.parse(Buffer.concat(c).toString('utf8'))); } catch { resolve(null); } }); r.on('error', () => resolve(null)); }).on('error', () => resolve(null));
+        const req = https.get(url, (r) => { const c = []; r.on('data', d => c.push(d)); r.on('end', () => { try { resolve(JSON.parse(Buffer.concat(c).toString('utf8'))); } catch { resolve(null); } }); r.on('error', () => resolve(null)); });
+        req.on('error', () => resolve(null));
+        req.setTimeout(12000, () => { try { req.destroy(); } catch { /* ignore */ } resolve(null); });
     });
 
     const [satBuf, svBuf, svMeta] = await Promise.all([getBuf(staticUrl), getBuf(streetViewUrl), getJson(streetViewMetaUrl)]);
@@ -1851,6 +1855,26 @@ async function attachSentinelChips(raw, listingId) {
     }
 }
 
+function humanizeGeoCheckNote(note) {
+    const s = String(note || '');
+    if (/invalid_grant|account not found/i.test(s)) {
+        return 'Earth Engine credentials are invalid. Recheck saved Maps and footprint results only.';
+    }
+    if (/429|RESOURCE_EXHAUSTED|prepayment|credits|AI Studio/i.test(s)) {
+        return 'AI Vision is temporarily unavailable. Recheck saved Earth Engine and footprint results.';
+    }
+    if (/GOOGLE_MAPS|satellite image fetch failed|Static Maps/i.test(s)) {
+        return 'Google Maps imagery failed. Recheck saved other checks — try again.';
+    }
+    if (/timed out|timeout/i.test(s)) {
+        return s.slice(0, 280);
+    }
+    if (/no_python|EARTHENGINE|credentials not mounted/i.test(s)) {
+        return 'Earth Engine is not available on this server. Recheck saved Maps and footprint results only.';
+    }
+    return s.slice(0, 280);
+}
+
 function spawnSentinelPython(lat, lng, listingId, timeoutMs) {
     return new Promise((resolve) => {
         const pyCandidates = [
@@ -1947,7 +1971,7 @@ function spawnSentinelPython(lat, lng, listingId, timeoutMs) {
  * Run Sentinel bare-vs-built when needed; persist JSON cache + geo.temporal_* findings.
  * Idempotent 30-day cache unless force=true.
  */
-async function runSentinelTemporalCheck(client, verificationId, { force = false } = {}) {
+async function runSentinelTemporalCheck(client, verificationId, { force = false, timeoutMs } = {}) {
     const { rows } = await client.query(
         `SELECT lv.id, lv.listing_id, lv.property_type, lv.construction_status,
                 lv.satellite_vision_result, lv.sentinel_temporal_result, lv.sentinel_temporal_at,
@@ -2058,7 +2082,7 @@ async function runSentinelTemporalCheck(client, verificationId, { force = false 
         };
     }
 
-    const rawSpawn = await spawnSentinelPython(lat, lng, row.listing_id);
+    const rawSpawn = await spawnSentinelPython(lat, lng, row.listing_id, timeoutMs);
     const raw = await attachSentinelChips(rawSpawn, row.listing_id);
     if (!raw || raw.ok === false) {
         const analysis = {
@@ -2082,7 +2106,7 @@ async function runSentinelTemporalCheck(client, verificationId, { force = false 
         }
         return {
             status: raw?.error === 'insufficient_cloud_free_scenes' ? 'no_coverage' : 'error',
-            note: raw?.error || 'sentinel_failed',
+            note: humanizeGeoCheckNote(raw?.error || 'sentinel_failed'),
             analysis,
         };
     }
@@ -2589,6 +2613,7 @@ module.exports = {
     needsSentinelTemporal,
     persistSentinelChips,
     sanitizeVisionAnomalies,
+    humanizeGeoCheckNote,
     VISION_OUTPUT_DISCIPLINE,
     ensureVerificationRow,
     computeTrustScore,

@@ -1212,13 +1212,76 @@ router.post('/verifications/:listingId/recheck', verifyAdminRole, async (req, re
     }
     client.release();
 
-    // ── Phase 2: satellite + Street View vision, no DB connection held ───────
-        let satelliteResult = null;
-        try {
-        satelliteResult = await verification.analyzeSatelliteVision(pool, verificationId);
-        } catch (e) {
-        console.warn('[recheck] Satellite vision analysis failed (non-fatal):', e.message);
-        satelliteResult = { status: 'error', note: e.message };
+    // ── Phase 2+4: Maps/Bedrock vision + Sentinel EE in parallel ─────────────
+    // Never wait on Gemini. Cap each upstream so Recheck cannot hang the ALB.
+    const withTimeout = (promise, ms, label) =>
+        Promise.race([
+            promise,
+            new Promise((resolve) =>
+                setTimeout(
+                    () => resolve({ status: 'error', note: `${label} timed out. Try Recheck again.` }),
+                    ms,
+                ),
+            ),
+        ]);
+
+    const [satelliteRaw, sentinelRaw] = await Promise.all([
+        withTimeout(
+            verification.analyzeSatelliteVision(pool, verificationId).catch((e) => ({
+                status: 'error',
+                note: e.message,
+            })),
+            25000,
+            'AI Vision (Maps + Bedrock)',
+        ),
+        withTimeout(
+            (async () => {
+                const sentClient = await pool.connect();
+                try {
+                    await sentClient.query('BEGIN');
+                    const result = await withSavepoint(sentClient, 'sp_recheck_sentinel', () =>
+                        verification.runSentinelTemporalCheck(sentClient, verificationId, {
+                            force: true,
+                            timeoutMs: 25000,
+                        }),
+                    );
+                    trust = await verification.computeTrustScore(sentClient, verificationId);
+                    await sentClient.query('COMMIT');
+                    return result;
+                } catch (e) {
+                    try { await sentClient.query('ROLLBACK'); } catch { /* ignore */ }
+                    console.warn('[recheck] Sentinel temporal failed (non-fatal):', e.message);
+                    return { status: 'error', note: e.message };
+                } finally {
+                    sentClient.release();
+                }
+            })(),
+            28000,
+            'Earth Engine',
+        ),
+    ]);
+
+    let satelliteResult = satelliteRaw;
+    let sentinelResult = sentinelRaw;
+    if (satelliteResult && satelliteResult.note) {
+        satelliteResult = {
+            ...satelliteResult,
+            note: verification.humanizeGeoCheckNote(satelliteResult.note),
+        };
+    }
+    if (sentinelResult && sentinelResult.note) {
+        sentinelResult = {
+            ...sentinelResult,
+            note: verification.humanizeGeoCheckNote(sentinelResult.note),
+        };
+    }
+    if (satelliteResult && satelliteResult.status !== 'complete' && satelliteResult.status !== 'error') {
+        if (satelliteResult.status === 'unavailable' || satelliteResult.status === 'no_geometry') {
+            satelliteResult = {
+                ...satelliteResult,
+                note: verification.humanizeGeoCheckNote(satelliteResult.note || satelliteResult.status),
+            };
+        }
     }
 
     // ── Phase 3: persist the vision result + recompute trust ─────────────────
@@ -1239,29 +1302,6 @@ router.post('/verifications/:listingId/recheck', verifyAdminRole, async (req, re
         } finally {
             writeClient.release();
         }
-    }
-
-    // ── Phase 4: Sentinel temporal (EE) — force refresh on Recheck ───────────
-    let sentinelResult = null;
-    try {
-        const sentClient = await pool.connect();
-        try {
-            await sentClient.query('BEGIN');
-            sentinelResult = await withSavepoint(sentClient, 'sp_recheck_sentinel', () =>
-                verification.runSentinelTemporalCheck(sentClient, verificationId, { force: true })
-            );
-            trust = await verification.computeTrustScore(sentClient, verificationId);
-            await sentClient.query('COMMIT');
-        } catch (e) {
-            try { await sentClient.query('ROLLBACK'); } catch { /* ignore */ }
-            console.warn('[recheck] Sentinel temporal failed (non-fatal):', e.message);
-            sentinelResult = { status: 'error', note: e.message };
-        } finally {
-            sentClient.release();
-        }
-    } catch (e) {
-        console.warn('[recheck] Sentinel temporal connect failed (non-fatal):', e.message);
-        sentinelResult = { status: 'error', note: e.message };
     }
 
     // Soft AI auto-notify lister when checks raise clear blocks (never blocks recheck).

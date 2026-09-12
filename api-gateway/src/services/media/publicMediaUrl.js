@@ -19,9 +19,15 @@ const MEDIA_PUBLIC_MODE = (process.env.MEDIA_PUBLIC_MODE || 's3').toLowerCase();
 const S3_PUBLIC_BASE = (process.env.S3_PUBLIC_BASE || `https://${process.env.S3_BUCKET || 'propabridge-listings-099623381267'}.s3.amazonaws.com`).replace(/\/+$/, '');
 const GCS_BUCKET = process.env.GCS_BUCKET || 'propabridge-listings-us';
 const GCS_PUBLIC_BASE = (process.env.GCS_PUBLIC_BASE || `https://storage.googleapis.com/${GCS_BUCKET}`).replace(/\/+$/, '');
+const LISTINGS_CLOUDFRONT_HOST = process.env.CLOUDFRONT_LISTINGS_HOST || 'd1gp8s6tkqu5j3.cloudfront.net';
+const LISTINGS_CLOUDFRONT_BASE = `https://${LISTINGS_CLOUDFRONT_HOST}`;
 
 function gcsPublicUrl(objectPath) {
-    return `${GCS_PUBLIC_BASE}/${String(objectPath).replace(/^\/+/, '')}`;
+    return cloudfrontPublicUrl(objectPath);
+}
+
+function cloudfrontPublicUrl(objectPath) {
+    return `${LISTINGS_CLOUDFRONT_BASE}/${String(objectPath).replace(/^\/+/, '')}`;
 }
 
 /** Legacy hosts that must never be returned to clients or next/image. */
@@ -126,11 +132,32 @@ function objectPathFromUrl(url) {
 
 
 function s3PublicUrl(objectPath) {
-    return `${S3_PUBLIC_BASE}/${String(objectPath).replace(/^\/+/, '')}`;
+    return listingsPublicUrl(objectPath);
 }
 
 function cdnPublicUrl(objectPath) {
-    return `https://${CDN_DOMAIN}/${String(objectPath).replace(/^\/+/, '')}`;
+    return listingsPublicUrl(objectPath);
+}
+
+/**
+ * Browser-loadable listings URL. Prefer live CloudFront. Never GCS
+ * (bucket deleted). Never unsigned S3 (403). cdn.propabridge.com is not wired.
+ */
+function listingsPublicUrl(objectPath) {
+    const p = String(objectPath).replace(/^\/+/, '');
+    if (!p) return null;
+    if (MEDIA_PUBLIC_MODE === 'cdn' && CDN_DOMAIN && !/^cdn\.propabridge\.com$/i.test(CDN_DOMAIN)) {
+        return `https://${CDN_DOMAIN.replace(/^https?:\/\//, '').replace(/\/+$/, '')}/${p}`;
+    }
+    try {
+        const host = new URL(S3_PUBLIC_BASE).hostname.toLowerCase();
+        if (host.endsWith('.cloudfront.net') || host === 'cdn.propabridge.com') {
+            return `${S3_PUBLIC_BASE.replace(/\/+$/, '')}/${p}`;
+        }
+    } catch {
+        /* ignore */
+    }
+    return cloudfrontPublicUrl(p);
 }
 
 /**
@@ -153,19 +180,17 @@ function toPublicMediaUrl(url) {
     }
 
     if (path) {
-        if (MEDIA_PUBLIC_MODE === 'cdn') {
-            return cdnPublicUrl(path);
-        } else {
-            return s3PublicUrl(path);
-        }
+        return listingsPublicUrl(path);
     }
 
-    // Already a public HTTPS URL we recognise — return as-is (CSP allows storage.googleapis.com).
+    // Already a public HTTPS URL we recognise. Never return deleted GCS.
     try {
         const u = new URL(trimmed);
         const host = u.hostname.toLowerCase();
+        if (host === 'storage.googleapis.com' || host.endsWith('.storage.googleapis.com')) {
+            return null;
+        }
         if (
-            host.endsWith('.storage.googleapis.com') ||
             host.endsWith('.s3.amazonaws.com') ||
             host === CDN_DOMAIN ||
             host.endsWith('.cloudfront.net') ||
@@ -232,7 +257,7 @@ function isCanonicalMediaUrl(url) {
     return (
         url.startsWith(`https://${CDN_DOMAIN}/`) ||
         url.startsWith(`${S3_PUBLIC_BASE}/`) ||
-        url.startsWith(`${GCS_PUBLIC_BASE}/`)
+        url.startsWith(`${LISTINGS_CLOUDFRONT_BASE}/`)
     );
 }
 
@@ -241,7 +266,11 @@ module.exports = {
     GCS_BUCKET,
     GCS_PUBLIC_BASE,
     S3_PUBLIC_BASE,
+    LISTINGS_CLOUDFRONT_HOST,
+    LISTINGS_CLOUDFRONT_BASE,
     MEDIA_PUBLIC_MODE,
+    cloudfrontPublicUrl,
+    listingsPublicUrl,
     BLOCKED_MEDIA_HOSTS,
     isBlockedMediaUrl,
     objectPathFromUrl,
