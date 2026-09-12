@@ -1791,15 +1791,15 @@ function safeSentinelListingKey(listingId) {
 
 /**
  * Download ephemeral Earth Engine thumbnails and persist to the listings bucket.
- * Paths: geo/sentinel/{listing_id}/t0.jpg|t1.jpg
+ * New chips are WebP under geo/sentinel/{listing_id}/{uuid}.webp (immutable CDN).
  */
 async function persistSentinelChips(listingId, thumbUrls) {
     const empty = { chip_urls: {}, chip_gs_uris: {}, chip_uploaded_at: null };
     if (!thumbUrls || (!thumbUrls.t0 && !thumbUrls.t1)) return empty;
 
-    const { putObject, listingsBucket } = require('./media/objectStore');
+    const { listingsBucket } = require('./media/objectStore');
+    const { uploadToCDN } = require('./media/uploadToCDN');
     const key = safeSentinelListingKey(listingId);
-    const stamp = Date.now();
     const out = {
         chip_urls: {},
         chip_gs_uris: {},
@@ -1820,16 +1820,15 @@ async function persistSentinelChips(listingId, thumbUrls) {
                 console.warn(`[sentinel] chip ${name} too small (${buf.length}b)`);
                 continue;
             }
-            const objectPath = `${SENTINEL_CHIP_PREFIX}${key}/${name}.jpg`;
-            const url = await putObject({
-                key: objectPath,
-                buffer: buf,
-                contentType: 'image/jpeg',
-                cacheControl: 'public, max-age=86400',
-                isPublic: true,
-            });
+            const url = await uploadToCDN(buf, 'image/jpeg', `${SENTINEL_CHIP_PREFIX}${key}/`);
+            let objectPath = '';
+            try {
+                objectPath = decodeURIComponent(new URL(url).pathname.replace(/^\/+/, ''));
+            } catch {
+                objectPath = String(url).split('/').slice(3).join('/');
+            }
             out.chip_gs_uris[name] = `s3://${listingsBucket()}/${objectPath}`;
-            out.chip_urls[name] = `${url}${url.includes('?') ? '&' : '?'}v=${stamp}`;
+            out.chip_urls[name] = url;
         } catch (e) {
             console.warn(`[sentinel] chip upload ${name} failed:`, e && e.message);
         }

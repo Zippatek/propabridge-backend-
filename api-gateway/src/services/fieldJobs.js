@@ -3,10 +3,9 @@
  */
 
 const crypto = require('crypto');
-const { v4: uuidv4 } = require('uuid');
 const { pool } = require('../config/database');
 const { sendWhatsApp, formatNigerianPhone } = require('./twilio');
-const { putObject } = require('./media/objectStore');
+const { uploadToCDN } = require('./media/uploadToCDN');
 
 const MAX_EVIDENCE_DATA_URL_BYTES = 3_500_000; // ~3.5MB base64 payload cap
 
@@ -645,20 +644,12 @@ async function updateJobStatus(jobId, { status, notes, issueCertificate, overrid
     };
 }
 
-async function uploadEvidenceBuffer(buffer, contentType, extHint) {
+async function uploadEvidenceBuffer(buffer, contentType, _extHint) {
     if (!Buffer.isBuffer(buffer) || buffer.length < 1024) {
         throw new Error(`Evidence image too small (${buffer?.length || 0} bytes)`);
     }
-    const ext = (extHint || ((contentType || '').includes('png') ? 'png' : 'jpg'))
-        .replace(/[^a-z0-9]/gi, '') || 'jpg';
-    const objectName = `field-jobs/${uuidv4()}.${ext}`;
     try {
-        return await putObject({
-            key: objectName,
-            buffer,
-            contentType: contentType || 'image/jpeg',
-            isPublic: true,
-        });
+        return await uploadToCDN(buffer, contentType || 'image/jpeg', 'field-jobs/');
     } catch (err) {
         if (buffer.length > MAX_EVIDENCE_DATA_URL_BYTES) {
             throw new Error(

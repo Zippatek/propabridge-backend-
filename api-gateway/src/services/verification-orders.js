@@ -741,14 +741,12 @@ async function persistStaticMapChip(publicId, lat, lng) {
         if (!res.ok) return null;
         const buf = Buffer.from(await res.arrayBuffer());
         if (buf.length < 400) return null;
-        const { putObject } = require('./media/objectStore');
-        return putObject({
-            key: `verify/${String(publicId).replace(/[^a-zA-Z0-9._-]/g, '_')}/map.jpg`,
-            buffer: buf,
-            contentType: 'image/jpeg',
-            cacheControl: 'public, max-age=86400',
-            isPublic: true,
-        });
+        const { uploadToCDN } = require('./media/uploadToCDN');
+        return uploadToCDN(
+            buf,
+            'image/jpeg',
+            `verify/${String(publicId).replace(/[^a-zA-Z0-9._-]/g, '_')}/`,
+        );
     } catch (e) {
         console.warn('[verification-orders] static map skipped:', e.message);
         return null;

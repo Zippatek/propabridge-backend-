@@ -23,7 +23,6 @@ const router = require('express').Router();
 const bcrypt = require('bcryptjs');
 const multer = require('multer');
 const rateLimit = require('express-rate-limit');
-const { v4: uuidv4 } = require('uuid');
 const csv = require('csv-parser');
 const fs = require('fs');
 const csvUpload = multer({ dest: '/tmp/agency-csv-uploads/' });
@@ -41,8 +40,16 @@ const {
 const { sendWhatsApp, templates } = require('../services/twilio');
 const { getPropertyMedia, syncPropertyMedia, resolvePropertyMedia } = require('../services/db');
 const verification = require('../services/verification');
-const { putObject } = require('../services/media/objectStore');
+const { uploadToCDN } = require('../services/media/uploadToCDN');
 const { parseCityAndAddress } = require('../services/normalizeLocation');
+
+function objectPathFromPublicUrl(url) {
+    try {
+        return decodeURIComponent(new URL(url).pathname.replace(/^\/+/, ''));
+    } catch {
+        return String(url || '').split('/').slice(3).join('/');
+    }
+}
 
 const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
 
@@ -1261,15 +1268,12 @@ router.post('/uploads/listing-image', verifyAgencyToken, uploadLimiter, (req, re
         if (!req.file) return res.status(400).json({ error: 'No file uploaded.' });
 
         try {
-            const ext = (req.file.originalname.split('.').pop() || 'jpg').toLowerCase();
-            const objectName = `agency-listings/${req.agency.agency_id}/${uuidv4()}.${ext}`;
-            const url = await putObject({
-                key: objectName,
-                buffer: req.file.buffer,
-                contentType: req.file.mimetype,
-                isPublic: true,
-            });
-            res.status(201).json({ url, path: objectName });
+            const url = await uploadToCDN(
+                req.file.buffer,
+                req.file.mimetype,
+                `agency-listings/${req.agency.agency_id}/`,
+            );
+            res.status(201).json({ url, path: objectPathFromPublicUrl(url) });
         } catch (e) {
             console.error('[agency upload]', e.message);
             const detail = process.env.NODE_ENV === 'production' ? 'Upload failed' : e.message;
@@ -1297,16 +1301,17 @@ router.post('/uploads/plan', verifyAgencyToken, uploadLimiter, (req, res) => {
         if (!req.file) return res.status(400).json({ error: 'No file uploaded.' });
 
         try {
-            const ext = (req.file.originalname.split('.').pop() || 'pdf').toLowerCase();
-            const objectName = `agency-plans/${req.agency.agency_id}/${uuidv4()}.${ext}`;
-            const url = await putObject({
-                key: objectName,
-                buffer: req.file.buffer,
-                contentType: req.file.mimetype,
-                isPublic: true,
-            });
+            const url = await uploadToCDN(
+                req.file.buffer,
+                req.file.mimetype,
+                `agency-plans/${req.agency.agency_id}/`,
+            );
 
-            res.status(201).json({ url, path: objectName, fileName: req.file.originalname });
+            res.status(201).json({
+                url,
+                path: objectPathFromPublicUrl(url),
+                fileName: req.file.originalname,
+            });
         } catch (e) {
             console.error('[agency plan upload]', e.message);
             const detail = process.env.NODE_ENV === 'production' ? 'Upload failed' : e.message;

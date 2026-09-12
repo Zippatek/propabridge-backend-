@@ -48,6 +48,7 @@ const OBJECT_PREFIXES = [
     'authenticated-captures/',
     'field-jobs/',
     'geo/',
+    'verify/',
     'neighborhoods/',
     'kyc/',
     'documents/',

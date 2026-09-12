@@ -5,7 +5,7 @@
 
 const crypto = require('crypto');
 const { v4: uuidv4 } = require('uuid');
-const { putObject } = require('./media/objectStore');
+const { uploadToCDN } = require('./media/uploadToCDN');
 const { pool } = require('../config/database');
 const { formatNigerianPhone } = require('./twilio');
 const { resolvePublicBase } = require('./fieldJobs');
@@ -220,22 +220,14 @@ function haversineMeters(a, b) {
 
 const MIN_EVIDENCE_BYTES = 1024; // reject corrupt/empty uploads (seen as 3-byte stubs in Queue)
 
-async function uploadEvidenceBuffer(buffer, contentType, extHint) {
+async function uploadEvidenceBuffer(buffer, contentType, _extHint) {
     if (!Buffer.isBuffer(buffer) || buffer.length < MIN_EVIDENCE_BYTES) {
         throw Object.assign(
             new Error(`Evidence image too small (${buffer?.length || 0} bytes)`),
             { status: 400 },
         );
     }
-    const ext = (extHint || ((contentType || '').includes('png') ? 'png' : 'jpg'))
-        .replace(/[^a-z0-9]/gi, '') || 'jpg';
-    const objectName = `authenticated-captures/${uuidv4()}.${ext}`;
-    return putObject({
-        key: objectName,
-        buffer,
-        contentType: contentType || 'image/jpeg',
-        isPublic: true,
-    });
+    return uploadToCDN(buffer, contentType || 'image/jpeg', 'authenticated-captures/');
 }
 
 async function parseDataUrl(dataUrl) {
