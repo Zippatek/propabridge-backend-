@@ -1,9 +1,16 @@
 /**
- * Paid Property Verification — commercial SKU (not affiliate 5%, not ESV commission).
+ * Paid Property Verification — one product, two delivery levels.
+ * Not affiliate 5%, not ESV commission.
  *
- * Pilot prices: ₦50,000 Nigeria / US$75 diaspora / custom quote for complex jobs.
+ * L1 Remote (this week's public SKU): ₦50,000 Nigeria / US$75 diaspora.
+ *   Satellite, Maps, Street View, listing scrape, Nova vision, document
+ *   consistency, comps, disaster/infra/fraud search.
+ * L2 On-site (upsell, custom quote — no public price this week):
+ *   Authenticated capture + field job. Recommended when L1 is Caution or
+ *   High risk, or when street / satellite / documents conflict.
+ *
  * Customer statuses only: Verified | Evidence found | Could not verify | Requires legal/title confirmation.
- * Never claim land-registry / AGIS authentication.
+ * Never claim land-registry / AGIS authentication. Never "complete peace of mind".
  */
 
 const crypto = require('crypto');
@@ -135,6 +142,12 @@ function customerSafeOrder(row, { includeReport = false } = {}) {
         created_at: row.created_at,
         updated_at: row.updated_at,
         delivered_at: row.delivered_at,
+        delivery_tier: row.delivery_tier || 'L1',
+        recommended_tier: row.recommended_tier || null,
+        next_step: row.next_step || null,
+        field_job_id: row.field_job_id || null,
+        capture_token: row.capture_token || null,
+        l2_requested_at: row.l2_requested_at || null,
     };
     if (includeReport) {
         out.report = customerReport(row);
@@ -147,11 +160,19 @@ function reportPageUrl(publicId) {
     return `${DASHBOARD_PUBLIC.replace(/\/$/, '')}/verify/report/${publicId}`;
 }
 
+const DEFAULT_SCOPE = {
+    what_this_is:
+        'L1 Remote — an independent check from maps, satellite, street imagery, listing photos, and public records.',
+    what_this_is_not:
+        'Not a land-registry search, not title insurance, and not an on-site visit. Title still needs a lawyer.',
+};
+
 const DEFAULT_LIMITS = [
-    'This is an independent, evidence-based check. It is not a legal opinion and not title insurance.',
-    'We did not search any land registry and we have no connection to AGIS or any government records system.',
+    'This report is L1 Remote: an independent, evidence-based check. It is not a legal opinion and not title insurance.',
+    'We did not search any land registry. We have no connection to AGIS or any government records system, and no access to court, police, or EFCC databases.',
     'Imagery and mapping show location and physical condition. They are not conclusive as to boundaries, plot extent, or who owns the land.',
     'A check that found nothing is not proof that nothing exists. It means nothing was visible in the sources we could reach.',
+    'L2 On-site is a physical visit. It can reduce uncertainty about what stands at the pin. It is still not title insurance and not an AGIS search.',
     'Nothing here replaces a lawyer, a registered surveyor, or a physical inspection, and nothing here is a financial guarantee.',
 ];
 
@@ -163,7 +184,7 @@ function customerReport(row) {
         headline: json.headline || 'Property check',
         disclaimer:
             json.disclaimer ||
-            'Independent, evidence-based property check from maps, satellite and street imagery, and public listing data. Not a land-registry search, not a legal opinion, and not title insurance.',
+            'L1 Remote — independent, evidence-based property check from maps, satellite and street imagery, and public listing data. Not a land-registry search, not a legal opinion, and not title insurance.',
         verdict: json.verdict || null,
         recommendation: json.recommendation || null,
         issued_at: json.issued_at || row.report_ready_at || null,
@@ -194,7 +215,12 @@ function customerReport(row) {
         requests: json.requests || [],
         gaps: json.gaps || [],
         summary: json.summary ? sanitizeCustomerText(json.summary) : null,
-        next_step: json.next_step || null,
+        delivery_tier: json.delivery_tier || row.delivery_tier || 'L1',
+        delivery_label: json.delivery_label || 'L1 Remote',
+        recommended_tier: json.recommended_tier || row.recommended_tier || null,
+        next_step: json.next_step || row.next_step || null,
+        scope: json.scope || DEFAULT_SCOPE,
+        l2: json.l2 || null,
         payment: pay,
         map_image_url: json.map_image_url || null,
         photo_urls: json.photo_urls || [],
@@ -276,19 +302,28 @@ function buildReportText(row, report) {
         ? answers.map((a) => `• ${a.status} — ${sanitizeCustomerText(a.finding)}`).join('\n')
         : (report.findings || []).map((f) => `• ${f.label} — ${sanitizeCustomerText(f.text)}`).join('\n');
     const pay = report.payment || paymentBlock(row);
+    const l2 = report.l2 && report.l2.recommended
+        ? [
+              '',
+              '*L2 On-site recommended*',
+              report.l2.reason ||
+                  'A person at the pin would take live photos, walk the boundary, and check access. Ask for a quote — L2 is a field visit, not a second public price. Title still needs a lawyer.',
+          ].join('\n')
+        : null;
     return [
-        `*${report.verdict || 'Caution'}* · ${row.public_id}`,
+        `*${report.verdict || 'Caution'}* · L1 Remote · ${row.public_id}`,
         id.claimed || id.area || row.location_text || null,
         report.recommendation ? sanitizeCustomerText(report.recommendation) : null,
         '',
         bodyLines || null,
         report.requests && report.requests.length ? `\n*To finish this report we need*\n${report.requests.map((r) => `• ${r}`).join('\n')}` : null,
+        l2,
         '',
         'Full report with map, satellite and street images:',
         reportPageUrl(row.public_id),
         '',
         `GTBank *${pay.account_number}* · ₦50,000 Nigeria / US$75 diaspora · narration ${pay.narration}`,
-        'Not a land-registry search and not a legal opinion. Title still needs your lawyer.',
+        'L1 Remote. Not a land-registry search and not a legal opinion. Title still needs your lawyer.',
     ]
         .filter((x) => x != null && String(x).trim() !== '')
         .join('\n')
@@ -1680,18 +1715,19 @@ function assembleReport(row, ctx) {
         },
         { key: 'title_search', label: 'Land-registry title search', state: 'not_run', note: 'Requires a lawyer — outside this report' },
         { key: 'court_search', label: 'Court and encumbrance search', state: 'not_run', note: 'Requires a lawyer — outside this report' },
-        { key: 'site_visit', label: 'Physical on-site inspection', state: 'not_run', note: 'Available as a separate field visit' },
+        { key: 'site_visit', label: 'L2 On-site visit', state: 'not_run', note: 'Custom quote — live photos, boundary walk, access check' },
     ];
 
     // ── Scope and limits — what this report does not establish ───────────────
     const limits = [
-        'This is an independent, evidence-based check. It is not a legal opinion and not title insurance.',
+        'This report is L1 Remote: an independent, evidence-based check. It is not a legal opinion and not title insurance.',
         'We did not search any land registry. We have no connection to AGIS or any government records system, and no access to court, police, or EFCC databases.',
         'Imagery and mapping show location and physical condition. They are not conclusive as to boundaries, plot extent, or who owns the land.',
         'Flood and terrain figures are proxies from open elevation and satellite water data. They are not a flood-zone determination and no such determination is available to us.',
         'Price figures are a market signal from listing prices. They are not a valuation; a formal valuation must be signed by a registered estate surveyor and valuer.',
         'Search results are what third parties have published. We report the source and the date; we do not vouch for it.',
         'A check that found nothing is not proof that nothing exists. It means nothing was visible in the sources we could reach.',
+        'L2 On-site is a physical visit. It can reduce uncertainty about what stands at the pin. It is still not title insurance and not an AGIS search.',
         'Nothing here replaces a lawyer, a registered surveyor, or a physical inspection, and nothing here is a financial guarantee.',
     ];
 
@@ -1846,13 +1882,53 @@ function assembleReport(row, ctx) {
     const needsHuman =
         !locationOk || Boolean(cityBlock) || photosJunk || Boolean(vacantVsHouse) || dupPins.count > 0;
 
+    const streetSatConflict =
+        (street && street.status === 'no_coverage' && satellite && satellite.status === 'complete') ||
+        Boolean(vacantVsHouse) ||
+        Boolean(photosJunk);
+    const docsConflict = Boolean(documents && (documents.missing_file_number || documents.unreadable));
+    const recommendL2 =
+        verdict === 'Caution' || verdict === 'High risk' || streetSatConflict || docsConflict;
+
+    const l2 = recommendL2
+        ? {
+              recommended: true,
+              label: 'L2 On-site recommended',
+              reason:
+                  verdict === 'High risk'
+                      ? 'What we can see from here does not line up with the advert. A person standing at the pin is the next honest step.'
+                      : streetSatConflict
+                        ? 'Street, satellite, or listing photos do not agree. A field visit would settle what actually stands at the pin.'
+                        : 'This L1 Remote check left open questions. A field visit would add evidence we cannot collect from here.',
+              adds: [
+                  'Live photos taken at the pin, GPS-stamped, not recycled from the advert.',
+                  'A walk of the visible boundary and the road that actually reaches the plot.',
+                  'A neighbour and access check — who is on site, and how you get in.',
+              ],
+              quote:
+                  'Ask for a quote on WhatsApp. L2 On-site is a field visit, not a second public price. It reduces physical uncertainty. Title still needs a lawyer.',
+          }
+        : {
+              recommended: false,
+              label: 'L2 On-site',
+              reason: null,
+              adds: [],
+              quote: null,
+          };
+
     const report = {
         job_id: row.public_id,
         verdict,
         headline: verdict,
         recommendation,
+        delivery_tier: 'L1',
+        delivery_label: 'L1 Remote',
+        recommended_tier: recommendL2 ? 'L2' : null,
+        next_step: recommendL2 ? 'l2' : null,
+        scope: DEFAULT_SCOPE,
+        l2,
         issued_at: new Date().toISOString(),
-        turnaround: 'Automated checks run immediately. Anything needing a person is back within 48 hours.',
+        turnaround: 'L1 Remote checks run immediately. An L2 On-site visit is a custom quote. Anything needing a person is back within 48 hours.',
         identity,
         summary: headlineItems.map((t) => sanitizeCustomerText(t)).join(' '),
         answers,
@@ -1870,16 +1946,15 @@ function assembleReport(row, ctx) {
         requests,
         gaps,
         disclaimer:
-            'Independent, evidence-based property check from maps, satellite and street imagery, public listing data, and anything you uploaded. Not a land-registry search, not a legal opinion, and not title insurance.',
+            'L1 Remote — independent, evidence-based property check from maps, satellite and street imagery, public listing data, and anything you uploaded. Not a land-registry search, not a legal opinion, and not title insurance.',
         payment: paymentBlock(row),
         map_image_url: checks.map_image_url || null,
         photo_urls: photoUrls.slice(0, 4),
         generated_at: new Date().toISOString(),
-        next_step: null,
         evidence_statuses_allowed: EVIDENCE_STATUSES,
     };
 
-    return { checks, report, needsHuman, lat, lng };
+    return { checks, report, needsHuman, lat, lng, recommendL2 };
 }
 
 function naira(n) {
@@ -2301,6 +2376,8 @@ function priceSentence(price) {
 async function persistReport(row, { checks, report, needsHuman }) {
     const reportText = buildReportText(row, report);
     const nextStatus = needsHuman ? 'needs_human' : 'report_ready';
+    const recommendedTier = report.recommended_tier || null;
+    const nextStep = report.next_step || null;
     const { rows } = await pool.query(
         `UPDATE verification_orders SET
             status = CASE
@@ -2326,7 +2403,135 @@ async function persistReport(row, { checks, report, needsHuman }) {
             reportPageUrl(row.public_id),
         ]
     );
-    return rows[0];
+    const saved = rows[0];
+    // L1/L2 columns land in 072. If this deploy races the migration, the report still stands.
+    try {
+        const { rows: tagged } = await pool.query(
+            `UPDATE verification_orders SET
+                delivery_tier = 'L1',
+                recommended_tier = $2,
+                next_step = $3,
+                updated_at = NOW()
+             WHERE id = $1
+             RETURNING *`,
+            [row.id, recommendedTier, nextStep]
+        );
+        return tagged[0] || saved;
+    } catch (err) {
+        if (!/column .* does not exist/i.test(err.message)) throw err;
+        return saved;
+    }
+}
+
+function l2ListingId(publicId) {
+    return `vo:${String(publicId || '').replace(/[^A-Za-z0-9._-]/g, '_')}`;
+}
+
+/**
+ * Convert a Caution / High-risk L1 order into the existing L2 paths:
+ * authenticated capture (GPS-stamped live photos) + a looker field job.
+ * No new capture product — reuses fieldJobs + authenticatedCaptures.
+ */
+async function requestL2(row, { createdBy = 'admin', vendorName = null, vendorPhone = null } = {}) {
+    if (!row || !row.id) throw Object.assign(new Error('order required'), { status: 400 });
+    if (row.field_job_id && row.capture_token) {
+        return {
+            row,
+            reused: true,
+            field_job_id: row.field_job_id,
+            capture_token: row.capture_token,
+        };
+    }
+
+    const publicId = row.public_id;
+    const listingKey = l2ListingId(publicId);
+    const address = [row.location_text, row.estate_name, row.city].filter(Boolean).join(', ');
+    const title = `L2 On-site · ${publicId}`;
+    const pinNote = [
+        `From L1 Remote ${publicId}.`,
+        row.report_json && row.report_json.verdict ? `Verdict: ${row.report_json.verdict}.` : null,
+        address ? `Pin: ${address}.` : null,
+        row.lat != null && row.lng != null ? `Coords: ${row.lat}, ${row.lng}.` : null,
+        row.listing_url ? `Listing: ${row.listing_url}` : null,
+        'Commercial L2 On-site — custom quote, not a second public price.',
+    ]
+        .filter(Boolean)
+        .join(' ');
+
+    const { createJob } = require('./fieldJobs');
+    const { createSession, shotsForPropertyType } = require('./authenticatedCaptures');
+
+    const propertyType =
+        (row.report_json && row.report_json.identity && row.report_json.identity.property_type) || null;
+
+    const job = await createJob({
+        listingId: listingKey,
+        kind: 'looker',
+        notes: pinNote,
+        createdBy: createdBy || `verification-order:${publicId}`,
+        vendorName,
+        vendorPhone,
+        titleSnapshot: title,
+        addressSnapshot: address || title,
+    });
+
+    const geo =
+        row.lat != null && row.lng != null
+            ? { lat: Number(row.lat), lng: Number(row.lng), radiusM: 200 }
+            : null;
+    const { session } = await createSession({
+        listingId: listingKey,
+        requiredShots: shotsForPropertyType(propertyType),
+        propertyType,
+        geofence: geo,
+        createdBy: createdBy || `verification-order:${publicId}`,
+        forceNew: true,
+        requestedItems: {
+            awardL2: true,
+            verification_order_id: row.id,
+            verification_public_id: publicId,
+        },
+    });
+
+    const captureToken = session && (session.token || session.captureToken) ? session.token || session.captureToken : null;
+
+    let updated = row;
+    try {
+        const { rows } = await pool.query(
+            `UPDATE verification_orders SET
+                recommended_tier = COALESCE(recommended_tier, 'L2'),
+                next_step = 'l2',
+                field_job_id = $2,
+                capture_token = $3,
+                l2_requested_at = NOW(),
+                updated_at = NOW()
+             WHERE id = $1
+             RETURNING *`,
+            [row.id, job.id, captureToken]
+        );
+        updated = rows[0] || row;
+    } catch (err) {
+        if (!/column .* does not exist/i.test(err.message)) throw err;
+        const report = { ...(row.report_json || {}), recommended_tier: 'L2', next_step: 'l2' };
+        if (report.l2) report.l2 = { ...report.l2, field_job_id: job.id, capture_token: captureToken };
+        const { rows } = await pool.query(
+            `UPDATE verification_orders SET report_json = $2::jsonb, updated_at = NOW() WHERE id = $1 RETURNING *`,
+            [row.id, JSON.stringify(report)]
+        );
+        updated = rows[0] || row;
+        updated.field_job_id = job.id;
+        updated.capture_token = captureToken;
+    }
+
+    return {
+        row: updated,
+        reused: false,
+        field_job: job,
+        capture: session,
+        field_job_id: job.id,
+        capture_token: captureToken,
+        listing_id: listingKey,
+    };
 }
 
 async function runChecksAndMaybeReport(row) {
@@ -2605,6 +2810,8 @@ module.exports = {
     markPaid,
     applyPaidByReference,
     runChecksAndMaybeReport,
+    requestL2,
+    l2ListingId,
     sendReport,
     listOrders,
     adminPatch,

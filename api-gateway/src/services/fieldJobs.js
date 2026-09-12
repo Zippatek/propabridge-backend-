@@ -258,11 +258,15 @@ async function createJob({
     vendorName = null,
     vendorPhone = null,
     vendorId = null,
+    titleSnapshot = null,
+    addressSnapshot = null,
 } = {}) {
     const resolvedKind = kind === 'survey_legal' ? 'survey_legal' : 'looker';
     const tier = resolvedKind === 'survey_legal' ? 'L4' : 'L3';
     const snap = await resolveListingSnapshot(listingId);
     if (!snap) throw new Error('listingId required');
+    if (titleSnapshot) snap.titleSnapshot = String(titleSnapshot);
+    if (addressSnapshot) snap.addressSnapshot = String(addressSnapshot);
 
     const token = newEvidenceToken();
     const checklist = defaultChecklist(resolvedKind);

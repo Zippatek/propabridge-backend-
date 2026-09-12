@@ -17,6 +17,7 @@
  *   POST   /admin/verification-orders/:id/run-checks
  *   POST   /admin/verification-orders/:id/send-report
  *   POST   /admin/verification-orders/:id/quote
+ *   POST   /admin/verification-orders/:id/request-l2
  */
 
 const express = require('express');
@@ -276,6 +277,34 @@ adminRouter.post('/:id/run-checks', requireAdkOrAdmin, async (req, res) => {
         });
     } catch (err) {
         res.status(500).json({ error: err.message });
+    }
+});
+
+adminRouter.post('/:id/request-l2', requireAdmin, async (req, res) => {
+    try {
+        const existing =
+            (await svc.getById(req.params.id)) || (await svc.getByPublicId(req.params.id));
+        if (!existing) return res.status(404).json({ error: 'Not found' });
+        const result = await svc.requestL2(existing, {
+            createdBy: (req.body && req.body.by) || 'admin',
+            vendorName: req.body && req.body.vendor_name,
+            vendorPhone: req.body && req.body.vendor_phone,
+        });
+        res.json({
+            ok: true,
+            reused: result.reused,
+            field_job_id: result.field_job_id,
+            capture_token: result.capture_token,
+            listing_id: result.listing_id || svc.l2ListingId(existing.public_id),
+            data: result.row,
+            field_job: result.field_job || null,
+            capture: result.capture
+                ? { token: result.capture.token, status: result.capture.status, listingId: result.capture.listingId }
+                : null,
+        });
+    } catch (err) {
+        console.error('[verification-orders] request-l2:', err.message);
+        res.status(err.status || 500).json({ error: err.message || 'Could not queue L2 On-site' });
     }
 });
 
