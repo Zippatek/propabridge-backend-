@@ -111,13 +111,14 @@ router.get('/settings/earth-engine', verifyAdminRole, async (_req, res) => {
             envEarthEngineDefault,
             EE_COST_NOTE,
             KEY_EARTH_ENGINE,
+            publicSource,
         } = require('../services/platformSettings');
         const setting = await getEarthEngineSetting();
         res.json({
             key: KEY_EARTH_ENGINE,
             label: 'Earth Engine / satellite analysis',
             enabled: setting.enabled,
-            source: setting.source,
+            source: publicSource(setting.source),
             env_default: envEarthEngineDefault(),
             updated_at: setting.updated_at || null,
             updated_by: setting.updated_by || null,
@@ -138,6 +139,7 @@ router.put('/settings/earth-engine', verifyAdminRole, async (req, res) => {
             setEarthEngineEnabled,
             EE_COST_NOTE,
             KEY_EARTH_ENGINE,
+            publicSource,
         } = require('../services/platformSettings');
         const updatedBy =
             (req.headers['x-admin-actor'] && String(req.headers['x-admin-actor']).slice(0, 120)) ||
@@ -151,7 +153,7 @@ router.put('/settings/earth-engine', verifyAdminRole, async (req, res) => {
             key: KEY_EARTH_ENGINE,
             label: 'Earth Engine / satellite analysis',
             enabled: setting.enabled,
-            source: setting.source,
+            source: publicSource(setting.source),
             updated_at: setting.updated_at || null,
             updated_by: setting.updated_by || null,
             note: EE_COST_NOTE,
@@ -159,6 +161,70 @@ router.put('/settings/earth-engine', verifyAdminRole, async (req, res) => {
     } catch (err) {
         console.error('[settings/earth-engine PUT]', err.message);
         res.status(500).json({ error: err.message || 'Failed to update Earth Engine setting' });
+    }
+});
+
+// ── GET/PUT /admin/settings/radar-prospecting ────────────────────────────────
+// Persistent cost-control toggle for Radar / Serper lead-finding.
+// Default ON. Off skips new prospecting calls; last cached leads stay visible.
+// Does NOT gate Serper used by paid L1 verification reports (webSearch.js).
+router.get('/settings/radar-prospecting', verifyAdminRole, async (_req, res) => {
+    try {
+        const {
+            getRadarProspectingSetting,
+            envRadarProspectingDefault,
+            RADAR_COST_NOTE,
+            KEY_RADAR_PROSPECTING,
+            publicSource,
+        } = require('../services/platformSettings');
+        const setting = await getRadarProspectingSetting();
+        res.json({
+            key: KEY_RADAR_PROSPECTING,
+            label: 'Radar prospect / lead-finding',
+            enabled: setting.enabled,
+            source: publicSource(setting.source),
+            env_default: envRadarProspectingDefault(),
+            updated_at: setting.updated_at || null,
+            updated_by: setting.updated_by || null,
+            note: RADAR_COST_NOTE,
+        });
+    } catch (err) {
+        console.error('[settings/radar-prospecting GET]', err.message);
+        res.status(500).json({ error: err.message || 'Failed to read Radar prospecting setting' });
+    }
+});
+
+router.put('/settings/radar-prospecting', verifyAdminRole, async (req, res) => {
+    try {
+        if (typeof req.body?.enabled !== 'boolean') {
+            return res.status(400).json({ error: 'Body must include boolean enabled' });
+        }
+        const {
+            setRadarProspectingEnabled,
+            RADAR_COST_NOTE,
+            KEY_RADAR_PROSPECTING,
+            publicSource,
+        } = require('../services/platformSettings');
+        const updatedBy =
+            (req.headers['x-admin-actor'] && String(req.headers['x-admin-actor']).slice(0, 120)) ||
+            'admin';
+        const setting = await setRadarProspectingEnabled(!!req.body.enabled, updatedBy);
+        console.log(
+            `[settings/radar-prospecting] set enabled=${setting.enabled} by=${updatedBy}`,
+        );
+        res.json({
+            ok: true,
+            key: KEY_RADAR_PROSPECTING,
+            label: 'Radar prospect / lead-finding',
+            enabled: setting.enabled,
+            source: publicSource(setting.source),
+            updated_at: setting.updated_at || null,
+            updated_by: setting.updated_by || null,
+            note: RADAR_COST_NOTE,
+        });
+    } catch (err) {
+        console.error('[settings/radar-prospecting PUT]', err.message);
+        res.status(500).json({ error: err.message || 'Failed to update Radar prospecting setting' });
     }
 });
 

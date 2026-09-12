@@ -4,6 +4,9 @@
  * Every searched claim on a paid report has to carry a source link, so this
  * returns titles, dates and URLs and nothing invented. There is a hard per-order
  * budget: a ₦50,000 job must not be able to spend an unbounded number of credits.
+ *
+ * Do not gate this module on radar_prospecting_enabled. That flag is for
+ * scheduled Radar lead-finding only. Paid L1 report search must keep working.
  */
 
 'use strict';
