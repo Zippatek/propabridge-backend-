@@ -355,6 +355,9 @@ async function getByPublicId(publicId) {
 }
 
 async function getById(id) {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(id || ''))) {
+        return null;
+    }
     const { rows } = await pool.query(`SELECT * FROM verification_orders WHERE id = $1 LIMIT 1`, [id]);
     return rows[0] || null;
 }
