@@ -103,6 +103,12 @@ function baseCtx(overrides) {
     assert.ok(/compare what is on the page/i.test(sanitizeCustomerText(
         'Send C of O / deed / survey. We will only compare text. We will not telephone AGIS.'
     )));
+    assert.ok(/photos and documents/i.test(sanitizeCustomerText(
+        're-running the remaining L1 checks (photos, Nova vision, documents)'
+    )));
+    assert.ok(!/Nova/i.test(sanitizeCustomerText(
+        're-running the remaining L1 checks (photos, Nova vision, documents)'
+    )));
     assert.ok(L1_FOOTER.includes('not title insurance'));
     assert.ok(!/AGIS/i.test(L1_FOOTER));
 
