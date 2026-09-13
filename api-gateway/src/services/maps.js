@@ -9,7 +9,38 @@ function resolveMapsKey() {
     ).trim();
 }
 
-const API_KEY = resolveMapsKey();
+const KNOWN_AREA_PINS = [
+    { re: /lekki\s*phase\s*1/i, lat: 6.44781, lng: 3.47235, formatted: 'Lekki Phase 1, Lekki, Lagos, Nigeria' },
+    { re: /victoria island/i, lat: 6.4281, lng: 3.4219, formatted: 'Victoria Island, Lagos, Nigeria' },
+    { re: /\bikoyi\b/i, lat: 6.4541, lng: 3.4358, formatted: 'Ikoyi, Lagos, Nigeria' },
+    { re: /villa nova|\bapo\b/i, lat: 8.983, lng: 7.49, formatted: 'Apo, Abuja, Nigeria' },
+    { re: /\blugbe\b/i, lat: 8.973, lng: 7.367, formatted: 'Lugbe, Abuja, Nigeria' },
+    { re: /\basokoro\b/i, lat: 9.047, lng: 7.526, formatted: 'Asokoro, Abuja, Nigeria' },
+];
+
+function knownAreaPin(address) {
+    const q = String(address || '');
+    for (const row of KNOWN_AREA_PINS) {
+        if (row.re.test(q)) {
+            return { lat: row.lat, lng: row.lng, formatted: row.formatted, types: ['neighborhood'], source: 'known_area' };
+        }
+    }
+    return null;
+}
+
+function geocodeQueryFallbacks(address) {
+    const raw = String(address || '').replace(/\s+/g, ' ').trim();
+    if (!raw) return [];
+    const withCountry = /nigeria/i.test(raw) ? raw : `${raw}, Nigeria`;
+    const commaCity = withCountry
+        .replace(/\s+lagos\s*,?\s*nigeria/i, ', Lagos, Nigeria')
+        .replace(/\s+abuja\s*,?\s*nigeria/i, ', Abuja, Nigeria');
+    const areaOnly = raw
+        .replace(/\b(for sale|for rent|bedroom|apartment|flat|duplex)\b/gi, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    return [...new Set([raw, withCountry, commaCity, areaOnly ? `${areaOnly}, Nigeria` : null].filter(Boolean))];
+}
 
 function getDistanceFromLatLonInKm(lat1, lon1, lat2, lon2) {
     const R = 6371; // Radius of the earth in km
@@ -31,6 +62,7 @@ function deg2rad(deg) {
  * Fetch nearby places for a given type.
  */
 async function fetchNearbyPlaces(lat, lng, type, radius = 5000) {
+    const API_KEY = resolveMapsKey();
     if (!API_KEY) {
         console.warn('⚠️ GOOGLE_MAPS_API_KEY is not set. Mocking POIs.');
         return [];
@@ -72,24 +104,35 @@ async function fetchNearbyPlaces(lat, lng, type, radius = 5000) {
 /**
  * Geocode address/neighborhood to lat/lng
  */
+async function geocodeOnce(address, key) {
+    const url =
+        `https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(address)}` +
+        `&region=ng&components=country:NG&key=${key}`;
+    const response = await axios.get(url);
+    if (response.data.status === 'OK' && response.data.results.length > 0) {
+        const r = response.data.results[0];
+        return {
+            lat: r.geometry.location.lat,
+            lng: r.geometry.location.lng,
+            formatted: r.formatted_address || address,
+            types: r.types || [],
+        };
+    }
+    return null;
+}
+
 async function geocode(address) {
-    if (!API_KEY) return null;
+    const key = resolveMapsKey();
+    if (!key) return knownAreaPin(address);
     try {
-        const url = `https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(address)}&key=${API_KEY}`;
-        const response = await axios.get(url);
-        if (response.data.status === 'OK' && response.data.results.length > 0) {
-            const r = response.data.results[0];
-            return {
-                lat: r.geometry.location.lat,
-                lng: r.geometry.location.lng,
-                formatted: r.formatted_address || address,
-                types: r.types || [],
-            };
+        for (const q of geocodeQueryFallbacks(address)) {
+            const hit = await geocodeOnce(q, key);
+            if (hit) return hit;
         }
     } catch (err) {
         console.error('[Maps API] Geocode failed:', err.message);
     }
-    return null;
+    return knownAreaPin(address);
 }
 
 /**
@@ -127,5 +170,7 @@ async function getLocationIntelligence(lat, lng, addressFallback) {
 module.exports = {
     getLocationIntelligence,
     getDistanceFromLatLonInKm,
-    geocode
+    geocode,
+    knownAreaPin,
+    geocodeQueryFallbacks,
 };

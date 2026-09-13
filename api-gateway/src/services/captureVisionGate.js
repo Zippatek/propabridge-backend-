@@ -82,7 +82,7 @@ async function fetchUrlBuffer(url, { maxBytes = 4_000_000 } = {}) {
                 headers: {
                     'User-Agent':
                         'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
-                    Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+                    Accept: 'image/jpeg,image/png,image/gif,image/webp;q=0.8,image/*;q=0.5',
                 },
             },
             (res) => {

@@ -81,11 +81,12 @@ async function analyzeOnePhoto(url, claim) {
     if (isPdfBuffer(buffer)) {
         return { url: fetchUrl, status: 'not_run', note: 'skipped pdf', skipped: true };
     }
-    const mimeType = /\.png(\?|$)/i.test(url) ? 'image/png' : /webp/i.test(url) ? 'image/webp' : 'image/jpeg';
     try {
+        const { toJpegForVision } = require('./media/imageBytes');
+        const prepared = await toJpegForVision(buffer);
         const out = await converseJson({
             prompt: buildPrompt(claim),
-            images: [{ bytes: buffer, mimeType }],
+            images: [{ bytes: prepared.bytes, mimeType: prepared.mimeType }],
             tier: 'vision',
             temperature: 0.1,
             maxTokens: 640,
@@ -203,8 +204,7 @@ function photoText(result, photoCount, opts = {}) {
             : 'The advert did not publish any photos we could pull. Send photos on WhatsApp and we will check them against the site.';
     }
     if (result.status === 'not_run') {
-        const why = result.note ? ` (${String(result.note).slice(0, 120)})` : '';
-        return `${result.photos.length || photoCount || 0} photo${(result.photos.length || photoCount) === 1 ? '' : 's'} retrieved — image analysis did not complete${why}.`;
+        return 'Photo analysis did not complete. Send the listing photos on WhatsApp.';
     }
     const n = result.analyzed;
     const noun = nounFor(n);

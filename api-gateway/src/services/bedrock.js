@@ -148,10 +148,12 @@ async function converse({
     for (const img of images || []) {
         if (!img || !img.bytes) continue;
         const buf = Buffer.isBuffer(img.bytes) ? img.bytes : Buffer.from(img.bytes);
+        const { toJpegForVision } = require('./media/imageBytes');
+        const prepared = await toJpegForVision(buf);
         content.push({
             image: {
-                format: mimeToFormat(img.mimeType),
-                source: { bytes: buf.toString('base64') },
+                format: mimeToFormat(prepared.mimeType),
+                source: { bytes: prepared.bytes.toString('base64') },
             },
         });
     }

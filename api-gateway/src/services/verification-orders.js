@@ -271,6 +271,23 @@ function pickStatus({ ok, evidence, legal, failed }) {
 
 function sanitizeCustomerText(text) {
     let s = String(text || '');
+    const leak =
+        /vision failed|MIME type|image\/webp|bedrock\s+\d{3}|our analysis\s+\d{3}|detected file MIME|amazon nova\s+\d{3}/i.test(
+            s
+        );
+    s = s.replace(
+        /\s*\([^)]*(?:vision failed|MIME type|image\/webp|bedrock\s+\d{3}|our analysis\s+\d{3}|detected file MIME)[^)]*\)/gi,
+        ''
+    );
+    s = s.replace(/vision failed:[^.]*\.?/gi, '');
+    s = s.replace(/(?:our analysis|bedrock|amazon nova)\s+\d{3}:[^.]*\.?/gi, '');
+    s = s.replace(/the detected file MIME type[^.]*\.?/gi, '');
+    if (leak && /image analysis did not complete/i.test(s)) {
+        return 'Photo analysis did not complete. Send the listing photos on WhatsApp.';
+    }
+    if (leak && /documents were uploaded but could not be read/i.test(s)) {
+        return 'Documents were uploaded but the text could not be read. This is a text comparison only, not a registry confirmation.';
+    }
     s = s.replace(/\bpolygon_area_m2\b/gi, 'area');
     s = s.replace(/\bsha256\b/gi, '');
     s = s.replace(/\bgoogle\s+earth\s+engine\b/gi, 'satellite imagery');
@@ -279,10 +296,13 @@ function sanitizeCustomerText(text) {
     s = s.replace(/\bSentinel(?:-2)?\b/gi, 'satellite imagery');
     s = s.replace(/\bgoogle\s+street\s+view\b/gi, 'street-level photo');
     s = s.replace(/\bstreet\s+view\b/gi, 'street-level photo');
+    s = s.replace(/\bvilla nova\b/gi, 'Villa Nova');
     s = s.replace(/\bamazon\s+nova(?:\s*[-]?\s*(?:lite|pro|vision))?\b/gi, 'our analysis');
     s = s.replace(/\bnova\s+vision\b/gi, 'our analysis');
     s = s.replace(/\bnova[- ]?(lite|pro)\b/gi, 'our analysis');
-    s = s.replace(/\bnova\b/gi, 'our analysis');
+    s = s.replace(/\bnova\b/gi, (m, offset, str) =>
+        /villa\s$/i.test(str.slice(Math.max(0, offset - 6), offset)) ? m : 'our analysis'
+    );
     s = s.replace(/\b(?:amazon\s+)?bedrock\b/gi, 'our analysis');
     s = s.replace(/\bgemini[- ]?\w*/gi, 'our analysis');
     s = s.replace(/\bclaude(?:[- ]?[\w.]+)?\b/gi, 'our analysis');
@@ -314,11 +334,15 @@ function sanitizeCustomerText(text) {
         /\b(maitama|asokoro|wuse|wuye|gwarinpa|garki|jabi|utako|katampe|lokogoma|lugbe|kubwa|karu|nyanya|gudu|durumi|apo|kado|life ?camp|guzape|mabushi|dawaki|karsana|jahi|kaura|galadimawa)\b/g,
         (m) => m.charAt(0).toUpperCase() + m.slice(1)
     );
-    return s
+    s = s
         .replace(/\s{2,}/g, ' ')
         .replace(/\s+([.,])/g, '$1')
         .replace(/\.{2,}/g, '.')
         .trim();
+    if (leak && /MIME type|image\/webp|our analysis\s+\d{3}/i.test(s)) {
+        return 'Photo analysis did not complete. Send the listing photos on WhatsApp.';
+    }
+    return s;
 }
 
 function sanitizeReportValue(value, key) {
@@ -480,7 +504,7 @@ function mergeJsonArray(existing, incoming) {
 
 const { namesEqualLoose, sellerForSearch } = require('./sellerIdentity');
 
-const { tidyAdvertArea } = require('./l1ReportBlocks');
+const { tidyAdvertArea, inferNigerianCity } = require('./l1ReportBlocks');
 
 function incomingEvidence(body = {}) {
     const media = Array.isArray(body.media_urls) && body.media_urls.length > 0;
@@ -1309,12 +1333,14 @@ function listingGeocodeQuery(row, listing) {
     const typedLooksLikeTitle = /\b(bedroom|duplex|apartment|bungalow|terrace|penthouse|maisonette)\b/i.test(
         typed
     );
+    const { inferNigerianCity } = require('./l1ReportBlocks');
+    const city = row.city || inferNigerianCity((listing && (listing.address || listing.area)) || typed);
     const parts = [
         !typedIsUrl && !typedLooksLikeTitle ? typed : null,
         listing && listing.address,
         listing && listing.area,
         row.estate_name,
-        row.city,
+        city,
         'Nigeria',
     ].filter(Boolean);
     return uniqueJoin(parts);
@@ -1430,16 +1456,25 @@ async function runChecks(row) {
 
     // ── Stage 2: where is it? Everything downstream needs the pin. ───────────
     const locQuery = listingGeocodeQuery(row, listing);
+    const { isUsableCoordinate } = require('./pinProvenance');
     let lat = row.lat;
     let lng = row.lng;
     let formatted = null;
+    if (listing && isUsableCoordinate(listing.lat, listing.lng)) {
+        lat = Number(listing.lat);
+        lng = Number(listing.lng);
+        formatted = (listing.address || locQuery);
+    }
 
     const geoEnv = await runCheck('geocode', () => geocode(locQuery), { timeoutMs: 12000 });
     const coords = record('geocode', geoEnv);
-    if (coords && coords.lat != null) {
+    if (coords && coords.lat != null && !isUsableCoordinate(lat, lng)) {
         lat = coords.lat;
         lng = coords.lng;
         formatted = coords.formatted || locQuery;
+        checks.geocode = { ok: true, formatted, lat, lng, query: locQuery };
+    } else if (isUsableCoordinate(lat, lng)) {
+        formatted = formatted || (coords && coords.formatted) || locQuery;
         checks.geocode = { ok: true, formatted, lat, lng, query: locQuery };
     } else {
         checks.geocode = { ok: false, query: locQuery };
@@ -1503,7 +1538,8 @@ async function runChecks(row) {
     const areaForSearch = tidyAdvertArea(
         (listing && listing.area) || row.estate_name || (!isHttpUrl(row.location_text) ? row.location_text : null)
     );
-    const cityForSearch = row.city || (listing && /abuja/i.test(String(listing.area || '')) ? 'Abuja' : null);
+    const cityForSearch =
+        row.city || inferNigerianCity((listing && (listing.address || listing.area)) || areaForSearch);
 
     // ── Stage 3: every evidence check at once, each on its own leash. ────────
     const [
@@ -1552,7 +1588,8 @@ async function runChecks(row) {
             async () => {
                 const asking = listing && listing.price_ngn;
                 const city =
-                    row.city || (listing && /abuja/i.test(String(listing.area || '')) ? 'Abuja' : null);
+                    row.city ||
+                    inferNigerianCity((listing && (listing.address || listing.area)) || areaForSearch);
                 if (!asking && !city) return { status: 'not_run', note: 'no price or city' };
                 const client = await pool.connect();
                 try {
@@ -1729,7 +1766,8 @@ function assembleReport(row, ctx) {
             row.estate_name ||
             (!isHttpUrl(row.location_text) ? row.location_text : null)
     );
-    const claimedCity = row.city || (claimedArea && /abuja|fct/i.test(claimedArea) ? 'Abuja' : null);
+    const claimedCity =
+        row.city || inferNigerianCity(claimedArea || (listing && (listing.address || listing.area)));
     const isLandClaim = /land|plot/i.test(String((listing && listing.property_type) || ''));
 
     let ladder = [];
@@ -2014,7 +2052,7 @@ function assembleReport(row, ctx) {
                 photos.status === 'no_photos'
                     ? 'No photos available to check'
                     : photos.status !== 'complete'
-                      ? photos.note || 'Vision failed — not silently skipped'
+                      ? 'Photo analysis did not complete'
                       : null,
         },
         { key: 'surroundings', label: 'Access and surroundings', state: places.status === 'complete' ? (places.places.length ? 'pass' : 'attention') : 'not_run' },
@@ -2034,8 +2072,12 @@ function assembleReport(row, ctx) {
         },
         {
             key: 'duplicate_listing',
-            label: 'Same property advertised elsewhere',
-            state: dupListing.status === 'complete' ? (dupListing.count > 0 ? 'attention' : 'pass') : 'not_run',
+            label: 'Other public adverts of similar beds/type/area',
+            state: dupListing.status === 'complete' ? 'pass' : 'not_run',
+            note:
+                dupListing.status === 'complete' && dupListing.count > 0
+                    ? 'Similar adverts are not proof of the same plot'
+                    : null,
         },
         { key: 'duplicate_pin', label: 'Other checks recorded at this same spot', state: dupPins.status === 'complete' ? (dupPins.count > 0 ? 'attention' : 'pass') : 'not_run' },
         {
@@ -2061,7 +2103,7 @@ function assembleReport(row, ctx) {
                 documents.status === 'no_documents'
                     ? 'No documents uploaded'
                     : documents.fail_reason
-                      ? String(documents.fail_reason).slice(0, 160)
+                      ? 'Document text could not be read'
                       : documentTable.missing_file_number
                         ? 'File number missing'
                         : null,
@@ -2597,8 +2639,9 @@ function buildInfrastructureSection({ places, street, terrain, disco }) {
 function buildSecuritySection({ sellerRisk, agency, dupListing, dupPins, row, listing }) {
     const bits = [];
     const sources = [];
-    let status = 'Verified';
+    let status = 'Could not verify';
     let concern = false;
+    const sellerName = sellerForSearch(row, listing);
 
     if (sellerRisk && sellerRisk.status === 'complete') {
         const s = sellerRisk.seller || {};
@@ -2609,15 +2652,15 @@ function buildSecuritySection({ sellerRisk, agency, dupListing, dupPins, row, li
             sources.push(...(s.sources || []));
         } else if (sellerRisk.seller_subject) {
             bits.push(`We searched public reporting for "${sellerRisk.seller_subject}" and found no fraud complaint, court case, or enforcement mention. A clear search is not a character reference.`);
+            status = 'Verified';
         }
         if (e.count > 0) {
             concern = true;
             bits.push('There is public reporting about this estate or developer worth reading before you commit.');
             sources.push(...(e.sources || []));
         }
-    } else if (!sellerForSearch(row, listing)) {
+    } else if (!sellerName) {
         bits.push('You did not tell us who is selling, so no reputation search was possible. Send the vendor name and phone — not your WhatsApp profile — and we will run it.');
-        status = 'Could not verify';
     }
 
     if (agency && agency.status === 'complete') {
@@ -2626,10 +2669,10 @@ function buildSecuritySection({ sellerRisk, agency, dupListing, dupPins, row, li
                 ? `The agency name matches ${agency.matches.map((m) => m.name).join(', ')} in our verified network.`
                 : 'This agent or agency is not in our verified network. That is common and is not a red flag on its own — most Nigerian agents are not registered with us.'
         );
+        if (agency.in_network && !concern) status = 'Verified';
     }
 
     if (dupListing && dupListing.status === 'complete' && dupListing.count > 0) {
-        concern = true;
         bits.push(
             `We found ${dupListing.count} other public advert${dupListing.count === 1 ? '' : 's'} for similar properties in this area. That is not proof it is the same plot — compare the prices and the named contact.`
         );

@@ -122,4 +122,118 @@ const { parseListingUrl, mergeListingFacts, hostLabel } = require('./listingFetc
     assert.strictEqual(merged.pin_precision, 'area');
 }
 
+{
+    const { pickPrice, parseListingUrl, extractFromHtml } = require('./listingFetch');
+    assert.strictEqual(pickPrice('PRICE STARTING FROM ₦320M PER UNIT'), 320000000);
+    assert.strictEqual(pickPrice('₦ 320,000,000'), 320000000);
+    assert.strictEqual(pickPrice('For Rent: 2 Bedroom Flat - ₦3,000,000 per annum', { sale: false }), 3000000);
+    assert.strictEqual(pickPrice('renting for ₦14,000,000/year', { sale: false }), 14000000);
+    assert.strictEqual(pickPrice('rent-n3m service charge n150,000', { sale: false }), 3000000);
+    assert.strictEqual(pickPrice('₦3', { sale: false }), null);
+    assert.strictEqual(pickPrice('₦14', { sale: false }), null);
+    assert.strictEqual(pickPrice('Price: ₦ 198,750,000 Outright'), 198750000);
+}
+
+{
+    const npc = parseListingUrl(
+        'https://nigeriapropertycentre.com/for-rent/flats-apartments/abuja/lugbe-district/3666301-2-bedroom-flat'
+    );
+    assert.strictEqual(npc.intent, 'rent');
+    assert.strictEqual(npc.bedrooms, 2);
+    assert.ok(/lugbe/i.test(npc.area), npc.area);
+    assert.ok(!/3666301/.test(npc.area || ''), npc.area);
+
+    const pp = parseListingUrl(
+        'https://privateproperty.ng/listings/4-bedroom-semi-detached-duplex-for-rent-villa-nova-estate-by-ceder-crest-hospital-apo-abuja-phase-2-7PDQJW'
+    );
+    assert.strictEqual(pp.intent, 'rent');
+    assert.strictEqual(pp.bedrooms, 4);
+    assert.strictEqual(pp.property_type, 'duplex');
+    assert.ok(/villa nova/i.test(pp.area), pp.area);
+    assert.ok(/apo/i.test(pp.area), pp.area);
+
+    const jiji = parseListingUrl(
+        'https://jiji.ng/asokoro/land-and-plots-for-sale/elite-villas-asokoro-abuja-premium-living-in-abuja-3p705DXblRpJOoaDaUpS3Cvc.html'
+    );
+    assert.strictEqual(jiji.intent, 'sale');
+    assert.strictEqual(jiji.property_type, 'land');
+    assert.ok(/asokoro/i.test(jiji.area), jiji.area);
+}
+
+{
+    const { extractFromHtml } = require('./listingFetch');
+    const ace = extractFromHtml(
+        '<script type="application/ld+json">{"@type":"LocalBusiness","name":"3 Bedroom Apartment","description":"PRICE STARTING FROM ₦320M PER UNIT","address":{"address":"Lekki Phase 1, Lekki, Nigeria","lat":"6.44781","lng":"3.47235"}}</script>' +
+            '<div class="host-name">BIORSE PROJECT LIMITED</div>' +
+            '₦ 320,000,000',
+        'https://aceintelng.com/x/'
+    );
+    assert.strictEqual(ace.price_ngn, 320000000);
+    assert.ok(/lekki phase 1/i.test(ace.address), ace.address);
+    assert.strictEqual(ace.lat, 6.44781);
+    assert.ok(/biorse/i.test(ace.agent_name), ace.agent_name);
+}
+
+{
+    const { extractFromHtml } = require('./listingFetch');
+    const npc = extractFromHtml(
+        '<meta property="og:title" content="For Rent: 2 Bedroom Flat, Lugbe District, Abuja - ₦3,000,000 per annum">' +
+            '<script type="application/ld+json">{"@type":"RealEstateListing","name":"2 Bedroom Flat","offers":{"@type":"Offer","price":"3000000.00","priceCurrency":"NGN"}}</script>' +
+            '<img alt="Cole &amp; Co Property Solicitors" src="https://images.nigeriapropertycentre.com/properties/profiles/1280_l.jpg">' +
+            'Marketed by <a href="/agents/cole-co-property-solicitors">Agency</a>' +
+            '06aa18c6094499-2-bedroom-flat-for-rent-lugbe-district-abuja ' +
+            'https://images.nigeriapropertycentre.com/properties/images/thumbs/3668990/other-lugbe.webp',
+        'https://nigeriapropertycentre.com/for-rent/flats-apartments/abuja/lugbe-district/3666301-2-bedroom-flat'
+    );
+    assert.strictEqual(npc.intent, 'rent');
+    assert.strictEqual(npc.price_ngn, 3000000);
+    assert.ok(npc.images.some((u) => /3666301/.test(u) && /webp/.test(u)), npc.images);
+    assert.ok(!npc.images.some((u) => /3668990/.test(u)), npc.images);
+    assert.ok(/cole/i.test(npc.agent_name), npc.agent_name);
+}
+
+{
+    const { extractFromHtml } = require('./listingFetch');
+    const pp = extractFromHtml(
+        '<meta property="og:title" content="For rent: 4 bedroom Semi detached Duplex Villa Nova Estate">' +
+            '<meta property="og:description" content="renting for ₦14,000,000/year">' +
+            '<meta property="og:street-address" content="Villa Nova Estate by Ceder Crest Hospital">' +
+            '<meta property="og:locality" content="Abuja Phase 2">' +
+            '<meta property="og:region" content="Abuja">' +
+            '<meta property="og:country-name" content="Nigeria">' +
+            '<script type="application/ld+json">{"@type":"Offer","priceCurrency":"NGN","price":"1.4E7"}</script>' +
+            '<script type="application/ld+json">{"@type":"SingleFamilyResidence","address":{"streetAddress":"Apo Abuja Phase 2 Abuja"}}</script>' +
+            'Marketed By Heaven Justice Realty Limited' +
+            '<img src="https://images.privateproperty.com.ng/large/family-standard-furnished-4-bedrooms-semi-detached-aaa.jpg">' +
+            '<img src="https://privateproperty.ng/assets/launcher-icon-60.png">',
+        'https://privateproperty.ng/listings/4-bedroom-semi-detached-duplex-for-rent-villa-nova-7PDQJW'
+    );
+    assert.strictEqual(pp.intent, 'rent');
+    assert.strictEqual(pp.price_ngn, 14000000);
+    assert.ok(/villa nova/i.test(pp.address), pp.address);
+    assert.ok(/ceder crest|cedar crest/i.test(pp.address), pp.address);
+    assert.ok(/heaven justice/i.test(pp.agent_name), pp.agent_name);
+    assert.ok(pp.images.some((u) => /privateproperty\.com\.ng\/large\//.test(u)), pp.images);
+    assert.ok(!pp.images.some((u) => /launcher-icon/.test(u)), pp.images);
+}
+
+{
+    const { extractFromHtml } = require('./listingFetch');
+    const jiji = extractFromHtml(
+        '<title>Elite-Villas Asokoro -Abuja. Premium Living in Abuja. - Fortview Properties ▷ Price: ₦ 198,750,000 on Jiji.ng [Asokoro]</title>' +
+            '<meta property="og:title" content="Elite-Villas Asokoro -Abuja. Premium Living in Abuja.">' +
+            '<meta property="og:image" content="https://pictures-nigeria.jijistatic.net/204353125_MzAwLTQwMC0wZDZhODE5YjY1.jpg">' +
+            'advert-price-view-value">₦ 198,750,000 Outright' +
+            '<img src="https://pictures-nigeria.jijistatic.net/204353125_MTIwMC0xNjAwLTBkNmE4MTliNjU.webp">' +
+            '<img src="https://pictures-nigeria.jijistatic.net/204353126_MzAwLTQwMC1mZWQ4MTY3YjEy.webp">',
+        'https://jiji.ng/asokoro/land-and-plots-for-sale/elite-villas-asokoro-3p705DXblRpJOoaDaUpS3Cvc.html'
+    );
+    assert.strictEqual(jiji.price_ngn, 198750000);
+    assert.ok(/fortview/i.test(jiji.agent_name), jiji.agent_name);
+    assert.ok(/asokoro/i.test(jiji.address), jiji.address);
+    assert.ok(/elite/i.test(jiji.address), jiji.address);
+    assert.ok(jiji.images.some((u) => /204353125_MTIwMC/.test(u)), jiji.images);
+    assert.ok(!jiji.images.some((u) => /204353125_MzAw/.test(u)), jiji.images);
+}
+
 console.log('listingFetch.test.js ok');

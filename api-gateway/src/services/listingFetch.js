@@ -88,6 +88,10 @@ const SKIP_SLUG_WORDS = new Set([
     'for',
     'with',
     'near',
+    'semi',
+    'detached',
+    'premium',
+    'living',
 ]);
 
 function parseListingUrl(rawUrl) {
@@ -106,7 +110,10 @@ function parseListingUrl(rawUrl) {
     const last = tokens[tokens.length - 1] || '';
     if (/^[a-z0-9]{4,10}$/i.test(last) && /\d/.test(last) && /[a-z]/i.test(last)) {
         tokens.pop();
+    } else if (/^[a-z0-9]{12,}$/i.test(last) && /\d/.test(last)) {
+        tokens.pop();
     }
+    if (/^\d{5,}$/.test(tokens[0] || '')) tokens.shift();
     // WordPress duplicate slugs end in -2, -3, -4. That is not a district name.
     if (/^\d{1,2}$/.test(tokens[tokens.length - 1] || '')) {
         tokens.pop();
@@ -121,6 +128,13 @@ function parseListingUrl(rawUrl) {
     for (const part of parts) {
         const t = decodeURIComponent(part).toLowerCase();
         if (INTENT_MAP[t]) intent = INTENT_MAP[t];
+        else if (/for-rent|to-let|short-let/.test(t)) intent = 'rent';
+        else if (/for-sale|for-sell/.test(t)) intent = 'sale';
+        if (/\bland\b|plots?/.test(t) && !propertyType) propertyType = 'land';
+        if (/-district$/.test(t)) locationTokens.push(titleCase(t.replace(/-/g, ' ')));
+        if (/^(asokoro|lugbe|lekki|gwarinpa|maitama|apo|ikoyi|ajah)$/.test(t)) {
+            locationTokens.push(titleCase(t));
+        }
     }
 
     for (let i = 0; i < tokens.length; i += 1) {
@@ -213,14 +227,86 @@ function extractJsonLd(html) {
     return out;
 }
 
-function pickPrice(text) {
-    const m = String(text || '').match(/(?:₦|NGN\s*)\s*([\d,]+(?:\.\d+)?)/i);
-    if (!m) return null;
-    const n = Number(m[1].replace(/,/g, ''));
-    return Number.isFinite(n) && n > 0 ? n : null;
+function nairaMultiplier(suffix) {
+    const s = String(suffix || '')
+        .trim()
+        .toLowerCase();
+    if (/^(bn|billion)s?$/.test(s)) return 1_000_000_000;
+    if (/^(m|mn|million)s?$/.test(s)) return 1_000_000;
+    if (/^(k|thousand)s?$/.test(s)) return 1_000;
+    return 1;
 }
 
-const SKIP_IMAGE = /logo|icon|avatar|placeholder|sprite|favicon|gravatar|css-images|\/poi\/|fullsizerender/i;
+/** Parse ₦320M / ₦ 320,000,000 / NGN 320 million. First-digit-only match is how ₦320M became ₦320. */
+function parseNairaAmounts(text) {
+    const blob = String(text || '');
+    const out = [];
+    const push = (n, suffix, ctx) => {
+        if (!Number.isFinite(n) || n <= 0) return;
+        const value = n * nairaMultiplier(suffix);
+        if (value <= 0) return;
+        out.push({ value, ctx: String(ctx || '').toLowerCase() });
+    };
+    const re =
+        /(?:₦|&\#8358;|NGN\s*)\s*([\d,]+(?:\.\d+)?)\s*(bn|billion|mn|million|m|k|thousand)?s?\b/gi;
+    let m;
+    while ((m = re.exec(blob))) {
+        const raw = String(m[1]);
+        const n = Number(raw.replace(/,/g, ''));
+        const suffix = m[2];
+        if (!suffix && !raw.includes(',') && n < 1000) continue;
+        push(n, suffix, blob.slice(m.index, m.index + 48));
+    }
+    const compact = /(?:rent[-:\s]+)?(?:n|ngn)\s*(\d+(?:\.\d+)?)\s*(m|mn|million|k)\b/gi;
+    while ((m = compact.exec(blob))) {
+        push(Number(m[1]), m[2], blob.slice(m.index, m.index + 40));
+    }
+    return out;
+}
+
+function pickPrice(text, { sale = true } = {}) {
+    const hits = parseNairaAmounts(text);
+    if (!hits.length) return null;
+    const min = sale ? 1_500_000 : 50_000;
+    const max = 50_000_000_000;
+    const plausible = hits.filter((h) => h.value >= min && h.value <= max);
+    if (!plausible.length) return null;
+    const annual = plausible.find((h) => /per annum|per year|\/year|outright/i.test(h.ctx));
+    if (annual) return annual.value;
+    return plausible[0].value;
+}
+
+function extractListingPin(html) {
+    const blob = String(html || '');
+    const quoted = blob.match(
+        /marker_lat(?:&quot;|")\s*:\s*(?:&quot;|")(-?\d+\.\d+)(?:&quot;|")[\s\S]{0,160}?marker_lng(?:&quot;|")\s*:\s*(?:&quot;|")(-?\d+\.\d+)/i
+    );
+    if (quoted) {
+        const lat = Number(quoted[1]);
+        const lng = Number(quoted[2]);
+        if (Number.isFinite(lat) && Number.isFinite(lng)) return { lat, lng };
+    }
+    const maps = blob.match(/google\.com\/maps\/@(-?\d+\.\d+),(-?\d+\.\d+)/i);
+    if (maps) {
+        const lat = Number(maps[1]);
+        const lng = Number(maps[2]);
+        if (Number.isFinite(lat) && Number.isFinite(lng)) return { lat, lng };
+    }
+    return { lat: null, lng: null };
+}
+
+function coordsFromJsonLd(node) {
+    if (!node || typeof node !== 'object') return { lat: null, lng: null };
+    const geo = node.geo || {};
+    const addr = node.address && typeof node.address === 'object' ? node.address : {};
+    const lat = Number(geo.latitude ?? geo.lat ?? addr.lat ?? addr.latitude);
+    const lng = Number(geo.longitude ?? geo.lng ?? geo.lon ?? addr.lng ?? addr.longitude);
+    if (Number.isFinite(lat) && Number.isFinite(lng)) return { lat, lng };
+    return { lat: null, lng: null };
+}
+
+const SKIP_IMAGE =
+    /logo|icon|avatar|placeholder|sprite|favicon|gravatar|css-images|\/poi\/|fullsizerender|marker\.jpg|privacy-by-pro|cropped-aceintel|launcher-icon|\/profiles\/|\/thumbs\/|\/branded\//i;
 const RELATED_SOCIAL = /pinterest\.com|facebook\.com|twitter\.com|wa\.me/i;
 const SIZE_SUFFIX = /-\d{2,4}x\d{2,4}(?=\.[a-z]+$)/i;
 
@@ -242,7 +328,7 @@ function isListingPhotoUrl(u) {
     if (!u || !/^https?:\/\//i.test(u)) return false;
     if (SKIP_IMAGE.test(u) || RELATED_SOCIAL.test(u)) return false;
     if (!/\.(jpe?g|png|webp)(\?|$)/i.test(u.split('?')[0])) return false;
-    if (/\/themes\/|\/sass\/|\/cache\//i.test(u)) return false;
+    if (/\/themes\/|\/sass\/|\/cache\/|\/assets\//i.test(u)) return false;
     return true;
 }
 
@@ -257,16 +343,38 @@ function pushPhoto(images, raw, baseUrl) {
     if (!images.includes(full)) images.push(full);
 }
 
+function extractNpcGallery(html, baseUrl) {
+    const id =
+        (String(baseUrl || '').match(/\/(\d{5,})-/) || [])[1] ||
+        (String(html || '').match(/properties\/images\/(\d{5,})\//) || [])[1];
+    if (!id) return [];
+    const names = [];
+    const re = /([0-9a-f]{12,}-[a-z0-9-]*for-(?:rent|sale)[a-z0-9-]*)/gi;
+    for (const m of String(html || '').matchAll(re)) {
+        if (!names.includes(m[1])) names.push(m[1]);
+    }
+    const out = [];
+    for (const name of names) {
+        pushPhoto(out, `https://images.nigeriapropertycentre.com/properties/images/${id}/${name}.webp`, baseUrl);
+    }
+    return out;
+}
+
 function extractGalleryImages(html, baseUrl) {
     const gallery = [];
     const blob = String(html || '');
-    // WP Residence / prettyPhoto: <a href=https://... rel=prettyPhoto class=prettygalery>
+    for (const u of extractNpcGallery(html, baseUrl)) {
+        if (!gallery.includes(u)) gallery.push(u);
+    }
     const galleryRe =
         /<a\b[^>]*href=["']?([^"'\s>]+)["']?[^>]*(?:prettyPhoto|prettygalery|lightbox_trigger)|<a\b[^>]*(?:prettyPhoto|prettygalery|lightbox_trigger)[^>]*href=["']?([^"'\s>]+)/gi;
     for (const m of blob.matchAll(galleryRe)) {
         pushPhoto(gallery, m[1] || m[2], baseUrl);
     }
-    if (gallery.length) return gallery.slice(0, 8);
+    for (const m of blob.matchAll(/(?:data-src|data-lazy-src|srcset)=["']([^"']+\.(?:jpe?g|png|webp))/gi)) {
+        pushPhoto(gallery, m[1], baseUrl);
+    }
+    if (gallery.length) return preferGalleryPhotos(gallery, baseUrl).slice(0, 8);
 
     const fallback = [];
     const og = metaContent(blob, 'og:image') || metaContent(blob, 'twitter:image');
@@ -277,15 +385,91 @@ function extractGalleryImages(html, baseUrl) {
     for (const m of blob.matchAll(/<img\b[^>]*\bsrc=["']?([^"'\s>]+)/gi)) {
         pushPhoto(fallback, m[1], baseUrl);
     }
-    return fallback.slice(0, 8);
+    return preferGalleryPhotos(fallback, baseUrl).slice(0, 8);
+}
+
+function preferGalleryPhotos(images, baseUrl) {
+    const list = images || [];
+    const npc = list.filter((u) => /\/properties\/images\/\d+\//i.test(u) && !/\/thumbs\//i.test(u));
+    if (npc.length) return npc;
+    const aceintel = list.filter((u) => /\/listing-uploads\/gallery\//i.test(u));
+    if (aceintel.length) return aceintel;
+    const pp = list.filter((u) => /images\.privateproperty\.com\.ng\/large\//i.test(u));
+    if (pp.length) return pp;
+    const jiji = list.filter((u) => /jijistatic\.net\/\d+_/.test(u) && !/_MjAwLTIwMC/i.test(u));
+    if (jiji.length) {
+        const score = (u) => {
+            if (/_MTIwMC|_ODAw|_NjIw|1200|800/i.test(u)) return 3;
+            if (/_MzAw|_MjAw/i.test(u)) return 1;
+            return 2;
+        };
+        const byId = new Map();
+        for (const u of jiji) {
+            const id = (String(u).match(/jijistatic\.net\/(\d+)_/i) || [])[1] || u;
+            const prev = byId.get(id);
+            if (!prev || score(u) > score(prev)) byId.set(id, u);
+        }
+        return [...byId.values()];
+    }
+    return list.filter((u) => !/\/thumbs\/|og-/i.test(u) || list.length <= 2);
 }
 
 function stripTags(s) {
     return decodeHtml(String(s || '').replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
 }
 
-function extractPropertyAddress(html) {
+function addressSpecificity(s) {
+    const t = String(s || '');
+    if (!t) return -1;
+    let n = t.length;
+    if (/\b(estate|villa|hospital|close|crescent|avenue|street|road|phase|district)\b/i.test(t)) n += 80;
+    return n;
+}
+
+function preferAddress(a, b) {
+    if (!a) return b || null;
+    if (!b) return a;
+    return addressSpecificity(a) >= addressSpecificity(b) ? a : b;
+}
+
+function extractPropertyAddress(html, baseUrl) {
     const blob = String(html || '');
+    const street = metaContent(blob, 'og:street-address');
+    const locality = metaContent(blob, 'og:locality');
+    const region = metaContent(blob, 'og:region');
+    const country = metaContent(blob, 'og:country-name');
+    const ogBits = [street, locality, region, country].filter(Boolean);
+    if (ogBits.length >= 2) return uniqueTokens(ogBits).join(', ');
+    if (/jiji\.ng/i.test(String(baseUrl || ''))) {
+        const title = metaContent(blob, 'og:title') || '';
+        const head = title.split(/[.|]/)[0] || '';
+        const cleaned = head
+            .replace(/\s*[-–]\s*/g, ' ')
+            .replace(/[-_]+/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+        if (cleaned.length > 4) {
+            return /nigeria/i.test(cleaned) ? cleaned : `${cleaned}, Nigeria`;
+        }
+    }
+    const mapsAddr = blob.match(/maps\.google\.com\/maps\?daddr=([^"'&]+)/i);
+    if (mapsAddr) {
+        try {
+            const decoded = decodeHtml(decodeURIComponent(mapsAddr[1].replace(/\+/g, ' '))).trim();
+            if (decoded.length > 4) return decoded;
+        } catch {
+            /* ignore */
+        }
+    }
+    const locLine = blob.match(
+        /<p>\s*([A-Za-z][^<,]{2,40},\s*[A-Za-z][^<,]{2,40},\s*Nigeria)\s*<\/p>/i
+    );
+    if (locLine) return decodeHtml(locLine[1]).trim();
+    const title = metaContent(blob, 'og:title') || '';
+    const titled = title.replace(/\s*[-–|].*$/, '').match(/,\s*([^₦]{6,80}?)(?:\s*$)/);
+    if (titled && /lugbe|asokoro|apo|lekki|abuja|lagos/i.test(titled[1])) {
+        return decodeHtml(titled[1]).replace(/\s+/g, ' ').trim();
+    }
     const area =
         (blob.match(/Area:\s*(?:<[^>]+>\s*)*([A-Za-z][A-Za-z-]{1,40})/i) || [])[1] || null;
     const city =
@@ -296,10 +480,18 @@ function extractPropertyAddress(html) {
 
 function inferIntentFromText(text) {
     const blob = String(text || '');
-    if (/\b(for\s+sale|available for sale|buying properties|houses in sales|house[s]? in sales)\b/i.test(blob)) {
-        return 'sale';
+    const rent = /\b(for\s+rent|to let|short[- ]?let|per annum|per year|\/year)\b/i.test(blob);
+    const sale = /\b(for\s+sale|available for sale|plots? for sale|outright|land-and-plots-for-sale)\b/i.test(
+        blob
+    );
+    if (rent && !sale) return 'rent';
+    if (sale && !rent) return 'sale';
+    if (rent && sale) {
+        const head = blob.slice(0, 280);
+        if (/\bfor\s+rent\b/i.test(head)) return 'rent';
+        if (/\bfor\s+sale\b/i.test(head)) return 'sale';
+        return 'rent';
     }
-    if (/\b(for\s+rent|to let|short[- ]?let)\b/i.test(blob)) return 'rent';
     return null;
 }
 
@@ -315,34 +507,59 @@ function extractFromHtml(html, baseUrl) {
     let jsonPrice = null;
     let jsonAddress = null;
     let jsonAgent = null;
+    let jsonLat = null;
+    let jsonLng = null;
     for (const node of extractJsonLd(html)) {
         const t = node['@type'] || node.type;
         const types = Array.isArray(t) ? t.map(String) : [String(t || '')];
-        const isListing = types.some((x) => /product|residence|house|apartment|place|offer|realestate/i.test(x));
-        if (!isListing && !node.offers && !node.name) continue;
+        const isOfferNode = types.some((x) => /product|residence|house|apartment|place|offer|realestate/i.test(x));
+        if (!isOfferNode && !node.offers && !node.name && !node.address && !node.geo) continue;
         if (node.name) jsonTitle = String(node.name);
         const addr = node.address;
         if (typeof addr === 'string') jsonAddress = addr;
         else if (addr && typeof addr === 'object') {
-            jsonAddress = [addr.streetAddress, addr.addressLocality, addr.addressRegion].filter(Boolean).join(', ');
+            jsonAddress =
+                addr.streetAddress ||
+                addr.address ||
+                [addr.streetAddress, addr.addressLocality, addr.addressRegion].filter(Boolean).join(', ') ||
+                jsonAddress;
         }
-        const offers = node.offers || node;
-        const price = offers.price || offers.lowPrice || node.price;
-        if (price) {
-            const n = Number(String(price).replace(/[^\d.]/g, ''));
-            if (Number.isFinite(n) && n > 0) jsonPrice = n;
+        const pin = coordsFromJsonLd(node);
+        if (pin.lat != null) {
+            jsonLat = pin.lat;
+            jsonLng = pin.lng;
         }
-        const sellerNode = node.seller || node.brand || node.offeredBy || offers.seller;
+        if (Array.isArray(node.photos)) {
+            for (const p of node.photos) pushPhoto(images, p, baseUrl);
+        }
+        const imgs = node.image;
+        if (typeof imgs === 'string') pushPhoto(images, imgs, baseUrl);
+        else if (Array.isArray(imgs)) {
+            for (const p of imgs) pushPhoto(images, typeof p === 'string' ? p : p && p.url, baseUrl);
+        }
+        const offers = node.offers || (isOfferNode ? node : null);
+        const price = offers && (offers.price || offers.lowPrice || node.price);
+        if (price != null && price !== '') {
+            const raw = String(price).trim();
+            let n = null;
+            if (/^\d+(\.\d+)?e[+-]?\d+$/i.test(raw)) n = Number(raw);
+            else n = pickPrice(raw, { sale: false }) || Number(raw.replace(/[^\d.eE+-]/g, ''));
+            if (Number.isFinite(n) && n >= 50_000 && n <= 50_000_000_000) jsonPrice = n;
+        }
+        const sellerNode = node.seller || node.brand || node.offeredBy || (offers && offers.seller);
         if (sellerNode && !jsonAgent) {
             const name = typeof sellerNode === 'string' ? sellerNode : sellerNode.name;
             if (name && String(name).trim().length > 2) jsonAgent = String(name).trim();
         }
     }
-    const marketedAlt = String(html || '').match(
-        /Marketed\s+by[\s\S]{0,500}?<img[^>]+alt=["']([^"']{3,80})["']/i
-    );
+    const pagePin = extractListingPin(html);
+    const lat = jsonLat != null ? jsonLat : pagePin.lat;
+    const lng = jsonLng != null ? jsonLng : pagePin.lng;
+    const marketedAlt =
+        String(html || '').match(/Marketed\s+by[\s\S]{0,1500}?<img[^>]+alt=["']([^"']{3,80})["']/i) ||
+        String(html || '').match(/<img[^>]+alt=["']([^"']{3,80})["'][^>]*>[\s\S]{0,400}?Marketed\s+by/i);
     const marketedHref = String(html || '').match(
-        /Marketed\s+by[\s\S]{0,800}?<a[^>]+href=["']\/agents\/([^"'/?#]+)["']/i
+        /Marketed\s+by[\s\S]{0,1500}?<a[^>]+href=["']\/(?:agents|estate-agents)\/([^"'/?#]+)["']/i
     );
     const marketedText =
         String(html || '').match(/Marketed\s+by[:\s]+<[^>]+>([^<]{3,80})/i) ||
@@ -350,32 +567,50 @@ function extractFromHtml(html, baseUrl) {
     const fromHref = marketedHref
         ? titleCase(decodeURIComponent(marketedHref[1]).replace(/-\d+$/, '').replace(/-/g, ' '))
         : null;
+    const hostName = String(html || '').match(/class=["']host-name["'][^>]*>\s*([^<]{3,80})/i);
+    const docTitle = stripTags((String(html || '').match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1]);
+    const titleAgent = String(docTitle || title || jsonTitle || '').match(
+        /\s[-–]\s([A-Z][A-Za-z0-9&.' ]{2,60}?)\s*[▷>|]/
+    );
+    const cleanedText = marketedText
+        ? decodeHtml(marketedText[1]).replace(/\s+/g, ' ').trim()
+        : null;
+    const genericAgent = /^(agency|agent|view|contact|see agent|see agency|more)$/i;
     const agentName =
         jsonAgent ||
         (marketedAlt && decodeHtml(marketedAlt[1]).replace(/\s+/g, ' ').trim()) ||
-        (marketedText && decodeHtml(marketedText[1]).replace(/\s+/g, ' ').trim()) ||
+        (cleanedText && !genericAgent.test(cleanedText) ? cleanedText : null) ||
+        (hostName && decodeHtml(hostName[1]).replace(/\s+/g, ' ').trim()) ||
         fromHref ||
+        (titleAgent && titleAgent[1].trim()) ||
         null;
 
     const pageText = stripTags(String(html || '').slice(0, 20000));
     const blob = `${title || ''} ${description || ''} ${jsonTitle || ''} ${pageText}`;
     const bedM = blob.match(/(\d+)\s*(?:bed|beds|bedroom|bedrooms)\b/i);
     const bathM = blob.match(/(\d+)\s*(?:bath|baths|bathroom|bathrooms)\b/i);
-    const price = jsonPrice || pickPrice(title) || pickPrice(description) || pickPrice(String(html).slice(0, 80000));
+    const sale = inferIntentFromText(blob) !== 'rent';
+    const price =
+        jsonPrice ||
+        pickPrice(title, { sale }) ||
+        pickPrice(description, { sale }) ||
+        pickPrice(String(html).slice(0, 80000), { sale });
     const { extractPaymentSignals } = require('./l1ReportBlocks');
-    const address = jsonAddress || extractPropertyAddress(html);
+    const address = preferAddress(extractPropertyAddress(html, baseUrl), jsonAddress);
 
     return {
         title: decodeHtml(jsonTitle || title),
         description: decodeHtml(description),
         address,
-        images: images.slice(0, 8),
+        images: preferGalleryPhotos(images, baseUrl).slice(0, 8),
         bedrooms: bedM ? Number(bedM[1]) : null,
         bathrooms: bathM ? Number(bathM[1]) : null,
         price_ngn: price,
         intent: inferIntentFromText(blob),
         payment_signals: extractPaymentSignals(blob),
         agent_name: agentName,
+        lat,
+        lng,
     };
 }
 
@@ -473,6 +708,8 @@ function mergeListingFacts(urlFacts, htmlFacts) {
         fetched: Boolean(b.title || (b.images && b.images.length)),
         payment_signals: b.payment_signals || null,
         agent_name: b.agent_name || null,
+        lat: b.lat != null ? Number(b.lat) : null,
+        lng: b.lng != null ? Number(b.lng) : null,
         pin_precision: /\b(plot|street|road|crescent|avenue|close|drive)\b/i.test(String(b.address || ''))
             ? 'address'
             : area
@@ -501,4 +738,7 @@ module.exports = {
     extractGalleryImages,
     mergeListingFacts,
     fetchPublicListing,
+    parseNairaAmounts,
+    pickPrice,
+    extractListingPin,
 };

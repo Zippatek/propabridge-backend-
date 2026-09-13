@@ -137,6 +137,18 @@ const {
 }
 
 {
+    const similarOnly = buildCompetingClaim({
+        dupListing: { status: 'complete', count: 2, listings: [] },
+        dupPins: { status: 'complete', count: 0 },
+        samePhotos: { status: 'complete', count: 0, matches: [] },
+        sellerRisk: { seller: { sources: [] }, estate: { sources: [] } },
+    });
+    assert.ok(/similar properties/i.test(similarOnly.text));
+    assert.ok(/not proof it is the same plot/i.test(similarOnly.text));
+    assert.notStrictEqual(similarOnly.status, 'Evidence found');
+}
+
+{
     const pack = buildLawyerPack({ recommendL2: true });
     assert.strictEqual(pack.searches.length, 4);
     assert.strictEqual(pack.searches.join('\n'), LAWYER_SEARCHES.join('\n'));
@@ -154,7 +166,8 @@ const {
         sellerName: null,
     });
     assert.strictEqual(failed.status, 'Could not verify');
-    assert.ok(/Bedrock 400/i.test(failed.text));
+    assert.ok(!/Bedrock 400/i.test(failed.text));
+    assert.ok(/could not be read/i.test(failed.text));
     assert.ok(!/Buyer Name/.test(JSON.stringify(failed.rows)));
 }
 

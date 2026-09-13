@@ -114,6 +114,28 @@ function tidyAdvertArea(raw) {
     return s || String(raw).trim();
 }
 
+function inferNigerianCity(text) {
+    const s = String(text || '');
+    if (!s.trim()) return null;
+    if (
+        /\b(lekki|ikoyi|ajah|ikeja|yaba|surulere|victoria island|banana island|oniru|osborne|sangotedo|magodo|gbagada|maryland|festac|apapa|lagos island|chevron|lekki phase)\b/i.test(
+            s
+        ) ||
+        /\blagos\b/i.test(s)
+    ) {
+        return 'Lagos';
+    }
+    if (
+        /\b(maitama|asokoro|gwarinpa|wuse|garki|jabi|katampe|lokogoma|lugbe|kubwa|guzape|mabushi|wuye|jahi|apo|abuja|fct)\b/i.test(
+            s
+        )
+    ) {
+        return 'Abuja';
+    }
+    if (/\b(port harcourt|portharcourt)\b/i.test(s)) return 'Port Harcourt';
+    return null;
+}
+
 function extractPaymentSignals(text) {
     const blob = String(text || '');
     return {
@@ -200,9 +222,7 @@ function buildDocumentTable({ documents, row, listing, sellerName }) {
             rows: [],
             holder_mismatch: false,
             missing_file_number: Boolean(documents.missing_file_number),
-            text: documents.fail_reason
-                ? `Documents were uploaded but could not be read: ${documents.fail_reason}. This is a text comparison only, not a registry confirmation.`
-                : 'Documents were uploaded but the text could not be read in this pass. This is a text comparison only, not a registry confirmation.',
+            text: 'Documents were uploaded but the text could not be read in this pass. This is a text comparison only, not a registry confirmation.',
         };
     }
 
@@ -441,7 +461,6 @@ function buildCompetingClaim({ dupListing, dupPins, samePhotos, sellerRisk }) {
 
     const dupCount = dupListing && dupListing.status === 'complete' ? Number(dupListing.count) || 0 : 0;
     if (dupListing && dupListing.status === 'complete' && dupCount > 0) {
-        concern = true;
         bits.push(
             `We found ${dupCount} other public advert${dupCount === 1 ? '' : 's'} for similar properties in this area. That is not proof it is the same plot — compare the prices and the named contact.`
         );
@@ -525,6 +544,7 @@ module.exports = {
     haversineMeters,
     parseSurveyCoordinates,
     tidyAdvertArea,
+    inferNigerianCity,
     extractPaymentSignals,
     buildDocumentTable,
     buildSurveyVsPin,
