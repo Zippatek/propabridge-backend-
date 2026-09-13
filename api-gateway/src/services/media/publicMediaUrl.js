@@ -191,11 +191,13 @@ function toPublicMediaUrl(url) {
         if (host === 'storage.googleapis.com' || host.endsWith('.storage.googleapis.com')) {
             return null;
         }
+        if (host.endsWith('.s3.amazonaws.com') || host.includes('.s3.')) {
+            const objectPath = u.pathname.replace(/^\/+/, '');
+            return listingsPublicUrl(objectPath) || trimmed;
+        }
         if (
-            host.endsWith('.s3.amazonaws.com') ||
             host === CDN_DOMAIN ||
             host.endsWith('.cloudfront.net') ||
-            host.includes('.s3.') ||
             host.endsWith('.googleusercontent.com') ||
             host === 'images.unsplash.com'
         ) {

@@ -15,6 +15,11 @@
 'use strict';
 
 const MAX_PHOTOS = 3;
+const MAX_CANDIDATES = 8;
+
+function isPdfBuffer(buf) {
+    return Boolean(buf && buf.length >= 4 && buf.subarray(0, 4).toString('ascii') === '%PDF');
+}
 
 /** Findings a buyer should see as a caution rather than a pass. */
 const CAUTION_VERDICTS = new Set(['stock_or_marketing', 'ai_generated', 'screenshot_or_reshoot']);
@@ -64,13 +69,19 @@ async function analyzeOnePhoto(url, claim) {
     const { fetchUrlBuffer } = require('./captureVisionGate');
     const { converseJson } = require('./bedrock');
 
+    if (/\.pdf(\?|$)/i.test(String(url || ''))) {
+        return { url, status: 'not_run', note: 'skipped pdf', skipped: true };
+    }
     const { toPublicMediaUrl } = require('./media/publicMediaUrl');
     const fetchUrl = toPublicMediaUrl(url) || url;
     const buffer = await fetchUrlBuffer(fetchUrl, { maxBytes: 6_000_000 });
     if (!buffer) {
         return { url: fetchUrl, status: 'not_run', note: 'could not download photo' };
     }
-    const mimeType = /\.png(\?|$)/i.test(url) ? 'image/png' : 'image/jpeg';
+    if (isPdfBuffer(buffer)) {
+        return { url: fetchUrl, status: 'not_run', note: 'skipped pdf', skipped: true };
+    }
+    const mimeType = /\.png(\?|$)/i.test(url) ? 'image/png' : /webp/i.test(url) ? 'image/webp' : 'image/jpeg';
     try {
         const out = await converseJson({
             prompt: buildPrompt(claim),
@@ -113,7 +124,9 @@ async function analyzeOnePhoto(url, claim) {
  * }>}
  */
 async function analyzeListingPhotos(photoUrls = [], claim = {}) {
-    const urls = (photoUrls || []).filter((u) => /^https?:\/\//i.test(String(u || ''))).slice(0, MAX_PHOTOS);
+    const urls = (photoUrls || [])
+        .filter((u) => /^https?:\/\//i.test(String(u || '')))
+        .filter((u) => !/\.pdf(\?|$)/i.test(String(u)));
     if (!urls.length) {
         return { status: 'no_photos', analyzed: 0, photos: [], concerns: [], contradicts_claim: false, suspect: false };
     }
@@ -124,7 +137,7 @@ async function analyzeListingPhotos(photoUrls = [], claim = {}) {
             status: 'not_run',
             note: 'vision not configured',
             analyzed: 0,
-            photos: urls.map((url) => ({ url, status: 'not_run' })),
+            photos: urls.slice(0, MAX_PHOTOS).map((url) => ({ url, status: 'not_run' })),
             concerns: [],
             contradicts_claim: false,
             suspect: false,
@@ -132,9 +145,17 @@ async function analyzeListingPhotos(photoUrls = [], claim = {}) {
     }
 
     const photos = [];
-    for (const url of urls) {
+    let novaCalls = 0;
+    for (const url of urls.slice(0, MAX_CANDIDATES)) {
+        if (photos.filter((p) => p.status === 'complete').length >= MAX_PHOTOS) break;
         // Sequential: Nova Pro RPM on this account is low enough that a burst throttles.
-        photos.push(await analyzeOnePhoto(url, claim));
+        const one = await analyzeOnePhoto(url, claim);
+        if (one.skipped) continue;
+        photos.push(one);
+        if (one.status === 'complete' || !/could not download/i.test(one.note || '')) {
+            novaCalls += 1;
+        }
+        if (novaCalls >= MAX_PHOTOS) break;
     }
 
     const done = photos.filter((p) => p.status === 'complete');
@@ -143,10 +164,15 @@ async function analyzeListingPhotos(photoUrls = [], claim = {}) {
     const concerns = done
         .filter((p) => p.concern && (CAUTION_VERDICTS.has(p.verdict) || p.matches_claim === false))
         .map((p) => p.concern);
+    const failNotes = photos.map((p) => p.note).filter(Boolean);
 
     return {
         status: done.length ? 'complete' : 'not_run',
-        note: done.length ? undefined : 'vision returned no usable result',
+        note: done.length
+            ? undefined
+            : failNotes[0]
+              ? `vision failed: ${String(failNotes[0]).slice(0, 160)}`
+              : 'vision failed: no usable result',
         analyzed: done.length,
         photos,
         concerns: Array.from(new Set(concerns)).slice(0, 3),
@@ -179,7 +205,9 @@ function photoText(result, photoCount) {
 
 module.exports = {
     MAX_PHOTOS,
+    MAX_CANDIDATES,
     analyzeListingPhotos,
     analyzeOnePhoto,
     photoText,
+    isPdfBuffer,
 };

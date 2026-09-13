@@ -27,6 +27,18 @@ function mimeToFormat(mime) {
     return 'jpeg';
 }
 
+function mimeToDocumentFormat(mime, url) {
+    const m = String(mime || '').toLowerCase();
+    const path = String(url || '').toLowerCase();
+    if (m.includes('pdf') || path.endsWith('.pdf')) return 'pdf';
+    if (m.includes('html') || path.endsWith('.html')) return 'html';
+    if (m.includes('csv')) return 'csv';
+    if (m.includes('text/plain') || path.endsWith('.txt')) return 'txt';
+    if (m.includes('msword') || path.endsWith('.doc')) return 'doc';
+    if (m.includes('wordprocessingml') || path.endsWith('.docx')) return 'docx';
+    return null;
+}
+
 function parseJsonFromModel(raw) {
     const text = String(raw || '')
         .trim()
@@ -120,13 +132,18 @@ function extractText(resp) {
 async function converse({
     prompt,
     images = [],
+    documents = [],
     tier = 'text',
     maxTokens = 2048,
     temperature = 0.2,
     system,
     model,
 } = {}) {
-    const modelId = model || (tier === 'vision' || (images && images.length) ? NOVA_PRO : NOVA_LITE);
+    const modelId =
+        model ||
+        (tier === 'vision' || (images && images.length) || (documents && documents.length)
+            ? NOVA_PRO
+            : NOVA_LITE);
     const content = [];
     for (const img of images || []) {
         if (!img || !img.bytes) continue;
@@ -134,6 +151,24 @@ async function converse({
         content.push({
             image: {
                 format: mimeToFormat(img.mimeType),
+                source: { bytes: buf.toString('base64') },
+            },
+        });
+    }
+    for (const doc of documents || []) {
+        if (!doc || !doc.bytes) continue;
+        const buf = Buffer.isBuffer(doc.bytes) ? doc.bytes : Buffer.from(doc.bytes);
+        const format = mimeToDocumentFormat(doc.mimeType, doc.name || doc.url);
+        if (!format) continue;
+        content.push({
+            document: {
+                format,
+                name:
+                    String(doc.name || 'document')
+                        .replace(/[^A-Za-z0-9 _\-()[\]]/g, ' ')
+                        .replace(/\s+/g, ' ')
+                        .trim()
+                        .slice(0, 80) || 'document',
                 source: { bytes: buf.toString('base64') },
             },
         });
@@ -173,4 +208,5 @@ module.exports = {
     converseJson,
     parseJsonFromModel,
     mimeToFormat,
+    mimeToDocumentFormat,
 };

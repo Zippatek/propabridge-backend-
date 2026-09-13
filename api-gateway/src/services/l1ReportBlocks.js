@@ -150,8 +150,11 @@ function hasSurveyUpload(documents) {
 /**
  * 3-row OCR table vs seller / advert. Missing file number is a hard legal ask.
  */
-function buildDocumentTable({ documents, row, listing }) {
-    const seller = String(row.seller_name || row.seller_details || '').trim() || '—';
+function buildDocumentTable({ documents, row, listing, sellerName }) {
+    const seller =
+        sellerName !== undefined
+            ? String(sellerName || '').trim() || '—'
+            : String((row && row.seller_name) || (row && row.seller_details) || '').trim() || '—';
     const advertised =
         String(
             (listing && (listing.address || listing.area || listing.title)) ||
@@ -329,8 +332,8 @@ function buildSurveyVsPin({ documents, lat, lng }) {
     };
 }
 
-function buildPaymentHygiene({ row, listing }) {
-    const sellerName = String(row.seller_name || '').trim();
+function buildPaymentHygiene({ row, listing, sellerName: resolvedSeller }) {
+    const sellerName = String(resolvedSeller || row.seller_name || '').trim();
     const sellerPhone = String(row.seller_phone || '').trim();
     const sellerBlob = [row.seller_details, row.seller_name, row.seller_phone, row.buyer_notes]
         .filter(Boolean)
@@ -351,14 +354,15 @@ function buildPaymentHygiene({ row, listing }) {
     let status = 'Verified';
     const evidence = [];
 
-    if (!sellerName && !sellerPhone && !row.seller_details) {
+    const displaySeller = sellerName || sellerPhone || (resolvedSeller !== undefined ? '' : row.seller_details);
+    if (!displaySeller) {
         bits.push('No seller name or phone was supplied, so we could not check who is collecting the money.');
         status = 'Could not verify';
     } else {
         bits.push(
             sellerName && sellerPhone
                 ? `Seller given as ${sellerName}, ${sellerPhone}.`
-                : `Seller given as ${sellerName || sellerPhone || String(row.seller_details).slice(0, 80)}.`
+                : `Seller given as ${sellerName || sellerPhone || String(displaySeller).slice(0, 80)}.`
         );
     }
 

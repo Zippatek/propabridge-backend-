@@ -179,7 +179,7 @@ const DEFAULT_LIMITS = [
 function customerReport(row) {
     const json = row.report_json && typeof row.report_json === 'object' ? row.report_json : {};
     const pay = json.payment && typeof json.payment === 'object' ? json.payment : paymentBlock(row);
-    return {
+    const report = {
         job_id: row.public_id,
         headline: json.headline || 'Property check',
         disclaimer:
@@ -201,7 +201,12 @@ function customerReport(row) {
         })),
         evidence: (json.evidence || []).map((e) => ({
             ...e,
+            label: e.label ? sanitizeCustomerText(e.label) : e.label,
             text: sanitizeCustomerText(e.text),
+            images: (e.images || []).map((img) => ({
+                ...img,
+                label: img.label ? sanitizeCustomerText(img.label) : img.label,
+            })),
         })),
         sections: (json.sections || []).map((s) => ({
             ...s,
@@ -231,6 +236,7 @@ function customerReport(row) {
         photo_urls: json.photo_urls || [],
         generated_at: json.generated_at || row.report_ready_at || null,
     };
+    return sanitizeReportValue(report);
 }
 
 function mapVerdictFromFindings(findings, flags = {}) {
@@ -267,8 +273,29 @@ function sanitizeCustomerText(text) {
     let s = String(text || '');
     s = s.replace(/\bpolygon_area_m2\b/gi, 'area');
     s = s.replace(/\bsha256\b/gi, '');
-    s = s.replace(/\bnova[- ]?(lite|pro)\b/gi, '');
-    s = s.replace(/\bgemini[- ]?\w*/gi, '');
+    s = s.replace(/\bgoogle\s+earth\s+engine\b/gi, 'satellite imagery');
+    s = s.replace(/\bearth\s+engine\b/gi, 'satellite imagery');
+    s = s.replace(/\bcopernicus\s+sentinel(?:-2)?\b/gi, 'satellite imagery');
+    s = s.replace(/\bSentinel(?:-2)?\b/gi, 'satellite imagery');
+    s = s.replace(/\bgoogle\s+street\s+view\b/gi, 'street-level photo');
+    s = s.replace(/\bstreet\s+view\b/gi, 'street-level photo');
+    s = s.replace(/\bamazon\s+nova(?:\s*[-]?\s*(?:lite|pro))?\b/gi, 'our analysis');
+    s = s.replace(/\bnova[- ]?(lite|pro)\b/gi, 'our analysis');
+    s = s.replace(/\b(?:amazon\s+)?bedrock\b/gi, 'our analysis');
+    s = s.replace(/\bgemini[- ]?\w*/gi, 'our analysis');
+    s = s.replace(/\bclaude(?:[- ]?[\w.]+)?\b/gi, 'our analysis');
+    s = s.replace(/\b(?:amazon\s+)?titan\b/gi, 'our analysis');
+    s = s.replace(/\bopenai\b/gi, 'our analysis');
+    s = s.replace(/\bchatgpt\b/gi, 'our analysis');
+    s = s.replace(/\blitellm\b/gi, 'our analysis');
+    s = s.replace(/\bserper(?:\.dev)?\b/gi, 'public reporting');
+    s = s.replace(/\blead\s+radar\b/gi, 'public reporting');
+    s = s.replace(/\btwilio\b/gi, '');
+    s = s.replace(/\bpaystack\b/gi, 'the payment link');
+    s = s.replace(/\bcloudfront\b/gi, '');
+    s = s.replace(/\btenaya\b/gi, '');
+    s = s.replace(/\b(?:aws|amazon web services)\b/gi, '');
+    s = s.replace(/\bbuilt by amazon\b/gi, '');
     s = s.replace(/\b429\b/g, '');
     s = s.replace(/\bmodel[_ ]?name\b/gi, '');
     s = s.replace(/\(recent NDBI\)/gi, '');
@@ -276,9 +303,6 @@ function sanitizeCustomerText(text) {
     s = s.replace(/Delta since \d{4}:\s*[-0-9.]+/gi, '');
     s = s.replace(/\(delta\s*[-0-9.]+\)/gi, '');
     s = s.replace(/\bdelta\s*[-0-9.]+/gi, '');
-    s = s.replace(/\bSentinel(?:-2)?\b/gi, 'Satellite');
-    s = s.replace(/\bEarth Engine\b/gi, 'satellite analysis');
-    s = s.replace(/\bBedrock\b/gi, '');
     s = s.replace(/\bVerification OS\b/gi, 'this check');
     s = s.replace(/\bTrust score\b/gi, '');
     s = s.replace(/\bMachine API\b/gi, '');
@@ -293,6 +317,28 @@ function sanitizeCustomerText(text) {
         .replace(/\s+([.,])/g, '$1')
         .replace(/\.{2,}/g, '.')
         .trim();
+}
+
+function sanitizeReportValue(value, key) {
+    if (value == null) return value;
+    if (typeof value === 'string') {
+        const k = String(key || '');
+        if (/url$/i.test(k) || k === 'url' || k === 'source_url' || k === 'map_image_url') {
+            return value;
+        }
+        return sanitizeCustomerText(value);
+    }
+    if (Array.isArray(value)) {
+        return value.map((item) => sanitizeReportValue(item, key));
+    }
+    if (typeof value === 'object') {
+        const out = {};
+        for (const [k, v] of Object.entries(value)) {
+            out[k] = sanitizeReportValue(v, k);
+        }
+        return out;
+    }
+    return value;
 }
 
 function formatNairaClaim(n) {
@@ -430,25 +476,7 @@ function mergeJsonArray(existing, incoming) {
     return out;
 }
 
-function namesEqualLoose(a, b) {
-    const { namesLooselyMatch } = require('./documentOcr');
-    return namesLooselyMatch(a, b) === true;
-}
-
-/** Buyer WhatsApp identity is not the vendor. Prefer listing agent over contact_name. */
-function sellerForSearch(row, listing) {
-    const contact = row && row.contact_name;
-    const candidates = [
-        row && row.seller_name,
-        row && row.seller_details,
-        listing && (listing.agent_name || listing.seller_name),
-    ].filter((s) => s && String(s).trim().length > 2);
-    for (const c of candidates) {
-        if (contact && namesEqualLoose(c, contact)) continue;
-        return String(c).trim();
-    }
-    return null;
-}
+const { namesEqualLoose, sellerForSearch } = require('./sellerIdentity');
 
 const { tidyAdvertArea } = require('./l1ReportBlocks');
 
@@ -512,13 +540,21 @@ async function createOrUpdateIntake(body = {}) {
             null;
         if (incomingSeller && !namesEqualLoose(incomingSeller, patch.contact_name)) {
             patch.seller_details = incomingSeller;
+        } else if (incomingSeller) {
+            patch.seller_details = '';
         }
     }
     if (patch.seller_name && namesEqualLoose(patch.seller_name, patch.contact_name)) {
-        patch.seller_name = existing?.seller_name || null;
+        patch.seller_name = '';
     }
     if (patch.seller_details && namesEqualLoose(patch.seller_details, patch.contact_name)) {
-        patch.seller_details = existing?.seller_details || null;
+        patch.seller_details = '';
+    }
+    if (existing?.seller_name && namesEqualLoose(existing.seller_name, patch.contact_name)) {
+        patch.seller_name = '';
+    }
+    if (existing?.seller_details && namesEqualLoose(existing.seller_details, patch.contact_name)) {
+        patch.seller_details = '';
     }
 
     const slots = {
@@ -1419,13 +1455,42 @@ async function runChecks(row) {
         property_type: listing && listing.property_type,
         bedrooms: listing && listing.bedrooms,
         listing_type: listing && listing.listing_type,
-        area: (listing && listing.area) || row.estate_name || row.location_text,
+        area: tidyAdvertArea((listing && listing.area) || row.estate_name || row.location_text),
     };
 
     // Shared search budget: a ₦50,000 job cannot spend unbounded search credits.
     const { createSearchBudget } = require('./webSearch');
     const searchBudget = createSearchBudget(6);
-    const areaForSearch = (listing && listing.area) || row.estate_name || row.location_text;
+    if (row.contact_name) {
+        const wipeSeller =
+            (row.seller_details && namesEqualLoose(row.seller_details, row.contact_name)) ||
+            (row.seller_name && namesEqualLoose(row.seller_name, row.contact_name));
+        if (row.seller_details && namesEqualLoose(row.seller_details, row.contact_name)) {
+            row.seller_details = null;
+        }
+        if (row.seller_name && namesEqualLoose(row.seller_name, row.contact_name)) {
+            row.seller_name = null;
+        }
+        if (wipeSeller) {
+            await pool
+                .query(
+                    `UPDATE verification_orders
+                        SET seller_details = NULL,
+                            seller_name = CASE
+                                WHEN seller_name IS NOT NULL AND lower(seller_name) = lower($2) THEN NULL
+                                ELSE seller_name
+                            END,
+                            updated_at = NOW()
+                      WHERE id = $1`,
+                    [row.id, row.contact_name]
+                )
+                .catch((e) => console.warn('[verification-orders] buyer-as-seller wipe skipped:', e.message));
+        }
+    }
+
+    const areaForSearch = tidyAdvertArea(
+        (listing && listing.area) || row.estate_name || (!isHttpUrl(row.location_text) ? row.location_text : null)
+    );
     const cityForSearch = row.city || (listing && /abuja/i.test(String(listing.area || '')) ? 'Abuja' : null);
 
     // ── Stage 3: every evidence check at once, each on its own leash. ────────
@@ -1809,10 +1874,19 @@ function assembleReport(row, ctx) {
         buildLawyerPack,
     } = require('./l1ReportBlocks');
 
-    const documentTable = buildDocumentTable({ documents, row, listing });
+    const documentTable = buildDocumentTable({
+        documents,
+        row,
+        listing,
+        sellerName: sellerForSearch(row, listing),
+    });
     const surveyVsPin = buildSurveyVsPin({ documents, lat, lng });
     const competingClaim = buildCompetingClaim({ dupListing, dupPins, samePhotos, sellerRisk });
-    const paymentHygiene = buildPaymentHygiene({ row, listing });
+    const paymentHygiene = buildPaymentHygiene({
+        row,
+        listing,
+        sellerName: sellerForSearch(row, listing),
+    });
 
     const q5 = {
         status: 'Requires legal/title confirmation',
@@ -1853,7 +1927,14 @@ function assembleReport(row, ctx) {
     sections.push(infraSection);
 
     // Seller, agency — duplicate-advert / pin collision now live in competing_claim.
-    const securitySection = buildSecuritySection({ sellerRisk, agency, dupListing: null, dupPins: null, row });
+    const securitySection = buildSecuritySection({
+        sellerRisk,
+        agency,
+        dupListing: null,
+        dupPins: null,
+        row,
+        listing,
+    });
     sections.push(securitySection);
 
     sections.push(paymentHygiene);
@@ -1939,12 +2020,19 @@ function assembleReport(row, ctx) {
             key: 'documents',
             label: 'Document text consistency',
             state:
-                documentTable.status === 'Requires legal/title confirmation'
-                    ? 'attention'
+                documents.status === 'no_documents'
+                    ? 'not_run'
                     : documentTable.status === 'Verified'
                       ? 'pass'
-                      : 'not_run',
-            note: documents.status === 'no_documents' ? 'No documents uploaded' : documentTable.missing_file_number ? 'File number missing' : null,
+                      : 'attention',
+            note:
+                documents.status === 'no_documents'
+                    ? 'No documents uploaded'
+                    : documents.fail_reason
+                      ? String(documents.fail_reason).slice(0, 160)
+                      : documentTable.missing_file_number
+                        ? 'File number missing'
+                        : null,
         },
         {
             key: 'survey_chart',
@@ -2463,7 +2551,7 @@ function buildInfrastructureSection({ places, street, terrain, disco }) {
 }
 
 /** Seller reputation, network membership, and duplicate-advert signals. */
-function buildSecuritySection({ sellerRisk, agency, dupListing, dupPins, row }) {
+function buildSecuritySection({ sellerRisk, agency, dupListing, dupPins, row, listing }) {
     const bits = [];
     const sources = [];
     let status = 'Verified';
@@ -2484,8 +2572,8 @@ function buildSecuritySection({ sellerRisk, agency, dupListing, dupPins, row }) 
             bits.push('There is public reporting about this estate or developer worth reading before you commit.');
             sources.push(...(e.sources || []));
         }
-    } else if (!row.seller_details && !row.seller_name) {
-        bits.push('You did not tell us who is selling, so no reputation search was possible. Send the name and phone number and we will run it.');
+    } else if (!sellerForSearch(row, listing)) {
+        bits.push('You did not tell us who is selling, so no reputation search was possible. Send the vendor name and phone — not your WhatsApp profile — and we will run it.');
         status = 'Could not verify';
     }
 

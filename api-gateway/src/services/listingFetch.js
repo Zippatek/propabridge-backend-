@@ -207,6 +207,7 @@ function extractFromHtml(html, baseUrl) {
     let jsonTitle = null;
     let jsonPrice = null;
     let jsonAddress = null;
+    let jsonAgent = null;
     for (const node of extractJsonLd(html)) {
         const t = node['@type'] || node.type;
         const types = Array.isArray(t) ? t.map(String) : [String(t || '')];
@@ -224,7 +225,16 @@ function extractFromHtml(html, baseUrl) {
             const n = Number(String(price).replace(/[^\d.]/g, ''));
             if (Number.isFinite(n) && n > 0) jsonPrice = n;
         }
+        const sellerNode = node.seller || node.brand || node.offeredBy || offers.seller;
+        if (sellerNode && !jsonAgent) {
+            const name = typeof sellerNode === 'string' ? sellerNode : sellerNode.name;
+            if (name && String(name).trim().length > 2) jsonAgent = String(name).trim();
+        }
     }
+    const marketed =
+        String(html || '').match(/Marketed\s+by[:\s]+<[^>]+>([^<]{3,80})/i) ||
+        String(html || '').match(/Marketed\s+by[:\s]+([^<\n]{3,80})/i);
+    const agentName = jsonAgent || (marketed ? decodeHtml(marketed[1]).replace(/\s+/g, ' ').trim() : null);
 
     const blob = `${title || ''} ${description || ''} ${jsonTitle || ''}`;
     const bedM = blob.match(/(\d+)\s*(?:bed|beds|bedroom|bedrooms)\b/i);
@@ -241,6 +251,7 @@ function extractFromHtml(html, baseUrl) {
         bathrooms: bathM ? Number(bathM[1]) : null,
         price_ngn: price,
         payment_signals: extractPaymentSignals(blob),
+        agent_name: agentName,
     };
 }
 
@@ -334,6 +345,7 @@ function mergeListingFacts(urlFacts, htmlFacts) {
         claimed: claimedBits.join(' ') || a.claimed || b.title || null,
         fetched: Boolean(b.title || (b.images && b.images.length)),
         payment_signals: b.payment_signals || null,
+        agent_name: b.agent_name || null,
     };
 }
 

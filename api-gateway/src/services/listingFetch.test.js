@@ -50,4 +50,12 @@ const { parseListingUrl, mergeListingFacts, hostLabel } = require('./listingFetc
     assert.ok(facts.payment_signals.urgency_48h);
 }
 
+{
+    const { extractFromHtml } = require('./listingFetch');
+    const html =
+        '<script type="application/ld+json">{"@type":"Product","name":"House","seller":{"name":"Katampe Homes Ltd"}}</script>';
+    const facts = extractFromHtml(html, 'https://nigeriapropertycentre.com/x');
+    assert.strictEqual(facts.agent_name, 'Katampe Homes Ltd');
+}
+
 console.log('listingFetch.test.js ok');

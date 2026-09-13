@@ -11,7 +11,37 @@
 'use strict';
 
 const crypto = require('crypto');
-const { bedrockConfigured, converse } = require('./bedrock');
+const { bedrockConfigured, converse, mimeToDocumentFormat } = require('./bedrock');
+
+function isPdfBuffer(buf) {
+    return Boolean(buf && buf.length >= 4 && buf.subarray(0, 4).toString('ascii') === '%PDF');
+}
+
+/** Route PDFs (including wrong MIME / .webp names) to Nova document blocks, never image/jpeg. */
+function novaOcrInput(buf, contentType, documentUrl) {
+    const mime = String(contentType || '').split(';')[0].trim();
+    const format =
+        isPdfBuffer(buf) || mimeToDocumentFormat(mime, documentUrl) === 'pdf'
+            ? 'pdf'
+            : mimeToDocumentFormat(mime, documentUrl);
+    if (format) {
+        return {
+            images: [],
+            documents: [
+                {
+                    bytes: buf,
+                    mimeType: format === 'pdf' ? 'application/pdf' : mime || `application/${format}`,
+                    name: 'title-document',
+                    url: documentUrl,
+                },
+            ],
+        };
+    }
+    return {
+        images: [{ bytes: buf, mimeType: mime || 'image/jpeg' }],
+        documents: [],
+    };
+}
 
 async function ocrViaFraudService(documentUrl) {
     const base = process.env.FRAUD_SERVICE_URL;
@@ -41,7 +71,8 @@ async function ocrViaNova(documentUrl) {
         const imgRes = await fetch(documentUrl, { signal: AbortSignal.timeout(30_000) });
         if (!imgRes.ok) throw new Error(`could not download document (HTTP ${imgRes.status})`);
         const buf = Buffer.from(await imgRes.arrayBuffer());
-        const contentType = imgRes.headers.get('content-type') || 'image/jpeg';
+        const contentType = (imgRes.headers.get('content-type') || 'image/jpeg').split(';')[0];
+        const routed = novaOcrInput(buf, contentType, documentUrl);
         const prompt = `You extract fields from a Nigerian land/title document (C of O, Governor's Consent, Deed of Assignment, survey plan, or similar).
 Return ONLY JSON:
 {
@@ -62,7 +93,8 @@ Return ONLY JSON:
 If this is a survey plan, copy any printed coordinates (decimal or degrees/minutes/seconds) into coordinates.raw and convert to WGS-84 lat/lng when you can. Do NOT claim the title is valid or registered. Only extract visible text.`;
         const text = await converse({
             prompt,
-            images: [{ bytes: buf, mimeType: contentType.split(';')[0] }],
+            images: routed.images,
+            documents: routed.documents,
             tier: 'vision',
             temperature: 0.1,
             maxTokens: 1024,
@@ -292,4 +324,6 @@ module.exports = {
     namesLooselyMatch,
     fileNosMatch,
     normName,
+    novaOcrInput,
+    isPdfBuffer,
 };

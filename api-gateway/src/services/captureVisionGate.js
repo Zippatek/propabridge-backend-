@@ -75,7 +75,17 @@ async function fetchUrlBuffer(url, { maxBytes = 4_000_000 } = {}) {
     if (!url || !/^https?:\/\//i.test(url)) return null;
     const lib = url.startsWith('https') ? https : http;
     return new Promise((resolve) => {
-        const req = lib.get(url, { timeout: 12000 }, (res) => {
+        const req = lib.get(
+            url,
+            {
+                timeout: 12000,
+                headers: {
+                    'User-Agent':
+                        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
+                    Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+                },
+            },
+            (res) => {
             if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
                 res.resume();
                 return fetchUrlBuffer(res.headers.location, { maxBytes }).then(resolve);

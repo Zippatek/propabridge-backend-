@@ -137,4 +137,16 @@ const {
     assert.ok(pack.l2_note);
 }
 
+{
+    const failed = buildDocumentTable({
+        documents: { status: 'failed', fail_reason: 'Bedrock 400: PDF as image', documents: [] },
+        row: { seller_details: 'Buyer Name', contact_name: 'Buyer Name' },
+        listing: { area: 'Katampe' },
+        sellerName: null,
+    });
+    assert.strictEqual(failed.status, 'Could not verify');
+    assert.ok(/Bedrock 400/i.test(failed.text));
+    assert.ok(!/Buyer Name/.test(JSON.stringify(failed.rows)));
+}
+
 console.log('l1ReportBlocks.test.js ok');
