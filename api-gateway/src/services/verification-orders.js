@@ -1418,6 +1418,7 @@ async function runChecks(row) {
             bedrooms: listing.bedrooms,
             image_count: Array.isArray(listing.images) ? listing.images.length : 0,
             payment_signals: listing.payment_signals || null,
+            agent_name: listing.agent_name || null,
         };
     }
 

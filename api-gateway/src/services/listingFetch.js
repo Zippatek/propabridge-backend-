@@ -231,10 +231,24 @@ function extractFromHtml(html, baseUrl) {
             if (name && String(name).trim().length > 2) jsonAgent = String(name).trim();
         }
     }
-    const marketed =
+    const marketedAlt = String(html || '').match(
+        /Marketed\s+by[\s\S]{0,500}?<img[^>]+alt=["']([^"']{3,80})["']/i
+    );
+    const marketedHref = String(html || '').match(
+        /Marketed\s+by[\s\S]{0,800}?<a[^>]+href=["']\/agents\/([^"'/?#]+)["']/i
+    );
+    const marketedText =
         String(html || '').match(/Marketed\s+by[:\s]+<[^>]+>([^<]{3,80})/i) ||
         String(html || '').match(/Marketed\s+by[:\s]+([^<\n]{3,80})/i);
-    const agentName = jsonAgent || (marketed ? decodeHtml(marketed[1]).replace(/\s+/g, ' ').trim() : null);
+    const fromHref = marketedHref
+        ? titleCase(decodeURIComponent(marketedHref[1]).replace(/-\d+$/, '').replace(/-/g, ' '))
+        : null;
+    const agentName =
+        jsonAgent ||
+        (marketedAlt && decodeHtml(marketedAlt[1]).replace(/\s+/g, ' ').trim()) ||
+        (marketedText && decodeHtml(marketedText[1]).replace(/\s+/g, ' ').trim()) ||
+        fromHref ||
+        null;
 
     const blob = `${title || ''} ${description || ''} ${jsonTitle || ''}`;
     const bedM = blob.match(/(\d+)\s*(?:bed|beds|bedroom|bedrooms)\b/i);

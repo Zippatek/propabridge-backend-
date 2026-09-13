@@ -98,7 +98,19 @@ function tidyAdvertArea(raw) {
     s = s.replace(/^(houses?|block of flats|apartments?|flats?|lands?|plots?)\s+/gi, '');
     s = s.replace(/\b\d{5,}\b/g, '');
     s = s.replace(/\b(for sale|for rent|to let|main)\b/gi, '');
+    s = s.replace(
+        /\b(exquisite|luxury|brand new|newly built|open[- ]plan( kitchen)?|fully detached|semi[- ]detached|with open plan kitchen)\b/gi,
+        ''
+    );
     s = s.replace(/\s+/g, ' ').trim();
+    const district = s.match(/\b([A-Za-z][A-Za-z-]{2,40}\s+District)\b/);
+    const city = s.match(/\b(Abuja|Lagos|Port Harcourt|Kano|Ibadan|FCT)\b/i);
+    if (district) {
+        const d = district[1].replace(/\s+/g, ' ').trim();
+        const c = city ? city[1] : null;
+        if (c && !new RegExp(c, 'i').test(d)) return `${d}, ${c}`;
+        return d;
+    }
     return s || String(raw).trim();
 }
 

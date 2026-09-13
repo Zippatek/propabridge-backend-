@@ -58,4 +58,13 @@ const { parseListingUrl, mergeListingFacts, hostLabel } = require('./listingFetc
     assert.strictEqual(facts.agent_name, 'Katampe Homes Ltd');
 }
 
+{
+    const { extractFromHtml } = require('./listingFetch');
+    const html =
+        '<h2>Marketed by</h2><img alt="Yoma Diru Nigeria Limited" src="https://img.example/a.jpg" />' +
+        '<a href="/agents/yoma-diru-nigeria-limited">Agency</a>';
+    const facts = extractFromHtml(html, 'https://nigeriapropertycentre.com/x');
+    assert.strictEqual(facts.agent_name, 'Yoma Diru Nigeria Limited');
+}
+
 console.log('listingFetch.test.js ok');

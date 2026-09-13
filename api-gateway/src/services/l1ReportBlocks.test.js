@@ -52,6 +52,13 @@ const {
 }
 
 {
+    const area = tidyAdvertArea('Block of Flats Abuja Katampe District Exquisite With Open Plan Kitchen');
+    assert.ok(/katampe/i.test(area));
+    assert.ok(!/exquisite/i.test(area));
+    assert.ok(!/open plan/i.test(area));
+}
+
+{
     const table = buildDocumentTable({
         documents: { status: 'no_documents' },
         row: { seller_name: 'Ada' },
