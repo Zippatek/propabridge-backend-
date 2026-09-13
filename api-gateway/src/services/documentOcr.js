@@ -39,7 +39,7 @@ async function ocrViaNova(documentUrl) {
     if (!bedrockConfigured()) return null;
     try {
         const imgRes = await fetch(documentUrl, { signal: AbortSignal.timeout(30_000) });
-        if (!imgRes.ok) throw new Error(`fetch_doc_${imgRes.status}`);
+        if (!imgRes.ok) throw new Error(`could not download document (HTTP ${imgRes.status})`);
         const buf = Buffer.from(await imgRes.arrayBuffer());
         const contentType = imgRes.headers.get('content-type') || 'image/jpeg';
         const prompt = `You extract fields from a Nigerian land/title document (C of O, Governor's Consent, Deed of Assignment, survey plan, or similar).
@@ -53,11 +53,13 @@ Return ONLY JSON:
   "issue_date": string|null,
   "issuing_authority": string|null,
   "address_text": string|null,
+  "plot_description": string|null,
+  "coordinates": {"lat": number|null, "lng": number|null, "raw": string|null},
   "readable": boolean,
   "confidence": number,
   "notes": string
 }
-Do NOT claim the title is valid or registered. Only extract visible text.`;
+If this is a survey plan, copy any printed coordinates (decimal or degrees/minutes/seconds) into coordinates.raw and convert to WGS-84 lat/lng when you can. Do NOT claim the title is valid or registered. Only extract visible text.`;
         const text = await converse({
             prompt,
             images: [{ bytes: buf, mimeType: contentType.split(';')[0] }],
@@ -75,7 +77,7 @@ Do NOT claim the title is valid or registered. Only extract visible text.`;
         };
     } catch (e) {
         console.warn('[documentOcr] Nova OCR failed:', e.message);
-        return null;
+        return { error: e.message, parsed_fields: { readable: false } };
     }
 }
 
@@ -287,4 +289,7 @@ module.exports = {
     ocrViaNova,
     ocrViaGemini: ocrViaNova,
     ocrViaFraudService,
+    namesLooselyMatch,
+    fileNosMatch,
+    normName,
 };

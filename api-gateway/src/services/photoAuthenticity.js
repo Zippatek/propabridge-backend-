@@ -64,9 +64,11 @@ async function analyzeOnePhoto(url, claim) {
     const { fetchUrlBuffer } = require('./captureVisionGate');
     const { converseJson } = require('./bedrock');
 
-    const buffer = await fetchUrlBuffer(url, { maxBytes: 6_000_000 });
+    const { toPublicMediaUrl } = require('./media/publicMediaUrl');
+    const fetchUrl = toPublicMediaUrl(url) || url;
+    const buffer = await fetchUrlBuffer(fetchUrl, { maxBytes: 6_000_000 });
     if (!buffer) {
-        return { url, status: 'not_run', note: 'could not download photo' };
+        return { url: fetchUrl, status: 'not_run', note: 'could not download photo' };
     }
     const mimeType = /\.png(\?|$)/i.test(url) ? 'image/png' : 'image/jpeg';
     try {
@@ -161,7 +163,8 @@ function photoText(result, photoCount) {
             : 'The advert did not publish any photos we could pull. Send photos on WhatsApp and we will check them against the site.';
     }
     if (result.status === 'not_run') {
-        return `${result.photos.length} advert photo${result.photos.length === 1 ? '' : 's'} retrieved — image analysis did not complete.`;
+        const why = result.note ? ` (${String(result.note).slice(0, 120)})` : '';
+        return `${result.photos.length || photoCount || 0} advert photo${(result.photos.length || photoCount) === 1 ? '' : 's'} retrieved — image analysis did not complete${why}.`;
     }
     const n = result.analyzed;
     const noun = `${n} advert photo${n === 1 ? '' : 's'}`;

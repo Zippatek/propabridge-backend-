@@ -283,7 +283,7 @@ adminRouter.post('/:id/run-checks', requireAdkOrAdmin, async (req, res) => {
     }
 });
 
-adminRouter.post('/:id/request-l2', requireAdmin, async (req, res) => {
+adminRouter.post('/:id/request-l2', requireAdkOrAdmin, async (req, res) => {
     try {
         const existing =
             (await svc.getById(req.params.id)) || (await svc.getByPublicId(req.params.id));

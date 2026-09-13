@@ -230,6 +230,7 @@ function extractFromHtml(html, baseUrl) {
     const bedM = blob.match(/(\d+)\s*(?:bed|beds|bedroom|bedrooms)\b/i);
     const bathM = blob.match(/(\d+)\s*(?:bath|baths|bathroom|bathrooms)\b/i);
     const price = jsonPrice || pickPrice(title) || pickPrice(description) || pickPrice(String(html).slice(0, 80000));
+    const { extractPaymentSignals } = require('./l1ReportBlocks');
 
     return {
         title: decodeHtml(jsonTitle || title),
@@ -239,6 +240,7 @@ function extractFromHtml(html, baseUrl) {
         bedrooms: bedM ? Number(bedM[1]) : null,
         bathrooms: bathM ? Number(bathM[1]) : null,
         price_ngn: price,
+        payment_signals: extractPaymentSignals(blob),
     };
 }
 
@@ -304,7 +306,8 @@ function mergeListingFacts(urlFacts, htmlFacts) {
     const b = htmlFacts || {};
     const bedrooms = b.bedrooms || a.bedrooms || null;
     const bathrooms = b.bathrooms || a.bathrooms || null;
-    const area = a.area || b.address || null;
+    const { tidyAdvertArea } = require('./l1ReportBlocks');
+    const area = tidyAdvertArea(a.area || b.address || null);
     const intent = a.intent || null;
     const propertyType = a.property_type || null;
     const claimedBits = [
@@ -330,6 +333,7 @@ function mergeListingFacts(urlFacts, htmlFacts) {
         images: b.images || [],
         claimed: claimedBits.join(' ') || a.claimed || b.title || null,
         fetched: Boolean(b.title || (b.images && b.images.length)),
+        payment_signals: b.payment_signals || null,
     };
 }
 

@@ -148,18 +148,24 @@ async function sellerRiskNews({ seller, agency, estate, city, budget }) {
     const jobs = [];
     if (person) {
         jobs.push(
-            search(`"${person}" property fraud OR scam OR EFCC OR "court case" OR petition`, {
-                budget,
-                num: 6,
-            })
+            search(
+                `"${person}" property fraud OR scam OR EFCC OR "court case" OR petition OR "sold twice" OR "double allocation"`,
+                {
+                    budget,
+                    num: 6,
+                }
+            )
         );
     }
     if (place) {
         jobs.push(
-            search(`"${place}" estate abandoned OR petition OR revoked OR sealed OR "land dispute"`, {
-                budget,
-                num: 6,
-            })
+            search(
+                `"${place}" estate abandoned OR petition OR revoked OR sealed OR "land dispute" OR "sold twice" OR "double sale"`,
+                {
+                    budget,
+                    num: 6,
+                }
+            )
         );
     }
     const done = await Promise.all(jobs);

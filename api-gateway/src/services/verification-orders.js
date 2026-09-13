@@ -210,6 +210,11 @@ function customerReport(row) {
         checklist: json.checklist || [],
         limits: json.limits && json.limits.length ? json.limits : DEFAULT_LIMITS,
         legal_next: json.legal_next || [],
+        lawyer_pack: json.lawyer_pack || null,
+        document_table: json.document_table || null,
+        competing_claim: json.competing_claim || null,
+        survey_vs_pin: json.survey_vs_pin || null,
+        payment_hygiene: json.payment_hygiene || null,
         price_note: json.price_note ? sanitizeCustomerText(json.price_note) : null,
         duplicate_pin_note: json.duplicate_pin_note || null,
         requests: json.requests || [],
@@ -316,6 +321,20 @@ function buildReportText(row, report) {
         report.recommendation ? sanitizeCustomerText(report.recommendation) : null,
         '',
         bodyLines || null,
+        report.competing_claim && report.competing_claim.text
+            ? `\n*Competing claim / double-sale*\n${sanitizeCustomerText(report.competing_claim.text)}`
+            : null,
+        report.document_table && report.document_table.rows && report.document_table.rows.length
+            ? `\n*Documents*\n${report.document_table.rows
+                  .map((r) => `• ${r.field}: ${r.on_paper} vs ${r.told_us} (${r.match})`)
+                  .join('\n')}`
+            : null,
+        report.payment_hygiene && report.payment_hygiene.text
+            ? `\n*Seller and payment*\n${sanitizeCustomerText(report.payment_hygiene.text)}`
+            : null,
+        report.lawyer_pack && report.lawyer_pack.searches
+            ? `\n*Lawyer pack*\n${report.lawyer_pack.searches.map((s, i) => `${i + 1}. ${s}`).join('\n')}\n${report.lawyer_pack.intro || ''}`
+            : null,
         report.requests && report.requests.length ? `\n*To finish this report we need*\n${report.requests.map((r) => `• ${r}`).join('\n')}` : null,
         l2,
         '',
@@ -386,19 +405,52 @@ function normalizePhone(phone) {
     return d || null;
 }
 
+function readableVerifyUrl(url) {
+    if (!url || !isHttpUrl(url)) return url || null;
+    try {
+        const { toPublicMediaUrl } = require('./media/publicMediaUrl');
+        return toPublicMediaUrl(url) || url;
+    } catch {
+        return url;
+    }
+}
+
 function mergeJsonArray(existing, incoming) {
     const a = Array.isArray(existing) ? existing : [];
     const b = Array.isArray(incoming) ? incoming : incoming ? [incoming] : [];
     const out = [];
     const seen = new Set();
     for (const item of [...a, ...b]) {
-        const url = typeof item === 'string' ? item : item && item.url;
+        const raw = typeof item === 'string' ? item : item && item.url;
+        const url = readableVerifyUrl(raw);
         if (!url || seen.has(url)) continue;
         seen.add(url);
-        out.push(typeof item === 'string' ? { url } : item);
+        out.push(typeof item === 'string' ? { url } : { ...item, url });
     }
     return out;
 }
+
+function namesEqualLoose(a, b) {
+    const { namesLooselyMatch } = require('./documentOcr');
+    return namesLooselyMatch(a, b) === true;
+}
+
+/** Buyer WhatsApp identity is not the vendor. Prefer listing agent over contact_name. */
+function sellerForSearch(row, listing) {
+    const contact = row && row.contact_name;
+    const candidates = [
+        row && row.seller_name,
+        row && row.seller_details,
+        listing && (listing.agent_name || listing.seller_name),
+    ].filter((s) => s && String(s).trim().length > 2);
+    for (const c of candidates) {
+        if (contact && namesEqualLoose(c, contact)) continue;
+        return String(c).trim();
+    }
+    return null;
+}
+
+const { tidyAdvertArea } = require('./l1ReportBlocks');
 
 function incomingEvidence(body = {}) {
     const media = Array.isArray(body.media_urls) && body.media_urls.length > 0;
@@ -452,12 +504,21 @@ async function createOrUpdateIntake(body = {}) {
         patch.listing_url = String(patch.location_text).trim();
     }
     if (body.seller_name || body.seller_phone || body.seller_details) {
-        patch.seller_details =
+        const incomingSeller =
             body.seller_details ||
             [body.seller_name || patch.seller_name, body.seller_phone || patch.seller_phone]
                 .filter(Boolean)
                 .join(' · ') ||
-            patch.seller_details;
+            null;
+        if (incomingSeller && !namesEqualLoose(incomingSeller, patch.contact_name)) {
+            patch.seller_details = incomingSeller;
+        }
+    }
+    if (patch.seller_name && namesEqualLoose(patch.seller_name, patch.contact_name)) {
+        patch.seller_name = existing?.seller_name || null;
+    }
+    if (patch.seller_details && namesEqualLoose(patch.seller_details, patch.contact_name)) {
+        patch.seller_details = existing?.seller_details || null;
     }
 
     const slots = {
@@ -568,12 +629,10 @@ async function createOrUpdateIntake(body = {}) {
     const newMediaArrived =
         existing &&
         (patch.media_urls.length > priorMedia || patch.document_urls.length > priorDocs);
+    // Do not fire-and-forget a re-run on an already-quoted job. ADK/admin await
+    // POST .../run-checks so we never say "report ready" before the write finishes.
     if (newMediaArrived && existing && !['intake', 'quoted'].includes(existing.status)) {
-        setImmediate(() => {
-            runChecksAndMaybeReport(row).catch((err) =>
-                console.warn('[verification-orders] attach-media checks failed:', err.message)
-            );
-        });
+        row.needs_rerun = true;
     } else if (missing.length === 0 && (row.status === 'intake' || row.status === 'quoted')) {
         row = await applyQuote(row);
         if (row.quote_type === 'standard' && row.amount) {
@@ -975,6 +1034,14 @@ async function nearbyContext(lat, lng) {
         for (const p of list) {
             if (!p.geometry || !p.geometry.location) continue;
             if ((p.types || []).includes('locality') || (p.types || []).includes('political')) continue;
+            const junkType = (p.types || []).some((t) =>
+                ['real_estate_agency', 'insurance_agency', 'travel_agency', 'finance'].includes(t)
+            );
+            const junkName = /realty|consult|scentz|properties\b|estate agent|marketer/i.test(p.name || '');
+            const distM = Math.round(
+                getDistanceFromLatLonInKm(lat, lng, p.geometry.location.lat, p.geometry.location.lng) * 1000
+            );
+            if (distM <= 25 && (junkType || junkName)) continue;
             const id = p.place_id || p.name;
             if (seen.has(id)) continue;
             seen.add(id);
@@ -984,9 +1051,7 @@ async function nearbyContext(lat, lng) {
                 types: (p.types || [])
                     .filter((t) => t !== 'point_of_interest' && t !== 'establishment')
                     .slice(0, 2),
-                distance_m: Math.round(
-                    getDistanceFromLatLonInKm(lat, lng, p.geometry.location.lat, p.geometry.location.lng) * 1000
-                ),
+                distance_m: distM,
             });
         }
     }
@@ -1089,10 +1154,74 @@ async function overlappingPins(lat, lng, publicId) {
     return { status: 'complete', count: rows.length, matches: rows };
 }
 
+/**
+ * Same listing photos under another agent or price in our DB.
+ * Customer copy never names hashes — only "same photos / other advert".
+ */
+async function samePhotoListings(photoUrls, listing) {
+    const urls = (photoUrls || []).filter((u) => isHttpUrl(u)).slice(0, 8);
+    if (!urls.length) return { status: 'not_run', count: 0, matches: [] };
+    const matches = [];
+    const seen = new Set();
+    const remember = (row) => {
+        const id = String(row.property_id || row.listing_id || row.url || '');
+        if (!id || seen.has(id)) return;
+        seen.add(id);
+        matches.push({
+            property_id: row.property_id || row.listing_id || null,
+            title: row.title || null,
+            agency_name: row.agency_name || null,
+            price: row.price || null,
+        });
+    };
+    try {
+        const { rows } = await pool.query(
+            `SELECT p.property_id, p.title, p.price, a.name AS agency_name
+               FROM properties p
+          LEFT JOIN agencies a ON a.id = p.agency_id
+              WHERE p.deleted_at IS NULL
+                AND p.images IS NOT NULL
+                AND jsonb_typeof(p.images) = 'array'
+                AND EXISTS (
+                    SELECT 1
+                      FROM jsonb_array_elements_text(p.images) img
+                     WHERE img = ANY($1::text[])
+                )
+              LIMIT 5`,
+            [urls]
+        );
+        for (const r of rows) remember(r);
+    } catch (e) {
+        console.warn('[verification-orders] same-photo properties skipped:', e.message);
+    }
+    try {
+        const { rows } = await pool.query(
+            `SELECT listing_id, url
+               FROM media_content_hashes
+              WHERE url = ANY($1::text[])
+                AND listing_id IS NOT NULL
+              LIMIT 8`,
+            [urls]
+        );
+        for (const r of rows) remember(r);
+    } catch (e) {
+        console.warn('[verification-orders] same-photo hashes skipped:', e.message);
+    }
+    const asking = listing && listing.price_ngn != null ? String(listing.price_ngn) : null;
+    const filtered = matches.filter((m) => {
+        if (asking && m.price && String(m.price).replace(/[^\d]/g, '') === String(asking).replace(/[^\d]/g, '')) {
+            return Boolean(m.agency_name);
+        }
+        return true;
+    });
+    return { status: 'complete', count: filtered.length, matches: filtered.slice(0, 5) };
+}
+
 /** OCR uploaded documents for text consistency only — never a registry claim. */
 async function documentConsistency(row) {
     const docs = (Array.isArray(row.document_urls) ? row.document_urls : [])
         .map((d) => (typeof d === 'string' ? d : d && d.url))
+        .map((u) => readableVerifyUrl(u))
         .filter((u) => u && isHttpUrl(u))
         .slice(0, 2);
     if (!docs.length) return { status: 'no_documents' };
@@ -1101,8 +1230,12 @@ async function documentConsistency(row) {
     const results = [];
     for (const url of docs) {
         const ocr = await ocrViaNova(url);
-        if (!ocr) {
-            results.push({ url, status: 'not_run' });
+        if (!ocr || ocr.error) {
+            results.push({
+                url,
+                status: 'not_run',
+                note: (ocr && ocr.error) || 'OCR did not return text',
+            });
             continue;
         }
         const f = ocr.parsed_fields || {};
@@ -1114,12 +1247,17 @@ async function documentConsistency(row) {
             title_file_no: f.title_file_no || null,
             title_holder_name: f.title_holder_name || null,
             plot_number: f.plot_number || null,
+            plot_description: f.plot_description || null,
             address_text: f.address_text || null,
+            coordinates: f.coordinates || null,
+            coordinate_text: (f.coordinates && f.coordinates.raw) || null,
         });
     }
     const done = results.filter((r) => r.status === 'complete');
+    const failNote = results.map((r) => r.note).filter(Boolean)[0] || null;
     return {
-        status: done.length ? 'complete' : 'not_run',
+        status: done.length ? 'complete' : 'failed',
+        fail_reason: done.length ? null : failNote,
         documents: results,
         missing_file_number: done.length ? done.every((r) => !r.title_file_no) : null,
         unreadable: done.length ? done.every((r) => r.readable === false) : null,
@@ -1194,7 +1332,7 @@ function findingsToQuestions(findings, gaps) {
 async function runChecks(row) {
     const checks = {
         ran_at: new Date().toISOString(),
-        engine_version: 2,
+        engine_version: 3,
         status: {},
         geocode: null,
         street_view: null,
@@ -1243,6 +1381,7 @@ async function runChecks(row) {
             listing_type: listing.listing_type,
             bedrooms: listing.bedrooms,
             image_count: Array.isArray(listing.images) ? listing.images.length : 0,
+            payment_signals: listing.payment_signals || null,
         };
     }
 
@@ -1266,7 +1405,7 @@ async function runChecks(row) {
 
     const photoUrls = [];
     for (const m of Array.isArray(row.media_urls) ? row.media_urls : []) {
-        const u = typeof m === 'string' ? m : m && m.url;
+        const u = readableVerifyUrl(typeof m === 'string' ? m : m && m.url);
         if (u && isHttpUrl(u)) photoUrls.push(u);
     }
     const customerPhotoCount = photoUrls.length;
@@ -1305,6 +1444,7 @@ async function runChecks(row) {
         dupListingEnv,
         publicCompsEnv,
         agencyEnv,
+        samePhotosEnv,
     ] = await Promise.all([
         runCheck('street_view', () => {
             const { captureStreetView } = require('./streetView');
@@ -1322,10 +1462,14 @@ async function runChecks(row) {
         ),
         runCheck('footprint', () => footprintAtPin(lat, lng), { timeoutMs: 18000 }),
         runCheck('places', () => nearbyContext(lat, lng), { timeoutMs: 14000 }),
-        runCheck('photos', () => {
-            const { analyzeListingPhotos } = require('./photoAuthenticity');
-            return analyzeListingPhotos(photoUrls, claim);
-        }),
+        runCheck(
+            'photos',
+            () => {
+                const { analyzeListingPhotos } = require('./photoAuthenticity');
+                return analyzeListingPhotos(photoUrls, claim);
+            },
+            { timeoutMs: 55000 }
+        ),
         runCheck(
             'price',
             async () => {
@@ -1362,7 +1506,7 @@ async function runChecks(row) {
         runCheck('seller_risk', () => {
             const { sellerRiskNews } = require('./areaIntel');
             return sellerRiskNews({
-                seller: row.seller_name || row.seller_details,
+                seller: sellerForSearch(row, listing),
                 agency: null,
                 estate: row.estate_name || areaForSearch,
                 city: cityForSearch,
@@ -1384,6 +1528,7 @@ async function runChecks(row) {
             return publicCompsSearch({ listing, area: areaForSearch, city: cityForSearch, budget: searchBudget });
         }),
         runCheck('agency', () => agencyCrossCheck(row), { timeoutMs: 8000 }),
+        runCheck('same_photos', () => samePhotoListings(photoUrls, listing), { timeoutMs: 10000 }),
     ]);
 
     const street = record('street_view', streetEnv) || { status: 'not_run', images: [] };
@@ -1396,7 +1541,16 @@ async function runChecks(row) {
     checks.footprint = footprint;
     const places = record('places', placesEnv) || { status: 'not_run' };
     checks.places = places;
-    const photos = record('photos', photosEnv) || { status: 'not_run', photos: [] };
+    const photos =
+        record('photos', photosEnv) ||
+        {
+            status: 'not_run',
+            photos: [],
+            note: (photosEnv && photosEnv.error) || 'image analysis did not complete',
+        };
+    if (photos.status === 'not_run' && photosEnv && photosEnv.error && !photos.note) {
+        photos.note = photosEnv.error;
+    }
     checks.photos = photos;
     checks.vision = photos; // legacy key
     checks.price = record('price', priceEnv) || { status: 'not_run' };
@@ -1414,6 +1568,8 @@ async function runChecks(row) {
     checks.public_comps = publicComps;
     const agency = record('agency', agencyEnv) || { status: 'not_run' };
     checks.agency = agency;
+    const samePhotos = record('same_photos', samePhotosEnv) || { status: 'not_run', count: 0, matches: [] };
+    checks.same_photos = samePhotos;
     checks.search_budget = { max: searchBudget.max, used: searchBudget.used, queries: searchBudget.queries };
 
     if (lat != null && lng != null && (row.lat !== lat || row.lng !== lng)) {
@@ -1458,6 +1614,7 @@ async function runChecks(row) {
         dupListing,
         publicComps,
         agency,
+        samePhotos,
     });
 }
 
@@ -1484,13 +1641,15 @@ function assembleReport(row, ctx) {
         dupListing = { status: 'not_run' },
         publicComps = { status: 'not_run' },
         agency = { status: 'not_run' },
+        samePhotos = { status: 'not_run', count: 0, matches: [] },
     } = ctx;
 
     const locationOk = Boolean(checks.geocode && checks.geocode.ok);
-    const claimedArea =
+    const claimedArea = tidyAdvertArea(
         (listing && (listing.area || listing.address)) ||
-        row.estate_name ||
-        (!isHttpUrl(row.location_text) ? row.location_text : null);
+            row.estate_name ||
+            (!isHttpUrl(row.location_text) ? row.location_text : null)
+    );
     const claimedCity = row.city || (claimedArea && /abuja|fct/i.test(claimedArea) ? 'Abuja' : null);
     const isLandClaim = /land|plot/i.test(String((listing && listing.property_type) || ''));
 
@@ -1640,43 +1799,35 @@ function assembleReport(row, ctx) {
     }
 
     // ── Q5 · What still needs a lawyer ──────────────────────────────────────
-    const legalItems = [
-        'A land-registry title search to confirm who legally owns this land.',
-        'Whether the land is under government acquisition, committed, or in a right-of-way.',
-        'Any court case, mortgage, caveat, or family claim attached to the land.',
-        'Whether the person collecting your money is the person entitled to sell.',
-    ];
-    const docSummary = [];
-    if (documents.status === 'complete') {
-        const done = (documents.documents || []).filter((d) => d.status === 'complete');
-        const kinds = Array.from(new Set(done.map((d) => d.document_kind).filter(Boolean)));
-        if (kinds.length) docSummary.push(`We read ${kinds.join(' and ').replace(/_/g, ' ')}.`);
-        if (documents.missing_file_number) {
-            docSummary.push('No land file number is visible on what you uploaded — a registry search cannot be opened without it.');
-        }
-        if (documents.unreadable) {
-            docSummary.push('The upload was too unclear to read reliably.');
-        }
-        const holder = done.map((d) => d.title_holder_name).filter(Boolean)[0];
-        const seller = row.seller_name || row.seller_details;
-        if (holder && seller && !new RegExp(String(holder).split(/\s+/)[0], 'i').test(String(seller))) {
-            docSummary.push(`The name on the document (${holder}) is not the name you gave as the seller. This is a text comparison only, not a registry confirmation.`);
-        }
-    } else if (checks.document_count > 0) {
-        docSummary.push('Documents were uploaded but could not be read in this pass.');
-    } else {
-        docSummary.push('No documents were uploaded, so nothing could be cross-checked.');
-    }
+    const {
+        LAWYER_SEARCHES,
+        NO_DOCS_ASK,
+        buildDocumentTable,
+        buildSurveyVsPin,
+        buildPaymentHygiene,
+        buildCompetingClaim,
+        buildLawyerPack,
+    } = require('./l1ReportBlocks');
+
+    const documentTable = buildDocumentTable({ documents, row, listing });
+    const surveyVsPin = buildSurveyVsPin({ documents, lat, lng });
+    const competingClaim = buildCompetingClaim({ dupListing, dupPins, samePhotos, sellerRisk });
+    const paymentHygiene = buildPaymentHygiene({ row, listing });
 
     const q5 = {
         status: 'Requires legal/title confirmation',
-        finding: `${docSummary.join(' ')} Title and ownership sit outside this check.`,
-        recommendation: 'Instruct a Nigerian property lawyer to run a land-registry search and a court search in your own name before you transfer any money.',
+        finding: documentTable.holder_mismatch
+            ? documentTable.text
+            : `${documentTable.text} Title and ownership sit outside this check.`,
+        recommendation:
+            'Instruct a Nigerian property lawyer to run a land-registry search and a court search in your own name before you transfer any money.',
     };
 
     // ── Extra sections. Each shows one line if it has nothing to add. ────────
     const terrain = (analysis && analysis.terrain) || null;
     const sections = [];
+
+    sections.push(competingClaim);
 
     // Price against the area. We are not a valuer — this is a market signal.
     const priceSection = buildPriceSection({
@@ -1701,9 +1852,20 @@ function assembleReport(row, ctx) {
     });
     sections.push(infraSection);
 
-    // Seller, agency and duplicate-advert signals.
-    const securitySection = buildSecuritySection({ sellerRisk, agency, dupListing, dupPins, row });
+    // Seller, agency — duplicate-advert / pin collision now live in competing_claim.
+    const securitySection = buildSecuritySection({ sellerRisk, agency, dupListing: null, dupPins: null, row });
     sections.push(securitySection);
+
+    sections.push(paymentHygiene);
+    if (surveyVsPin.checklist_state !== 'not_run' || documents.status === 'complete') {
+        sections.push({
+            key: surveyVsPin.key,
+            label: surveyVsPin.label,
+            status: surveyVsPin.status,
+            text: surveyVsPin.text,
+            sources: [],
+        });
+    }
 
     // ── Named check list — explicit scope, pass / attention / not run ────────
     const stateOf = (s) => (s === 'Verified' ? 'pass' : s === 'Could not verify' ? 'not_run' : 'attention');
@@ -1724,7 +1886,24 @@ function assembleReport(row, ctx) {
             note: satellite.status === 'no_coverage' ? 'No cloud-free scenes' : null,
         },
         { key: 'footprint', label: 'Independent building-outline data', state: footprint.status === 'complete' ? 'pass' : 'not_run' },
-        { key: 'photos', label: 'Advert photo authenticity', state: photos.status === 'complete' ? (photos.suspect || photos.contradicts_claim ? 'attention' : 'pass') : 'not_run', note: photos.status === 'no_photos' ? 'No photos available to check' : null },
+        {
+            key: 'photos',
+            label: 'Advert photo authenticity',
+            state:
+                photos.status === 'complete'
+                    ? photos.suspect || photos.contradicts_claim
+                        ? 'attention'
+                        : 'pass'
+                    : photos.status === 'no_photos'
+                      ? 'not_run'
+                      : 'attention',
+            note:
+                photos.status === 'no_photos'
+                    ? 'No photos available to check'
+                    : photos.status !== 'complete'
+                      ? photos.note || 'Vision failed — not silently skipped'
+                      : null,
+        },
         { key: 'surroundings', label: 'Access and surroundings', state: places.status === 'complete' ? (places.places.length ? 'pass' : 'attention') : 'not_run' },
         { key: 'price', label: 'Asking price against area comparables', state: sectionState(sections, 'price') },
         { key: 'environment', label: 'Flood, erosion and demolition exposure', state: sectionState(sections, 'environment') },
@@ -1736,16 +1915,42 @@ function assembleReport(row, ctx) {
             state: agency.status === 'complete' ? (agency.in_network ? 'pass' : 'attention') : 'not_run',
         },
         {
+            key: 'competing_claim',
+            label: 'Competing claim / double-sale (adverts, pins, reused photos)',
+            state: competingClaim.status === 'Evidence found' ? 'attention' : competingClaim.status === 'Verified' ? 'pass' : 'not_run',
+        },
+        {
             key: 'duplicate_listing',
             label: 'Same property advertised elsewhere',
             state: dupListing.status === 'complete' ? (dupListing.count > 0 ? 'attention' : 'pass') : 'not_run',
         },
         { key: 'duplicate_pin', label: 'Other checks recorded at this same spot', state: dupPins.status === 'complete' ? (dupPins.count > 0 ? 'attention' : 'pass') : 'not_run' },
         {
+            key: 'same_photos',
+            label: 'Same photos under another agent or price',
+            state: samePhotos.status === 'complete' ? (samePhotos.count > 0 ? 'attention' : 'pass') : 'not_run',
+        },
+        {
+            key: 'payment_hygiene',
+            label: 'Seller and payment hygiene',
+            state: sectionState(sections, 'payment_hygiene'),
+        },
+        {
             key: 'documents',
             label: 'Document text consistency',
-            state: documents.status === 'complete' ? (documents.missing_file_number || documents.unreadable ? 'attention' : 'pass') : 'not_run',
-            note: documents.status === 'no_documents' ? 'No documents uploaded' : null,
+            state:
+                documentTable.status === 'Requires legal/title confirmation'
+                    ? 'attention'
+                    : documentTable.status === 'Verified'
+                      ? 'pass'
+                      : 'not_run',
+            note: documents.status === 'no_documents' ? 'No documents uploaded' : documentTable.missing_file_number ? 'File number missing' : null,
+        },
+        {
+            key: 'survey_chart',
+            label: 'Survey coordinates vs map pin',
+            state: surveyVsPin.checklist_state,
+            note: surveyVsPin.checklist_note,
         },
         { key: 'title_search', label: 'Land-registry title search', state: 'not_run', note: 'Requires a lawyer — outside this report' },
         { key: 'court_search', label: 'Court and encumbrance search', state: 'not_run', note: 'Requires a lawyer — outside this report' },
@@ -1880,7 +2085,7 @@ function assembleReport(row, ctx) {
         requests.push('Photos of the gate, the building, and the street — the advert published none we could pull.');
     }
     if (checks.document_count === 0) {
-        requests.push('Any title document you already have (C of O, Deed, survey plan) so we can check the text against your seller.');
+        requests.push(NO_DOCS_ASK);
     }
     if (!locationOk) {
         requests.push('A dropped WhatsApp pin or the estate name and nearest landmark.');
@@ -1900,7 +2105,7 @@ function assembleReport(row, ctx) {
         price_ngn: listing && listing.price_ngn,
         price_label: listing && listing.price_ngn ? formatNairaClaim(listing.price_ngn) : null,
         formatted_address: formatted,
-        seller: row.seller_details || row.seller_name || null,
+        seller: sellerForSearch(row, listing),
     };
 
     // Legacy shape so older report readers and the WhatsApp text keep working.
@@ -1920,9 +2125,13 @@ function assembleReport(row, ctx) {
         (street && street.status === 'no_coverage' && satellite && satellite.status === 'complete') ||
         Boolean(vacantVsHouse) ||
         Boolean(photosJunk);
-    const docsConflict = Boolean(documents && (documents.missing_file_number || documents.unreadable));
+    const docsConflict = Boolean(
+        documents && (documents.missing_file_number || documents.unreadable || documentTable.holder_mismatch)
+    );
     const recommendL2 =
         verdict === 'Caution' || verdict === 'High risk' || streetSatConflict || docsConflict;
+
+    const lawyerPack = buildLawyerPack({ recommendL2 });
 
     const l2 = recommendL2
         ? {
@@ -1971,7 +2180,12 @@ function assembleReport(row, ctx) {
         evidence,
         checklist,
         limits,
-        legal_next: legalItems,
+        legal_next: LAWYER_SEARCHES,
+        lawyer_pack: lawyerPack,
+        document_table: documentTable,
+        competing_claim: competingClaim,
+        survey_vs_pin: surveyVsPin,
+        payment_hygiene: paymentHygiene,
         price_note: priceLine,
         duplicate_pin_note:
             dupPins.status === 'complete' && dupPins.count > 0
@@ -2557,6 +2771,24 @@ async function requestL2(row, { createdBy = 'admin', vendorName = null, vendorPh
         updated.capture_token = captureToken;
     }
 
+    try {
+        const { ingestCandidates } = require('./adminNotifications');
+        await ingestCandidates([
+            {
+                kind: 'l2_quote',
+                priority: 'high',
+                title: `L2 quote · ${publicId}`,
+                body: 'Customer asked for an L2 On-site quote. Quote the field visit; title still needs a lawyer.',
+                href: '/admin/verification-orders',
+                source_type: 'verification_l2',
+                source_id: publicId,
+                metadata: { public_id: publicId, field_job_id: job.id },
+            },
+        ]);
+    } catch (e) {
+        console.warn('[verification-orders] L2 notify skipped:', e.message);
+    }
+
     return {
         row: updated,
         reused: false,
@@ -2569,16 +2801,18 @@ async function requestL2(row, { createdBy = 'admin', vendorName = null, vendorPh
 }
 
 async function runChecksAndMaybeReport(row) {
+    const { rows: fresh } = await pool.query(`SELECT * FROM verification_orders WHERE id = $1`, [row.id]);
+    const loaded = fresh[0] || row;
     const { rows: locked } = await pool.query(
         `UPDATE verification_orders SET
-            status = CASE WHEN status IN ('paid','quoted','intake') THEN 'in_progress' ELSE status END,
+            status = CASE WHEN status = 'cancelled' THEN status ELSE 'in_progress' END,
             started_at = COALESCE(started_at, NOW()),
             updated_at = NOW()
          WHERE id = $1
          RETURNING *`,
-        [row.id]
+        [loaded.id]
     );
-    const current = locked[0] || row;
+    const current = locked[0] || loaded;
     const result = await runChecks(current);
     return persistReport(current, result);
 }
@@ -2866,4 +3100,8 @@ module.exports = {
     reportPageUrl,
     paystackConfigured,
     normalizePhone,
+    assembleReport,
+    tidyAdvertArea,
+    sellerForSearch,
+    readableVerifyUrl,
 };

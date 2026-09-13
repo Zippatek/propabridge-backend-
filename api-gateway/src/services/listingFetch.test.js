@@ -40,4 +40,14 @@ const { parseListingUrl, mergeListingFacts, hostLabel } = require('./listingFetc
     assert.strictEqual(merged.fetched, true);
 }
 
+{
+    const { extractFromHtml } = require('./listingFetch');
+    const html =
+        '<meta property="og:title" content="Houses Block of Flats Abuja Katampe District Main 3461777">' +
+        '<meta property="og:description" content="Pay into my personal account. Another buyer is ready in 48 hours.">';
+    const facts = extractFromHtml(html, 'https://nigeriapropertycentre.com/x');
+    assert.ok(facts.payment_signals.personal_account);
+    assert.ok(facts.payment_signals.urgency_48h);
+}
+
 console.log('listingFetch.test.js ok');
