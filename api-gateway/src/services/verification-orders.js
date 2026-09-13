@@ -366,6 +366,7 @@ function sanitizeCustomerText(text) {
     s = s.replace(/\bgoogle\s+street\s+view\b/gi, 'street-level photo');
     s = s.replace(/\bstreet\s+view\b/gi, 'street-level photo');
     s = s.replace(/\bvilla nova\b/gi, 'Villa Nova');
+    s = s.replace(/photos,?\s*(?:Nova\s+)?vision,?\s*(?:and\s+)?documents/gi, 'photos and documents');
     s = s.replace(/\bamazon\s+nova(?:\s*[-]?\s*(?:lite|pro|vision))?\b/gi, 'our analysis');
     s = s.replace(/\bnova\s+vision\b/gi, 'our analysis');
     s = s.replace(/\bnova[- ]?(lite|pro)\b/gi, 'our analysis');
@@ -3163,9 +3164,15 @@ async function sendReport(row, { force = false } = {}) {
     let sendError = null;
     if (phone) {
         try {
-            const { sendWhatsApp } = require('./twilio');
-            await sendWhatsApp(phone, current.report_text);
-            sent = true;
+            const text = sanitizeCustomerText(current.report_text);
+            if (/propabridge field job|looker visit\s*\(\s*l3\s*\)/i.test(text || '')) {
+                sendError = 'Refusing Looker field-job template on buyer WhatsApp';
+                console.warn('[verification-orders] ' + sendError);
+            } else {
+                const { sendWhatsApp } = require('./twilio');
+                await sendWhatsApp(phone, text);
+                sent = true;
+            }
         } catch (e) {
             sendError = e.message;
             console.warn('[verification-orders] WhatsApp report send failed:', e.message);

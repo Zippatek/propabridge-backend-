@@ -9,6 +9,37 @@ const { uploadToCDN } = require('./media/uploadToCDN');
 
 const MAX_EVIDENCE_DATA_URL_BYTES = 3_500_000; // ~3.5MB base64 payload cap
 
+function voIdFromListingId(listingId) {
+    const m = String(listingId || '').match(/^vo:(VO-[0-9A-Fa-f]{8})$/i);
+    return m ? m[1].toUpperCase() : null;
+}
+
+function samePhone(a, b) {
+    const na = formatNigerianPhone(a) || String(a || '').replace(/\D/g, '');
+    const nb = formatNigerianPhone(b) || String(b || '').replace(/\D/g, '');
+    if (!na || !nb) return false;
+    const da = String(na).replace(/\D/g, '');
+    const db = String(nb).replace(/\D/g, '');
+    return Boolean(da && db && da === db);
+}
+
+async function buyerPhonesForVoListing(listingId) {
+    const voId = voIdFromListingId(listingId);
+    if (!voId) return [];
+    try {
+        const { rows } = await pool.query(
+            `SELECT contact_phone, whatsapp_from FROM verification_orders WHERE public_id = $1 LIMIT 1`,
+            [voId]
+        );
+        const row = rows[0];
+        if (!row) return [];
+        return [row.contact_phone, row.whatsapp_from].filter(Boolean);
+    } catch (err) {
+        console.warn('[fieldJobs] buyer phone lookup skipped:', err.message);
+        return [];
+    }
+}
+
 function newEvidenceToken() {
     return `fld_${Date.now().toString(36)}_${crypto.randomBytes(12).toString('hex')}`;
 }
@@ -419,6 +450,18 @@ async function dispatchWhatsApp(job, { baseUrl } = {}) {
             job,
         };
     }
+    const buyerPhones = await buyerPhonesForVoListing(job.listingId || job.listing_id);
+    if (buyerPhones.some((p) => samePhone(job.vendorPhone, p))) {
+        console.warn(
+            '[fieldJobs] refusing Looker field-job WhatsApp to verification buyer',
+            job.listingId || job.listing_id
+        );
+        return {
+            ok: false,
+            error: 'Refusing to send Looker field-job checklist to the buyer WhatsApp',
+            job,
+        };
+    }
     const evidenceUrl = publicEvidenceUrl(job.evidenceToken, baseUrl);
     const message = buildDispatchMessage(job, evidenceUrl);
     try {
@@ -800,6 +843,8 @@ module.exports = {
     createJob,
     assignJob,
     updateJobStatus,
+    voIdFromListingId,
+    samePhone,
     dispatchWhatsApp,
     addEvidence,
     updateChecklist,
