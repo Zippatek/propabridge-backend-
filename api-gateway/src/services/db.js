@@ -975,17 +975,30 @@ async function saveAppointment(appt) {
         }
     }
 
+    let scheduledAt = appt.scheduled_at || null;
+    if (!scheduledAt && appt.date) {
+        const rawT = String(appt.time || '10:00').replace(/\s*(AM|PM)\s*$/i, '').trim();
+        const m = rawT.match(/^(\d{1,2}):(\d{2})/);
+        const hh = m ? Math.min(23, parseInt(m[1], 10)) : 10;
+        const mi = m ? Math.min(59, parseInt(m[2], 10)) : 0;
+        const d = new Date(`${appt.date}T${String(hh).padStart(2, '0')}:${String(mi).padStart(2, '0')}:00`);
+        if (!Number.isNaN(d.getTime())) scheduledAt = d;
+    }
+
     const result = await pool.query(
-        `INSERT INTO appointments (id, agency_id, lead_id, lead_name, lead_phone, lead_email, property_id, listing_id, property_title, property_address, date, time, agent_name, agent_phone, session_id, calendar_event_id, calendar_link, status, created_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, 'confirmed', NOW())
+        `INSERT INTO appointments (id, agency_id, lead_id, lead_name, lead_phone, lead_email, property_id, listing_id, property_title, property_address, date, time, scheduled_at, notes, agent_name, agent_phone, session_id, calendar_event_id, calendar_link, status, created_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, NOW())
      RETURNING *`,
         [
             apptId,
             agencyId,
-            appt.lead_id || null, leadName, leadPhone || null, leadEmail || null,
+            appt.lead_id || null, leadName, leadPhone || '', leadEmail || null,
             appt.property_id, appt.listing_id || appt.property_id || null, appt.property_title, appt.property_address || null,
-            appt.date, appt.time, appt.agent_name || 'Propabridge Agent', appt.agent_phone || null,
+            appt.date, appt.time, scheduledAt,
+            appt.notes != null && String(appt.notes).trim() ? String(appt.notes).trim() : null,
+            appt.agent_name || 'Propabridge Agent', appt.agent_phone || null,
             appt.session_id || null, appt.calendar_event_id || null, appt.calendar_link || null,
+            appt.status || 'confirmed',
         ]
     );
     return result.rows[0];

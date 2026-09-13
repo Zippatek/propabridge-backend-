@@ -7,6 +7,8 @@ const router = require('express').Router();
 const { createViewingEvent, cancelViewingEvent, getAvailableSlots } = require('../services/calendar');
 const { saveAppointment, getAppointmentById, getAppointments, updateAppointment, getProperty, checkAppointmentConflict, saveLead, resolveAgencyForProperty, resolveAppointmentLeadPhone } = require('../services/db');
 const { sendWhatsApp, templates } = require('../services/twilio');
+const { pool } = require('../config/database');
+const { sendEmail, hasEmailProvider } = require('../services/mail');
 
 function maskPhone(phone) {
     const s = phone == null ? '' : String(phone).trim();
@@ -179,6 +181,93 @@ router.post('/book', async (req, res) => {
     }
 });
 
+function lagosDateString(d = new Date()) {
+    return d.toLocaleDateString('en-CA', { timeZone: 'Africa/Lagos' });
+}
+
+function parsePortalTime(raw) {
+    const s = String(raw || '10:00').trim() || '10:00';
+    const ampm = s.match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/i);
+    if (ampm) {
+        let hh = parseInt(ampm[1], 10);
+        const mi = parseInt(ampm[2], 10);
+        const ap = ampm[3].toUpperCase();
+        if (ap === 'PM' && hh < 12) hh += 12;
+        if (ap === 'AM' && hh === 12) hh = 0;
+        return `${String(hh).padStart(2, '0')}:${String(mi).padStart(2, '0')}`;
+    }
+    const hm = s.match(/^(\d{1,2}):(\d{2})$/);
+    if (!hm) return '10:00';
+    const hh = Math.min(23, parseInt(hm[1], 10));
+    const mi = Math.min(59, parseInt(hm[2], 10));
+    return `${String(hh).padStart(2, '0')}:${String(mi).padStart(2, '0')}`;
+}
+
+async function notifyPortalInspection({ appt, property, buyer, notes }) {
+    if (!hasEmailProvider()) return { emailed: false };
+    const concierge = String(
+        process.env.CONCIERGE_EMAIL || process.env.TEAM_NOTIFY_EMAIL || 'hello@propabridge.com',
+    ).trim();
+    const when = `${appt.date || ''} ${appt.time || ''}`.trim();
+    const title = property.title || appt.property_title || 'Listing';
+    const addr = property.location || property.address || appt.property_address || '';
+    const buyerLine = [buyer.name, buyer.email, buyer.phone].filter(Boolean).join(' · ');
+    const opsBody = [
+        `New inspection request`,
+        ``,
+        `Listing: ${title}`,
+        addr ? `Address: ${addr}` : null,
+        `When: ${when}`,
+        `Buyer: ${buyerLine || 'Signed-in buyer'}`,
+        notes ? `Note: ${notes}` : null,
+        ``,
+        `Open Inspections in the dashboard to confirm with the verified listing agent.`,
+    ].filter((line) => line != null).join('\n');
+    const buyerBody = [
+        `We received your tour request.`,
+        ``,
+        `Listing: ${title}`,
+        `When: ${when}`,
+        ``,
+        `Inspections are with the verified listing agent. You can follow it under Deals.`,
+    ].join('\n');
+
+    const opsRecipients = new Set();
+    if (concierge.includes('@')) opsRecipients.add(concierge.toLowerCase());
+    if (appt.agency_id) {
+        try {
+            const { rows } = await pool.query(
+                `SELECT email FROM agencies WHERE id::text = $1 AND email IS NOT NULL AND TRIM(email) <> '' LIMIT 1`,
+                [String(appt.agency_id)],
+            );
+            const agencyEmail = rows[0]?.email && String(rows[0].email).trim();
+            if (agencyEmail && agencyEmail.includes('@')) opsRecipients.add(agencyEmail.toLowerCase());
+        } catch (e) {
+            console.warn('[scheduler/portal-book] agency email lookup failed:', e.message);
+        }
+    }
+
+    const results = [];
+    const sendOne = async (to, subject, text) => {
+        try {
+            await sendEmail({ to, subject, text });
+            results.push({ to, ok: true });
+        } catch (e) {
+            console.warn('[scheduler/portal-book] email failed:', to, e.message);
+            results.push({ to, ok: false, error: e.message });
+        }
+    };
+
+    for (const to of opsRecipients) {
+        await sendOne(to, `Inspection request — ${title}`, opsBody);
+    }
+    const buyerEmail = buyer.email && String(buyer.email).trim().toLowerCase();
+    if (buyerEmail && buyerEmail.includes('@') && !opsRecipients.has(buyerEmail)) {
+        await sendOne(buyerEmail, `Tour request received — ${title}`, buyerBody);
+    }
+    return { emailed: results.some((r) => r.ok), results };
+}
+
 /**
  * @swagger
  * /scheduler/slots:
@@ -223,6 +312,147 @@ const verifySchedulerAccess = (req, res, next) => {
         });
     });
 };
+
+/**
+ * Authenticated portal booking — writes the same appointments row that
+ * /agency/inspections and /admin/appointments already list. Phone is optional.
+ * WhatsApp is not the primary path (email + in-dashboard notifications).
+ */
+router.post('/portal-book', verifySchedulerAccess, async (req, res) => {
+    try {
+        if (req.isAdmin && !req.user) {
+            return res.status(401).json({ error: 'Sign in to arrange a tour.' });
+        }
+        const userId = req.user && req.user.id;
+        if (!userId) {
+            return res.status(401).json({ error: 'Sign in to arrange a tour.' });
+        }
+
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const propertyId = String(body.property_id || body.listing_id || '').trim();
+        const date = String(body.date || '').trim();
+        const time = parsePortalTime(body.time);
+        const notes = String(body.notes || '').trim().slice(0, 400);
+
+        if (!propertyId) {
+            return res.status(400).json({ error: 'property_id is required' });
+        }
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+            return res.status(400).json({ error: 'date is required (YYYY-MM-DD)' });
+        }
+        const today = lagosDateString();
+        if (date < today) {
+            return res.status(400).json({ error: 'Choose a date from today onward.' });
+        }
+        const max = new Date(`${today}T00:00:00`);
+        max.setDate(max.getDate() + 90);
+        if (date > max.toISOString().slice(0, 10)) {
+            return res.status(400).json({ error: 'Choose a date within 90 days.' });
+        }
+
+        let property = null;
+        try { property = await getProperty(propertyId); } catch { /* non-critical */ }
+        if (!property) {
+            property = {
+                property_id: propertyId,
+                id: propertyId,
+                title: body.property_title || 'Property viewing',
+                location: body.property_address || body.location || null,
+                address: body.property_address || body.location || null,
+                agent: 'Propabridge Agent',
+            };
+        }
+
+        const conflict = await checkAppointmentConflict(property.property_id || propertyId, date, time).catch(() => null);
+        if (conflict) {
+            return res.status(409).json({
+                error: 'That time is already booked. Pick another slot.',
+                conflict: { date: conflict.date, time: conflict.time, status: conflict.status },
+            });
+        }
+
+        let profile = { first_name: null, last_name: null, email: req.user.email || null, phone: null };
+        try {
+            const { rows } = await pool.query(
+                `SELECT first_name, last_name, email, phone FROM users WHERE id::text = $1 LIMIT 1`,
+                [String(userId)],
+            );
+            if (rows[0]) {
+                profile = {
+                    first_name: rows[0].first_name,
+                    last_name: rows[0].last_name,
+                    email: rows[0].email || req.user.email || null,
+                    phone: rows[0].phone || null,
+                };
+            }
+        } catch (e) {
+            console.warn('[scheduler/portal-book] profile lookup failed:', e.message);
+        }
+
+        const leadName = [profile.first_name, profile.last_name].filter(Boolean).join(' ').trim()
+            || (profile.email ? String(profile.email).split('@')[0] : '')
+            || 'Buyer';
+        const leadPhone = profile.phone ? String(profile.phone).trim() : '';
+        const leadEmail = profile.email ? String(profile.email).trim() : '';
+        const propId = property.property_id || propertyId;
+
+        const appt = await saveAppointment({
+            property_id: propId,
+            listing_id: propId,
+            lead_id: userId,
+            lead_name: leadName,
+            lead_phone: leadPhone,
+            lead_email: leadEmail || null,
+            property_title: property.title || body.property_title || 'Property viewing',
+            property_address: property.location || property.address || body.property_address || null,
+            date,
+            time,
+            notes: notes || null,
+            agent_name: property.agent || 'Propabridge Agent',
+            status: 'pending',
+        });
+
+        try {
+            const { v4: uuidv4 } = require('uuid');
+            const agencyId = appt.agency_id || await resolveAgencyForProperty(propId);
+            await saveLead({
+                id: `lead_${uuidv4().slice(0, 8)}`,
+                name: leadName,
+                phone: leadPhone || null,
+                email: leadEmail || null,
+                status: 'viewing_scheduled',
+                source: 'portal',
+                intent: 'viewing',
+                property_id: propId,
+                property_interest: propId ? [propId] : [],
+                agency_id: agencyId,
+            });
+        } catch (leadErr) {
+            console.warn('[scheduler/portal-book] lead capture failed (non-fatal):', leadErr.message);
+        }
+
+        let notify = { emailed: false };
+        try {
+            notify = await notifyPortalInspection({
+                appt,
+                property,
+                buyer: { name: leadName, email: leadEmail, phone: leadPhone },
+                notes,
+            });
+        } catch (e) {
+            console.warn('[scheduler/portal-book] notify failed (non-fatal):', e.message);
+        }
+
+        res.status(201).json({
+            success: true,
+            appointment: appt,
+            emailed: Boolean(notify.emailed),
+        });
+    } catch (err) {
+        console.error('[scheduler/portal-book]', err);
+        res.status(500).json({ error: err.message || 'Could not arrange this tour.' });
+    }
+});
 
 /**
  * @swagger
