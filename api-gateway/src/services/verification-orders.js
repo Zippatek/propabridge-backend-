@@ -279,8 +279,10 @@ function sanitizeCustomerText(text) {
     s = s.replace(/\bSentinel(?:-2)?\b/gi, 'satellite imagery');
     s = s.replace(/\bgoogle\s+street\s+view\b/gi, 'street-level photo');
     s = s.replace(/\bstreet\s+view\b/gi, 'street-level photo');
-    s = s.replace(/\bamazon\s+nova(?:\s*[-]?\s*(?:lite|pro))?\b/gi, 'our analysis');
+    s = s.replace(/\bamazon\s+nova(?:\s*[-]?\s*(?:lite|pro|vision))?\b/gi, 'our analysis');
+    s = s.replace(/\bnova\s+vision\b/gi, 'our analysis');
     s = s.replace(/\bnova[- ]?(lite|pro)\b/gi, 'our analysis');
+    s = s.replace(/\bnova\b/gi, 'our analysis');
     s = s.replace(/\b(?:amazon\s+)?bedrock\b/gi, 'our analysis');
     s = s.replace(/\bgemini[- ]?\w*/gi, 'our analysis');
     s = s.replace(/\bclaude(?:[- ]?[\w.]+)?\b/gi, 'our analysis');
