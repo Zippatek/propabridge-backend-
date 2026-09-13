@@ -283,7 +283,7 @@ function sanitizeCustomerText(text) {
     s = s.replace(/(?:our analysis|bedrock|amazon nova)\s+\d{3}:[^.]*\.?/gi, '');
     s = s.replace(/the detected file MIME type[^.]*\.?/gi, '');
     if (leak && /image analysis did not complete/i.test(s)) {
-        return 'Photo analysis did not complete. Send the listing photos on WhatsApp.';
+        return 'Photo analysis did not complete. Upload the listing photos on this report or send them on WhatsApp.';
     }
     if (leak && /documents were uploaded but could not be read/i.test(s)) {
         return 'Documents were uploaded but the text could not be read. This is a text comparison only, not a registry confirmation.';
@@ -340,7 +340,7 @@ function sanitizeCustomerText(text) {
         .replace(/\.{2,}/g, '.')
         .trim();
     if (leak && /MIME type|image\/webp|our analysis\s+\d{3}/i.test(s)) {
-        return 'Photo analysis did not complete. Send the listing photos on WhatsApp.';
+        return 'Photo analysis did not complete. Upload the listing photos on this report or send them on WhatsApp.';
     }
     return s;
 }
@@ -718,6 +718,47 @@ async function createOrUpdateIntake(body = {}) {
         }
     }
     return { row, missing: missingSlots(row) };
+}
+
+/**
+ * Portal (and authenticated dashboard) attach — same merge + re-run as WhatsApp
+ * attach_verification_media. Does not replace the WhatsApp path.
+ */
+async function attachPortalEvidence(publicId, { files = [], mediaUrls = [], documentUrls = [], source = 'dashboard', contactEmail = null } = {}) {
+    const existing = await getByPublicId(publicId);
+    if (!existing) {
+        const err = new Error('Report not found');
+        err.status = 404;
+        throw err;
+    }
+
+    const { uploadToCDN } = require('./media/uploadToCDN');
+    const photos = [];
+    const docs = [];
+    const prefix = `verify/${String(publicId).toLowerCase()}/`;
+
+    for (const f of files) {
+        if (!f || !f.buffer) continue;
+        const mime = String(f.mimetype || 'application/octet-stream');
+        const name = String(f.originalname || '');
+        const url = await uploadToCDN(f.buffer, mime, prefix);
+        const item = { url, content_type: mime, name: name || null };
+        if (/pdf/i.test(mime) || /\.pdf$/i.test(name)) docs.push(item);
+        else photos.push(item);
+    }
+
+    const { row } = await createOrUpdateIntake({
+        public_id: publicId,
+        source,
+        contact_email: contactEmail,
+        media_urls: [...photos, ...mediaUrls],
+        document_urls: [...docs, ...documentUrls],
+    });
+
+    if (row.needs_rerun) {
+        return runChecksAndMaybeReport(row);
+    }
+    return row;
 }
 
 async function applyQuote(row) {
@@ -1468,18 +1509,33 @@ async function runChecks(row) {
 
     const geoEnv = await runCheck('geocode', () => geocode(locQuery), { timeoutMs: 12000 });
     const coords = record('geocode', geoEnv);
-    if (coords && coords.lat != null && !isUsableCoordinate(lat, lng)) {
+    const listingPin = listing && isUsableCoordinate(listing.lat, listing.lng);
+    const geoHit = coords && coords.usable !== false && isUsableCoordinate(coords.lat, coords.lng);
+    if (listingPin) {
+        formatted = formatted || (coords && coords.formatted) || locQuery;
+        checks.geocode = { ok: true, formatted, lat, lng, query: locQuery };
+    } else if (geoHit) {
         lat = coords.lat;
         lng = coords.lng;
         formatted = coords.formatted || locQuery;
-        checks.geocode = { ok: true, formatted, lat, lng, query: locQuery };
+        checks.geocode = { ok: true, formatted, lat, lng, query: locQuery, types: coords.types || [] };
+    } else if (coords && coords.usable === false) {
+        lat = null;
+        lng = null;
+        formatted = null;
+        checks.geocode = { ok: false, query: locQuery, formatted: coords.formatted || null };
+        checks.needs_human.push('location');
     } else if (isUsableCoordinate(lat, lng)) {
-        formatted = formatted || (coords && coords.formatted) || locQuery;
+        formatted = formatted || locQuery;
         checks.geocode = { ok: true, formatted, lat, lng, query: locQuery };
     } else {
+        lat = null;
+        lng = null;
         checks.geocode = { ok: false, query: locQuery };
         checks.needs_human.push('location');
     }
+
+    const havePin = isUsableCoordinate(lat, lng);
 
     const uploadedPhotoUrls = [];
     for (const m of Array.isArray(row.media_urls) ? row.media_urls : []) {
@@ -1560,21 +1616,30 @@ async function runChecks(row) {
         samePhotosEnv,
     ] = await Promise.all([
         runCheck('street_view', () => {
+            if (!havePin) return { status: 'not_run', note: 'no map pin', images: [] };
             const { captureStreetView } = require('./streetView');
             return captureStreetView(row.public_id, lat, lng);
         }),
-        runCheck('map_image', () => persistStaticMapChip(row.public_id, lat, lng), { timeoutMs: 15000 }),
+        runCheck('map_image', () => (havePin ? persistStaticMapChip(row.public_id, lat, lng) : null), {
+            timeoutMs: 15000,
+        }),
         runCheck(
             'satellite',
             () => {
-                if (lat == null || lng == null) return { status: 'not_run', note: 'no coordinates' };
+                if (!havePin) return { status: 'not_run', note: 'no map pin' };
                 const { runSentinelAtCoords } = require('./verification');
                 return runSentinelAtCoords(lat, lng, row.public_id, { timeoutMs: SATELLITE_TIMEOUT_MS - 2000 });
             },
             { timeoutMs: SATELLITE_TIMEOUT_MS }
         ),
-        runCheck('footprint', () => footprintAtPin(lat, lng), { timeoutMs: 18000 }),
-        runCheck('places', () => nearbyContext(lat, lng), { timeoutMs: 14000 }),
+        runCheck('footprint', () => (havePin ? footprintAtPin(lat, lng) : { status: 'not_run', note: 'no map pin' }), {
+            timeoutMs: 18000,
+        }),
+        runCheck(
+            'places',
+            () => (havePin ? nearbyContext(lat, lng) : { status: 'not_run', note: 'no map pin' }),
+            { timeoutMs: 14000 }
+        ),
         runCheck(
             'photos',
             () => {
@@ -1601,8 +1666,8 @@ async function runChecks(row) {
                         property_type: (listing && listing.property_type) || 'house',
                         bedrooms: listing && listing.bedrooms,
                         listing_type: (listing && listing.listing_type) || null,
-                        latitude: lat,
-                        longitude: lng,
+                        latitude: havePin ? lat : null,
+                        longitude: havePin ? lng : null,
                     });
                     return { status: 'complete', opinion };
                 } finally {
@@ -1611,7 +1676,11 @@ async function runChecks(row) {
             },
             { timeoutMs: 12000 }
         ),
-        runCheck('dup_pins', () => overlappingPins(lat, lng, row.public_id), { timeoutMs: 10000 }),
+        runCheck(
+            'dup_pins',
+            () => (havePin ? overlappingPins(lat, lng, row.public_id) : { status: 'not_run', note: 'no map pin' }),
+            { timeoutMs: 10000 }
+        ),
         runCheck('documents', () => documentConsistency(row)),
         runCheck('area_risk', () => {
             const { areaRiskNews } = require('./areaIntel');
@@ -1638,6 +1707,7 @@ async function runChecks(row) {
             });
         }),
         runCheck('public_comps', () => {
+            if (!havePin && !listing) return { status: 'not_run', note: 'place not verified' };
             const { publicCompsSearch } = require('./areaIntel');
             return publicCompsSearch({ listing, area: areaForSearch, city: cityForSearch, budget: searchBudget });
         }),
@@ -1686,7 +1756,7 @@ async function runChecks(row) {
     checks.same_photos = samePhotos;
     checks.search_budget = { max: searchBudget.max, used: searchBudget.used, queries: searchBudget.queries };
 
-    if (lat != null && lng != null && (row.lat !== lat || row.lng !== lng)) {
+    if (row.lat !== lat || row.lng !== lng) {
         await pool
             .query(`UPDATE verification_orders SET lat = $2, lng = $3, updated_at = NOW() WHERE id = $1`, [
                 row.id,
@@ -1794,8 +1864,9 @@ function assembleReport(row, ctx) {
     const q1 = {};
     if (!locationOk) {
         q1.status = 'Could not verify';
-        q1.finding = 'We could not turn what was sent into a map pin.';
-        q1.recommendation = 'Send the estate name, street, and nearest landmark, or a dropped pin on WhatsApp.';
+        q1.finding = 'We could not turn this into a map pin.';
+        q1.recommendation =
+            'Send the estate name, the street, and a nearby landmark, or drop a pin — upload on this report or send it on WhatsApp.';
     } else if (cityBlock) {
         q1.status = 'Could not verify';
         q1.finding = sanitizeCustomerText(cityBlock.message);
@@ -1840,8 +1911,8 @@ function assembleReport(row, ctx) {
         q2.finding = photoLine;
         q2.recommendation =
             photoSource === 'upload'
-                ? 'Send photos of the gate, the building, and the street — not an ID or a screenshot — and we will add this section.'
-                : 'Send photos of the gate, the building, and the street on WhatsApp and we will add this section at no extra cost.';
+                ? 'Upload photos of the gate, the building, and the street — not an ID or a screenshot — and we will add this section.'
+                : 'Upload photos of the gate, the building, and the street on this report, or send them on WhatsApp, and we will add this section at no extra cost.';
     } else if (photos.contradicts_claim) {
         q2.status = 'Evidence found';
         q2.finding = photoLine;
@@ -1857,7 +1928,7 @@ function assembleReport(row, ctx) {
     } else {
         q2.status = 'Could not verify';
         q2.finding = photoLine;
-        q2.recommendation = 'Send photos on WhatsApp so we can compare them against the site.';
+        q2.recommendation = 'Upload photos on this report, or send them on WhatsApp, so we can compare them against the site.';
     }
     if (street.status === 'ok' && street.images.length) {
         q2.finding += ' Street-level imagery is attached below so you can compare it yourself.';
@@ -1868,7 +1939,12 @@ function assembleReport(row, ctx) {
     const builtPresent = analysis ? analysis.structure_present : null;
     const osmBuildings = footprint.status === 'complete' ? footprint.building_count : null;
     const q3 = {};
-    if (satellite.status === 'complete' && analysis) {
+    if (!locationOk) {
+        q3.status = 'Could not verify';
+        q3.finding = 'We could not place this on a map, so we did not read satellite imagery for that estate.';
+        q3.recommendation =
+            'Send the estate name, the street, and a nearby landmark, or drop a pin — upload on this report or send it on WhatsApp.';
+    } else if (satellite.status === 'complete' && analysis) {
         if (builtPresent === true && osmBuildings === 0) {
             q3.status = 'Evidence found';
             q3.finding =
@@ -1903,7 +1979,7 @@ function assembleReport(row, ctx) {
         q3.finding = 'Satellite change analysis did not complete for this pin.';
         q3.recommendation = null;
     }
-    if (osmBuildings != null && !(builtPresent === true && osmBuildings === 0)) {
+    if (locationOk && osmBuildings != null && !(builtPresent === true && osmBuildings === 0)) {
         q3.finding += osmBuildings > 0
             ? ` Independent mapping data records ${osmBuildings} building outline${osmBuildings === 1 ? '' : 's'} within 90m.`
             : ' Independent mapping data records no building outlines within 90m of the pin.';
@@ -1911,7 +1987,11 @@ function assembleReport(row, ctx) {
 
     // ── Q4 · Access and surroundings ────────────────────────────────────────
     const q4 = {};
-    if (places.status === 'complete' && places.places.length) {
+    if (!locationOk) {
+        q4.status = 'Could not verify';
+        q4.finding = 'We could not place this on a map, so we did not check nearby amenities.';
+        q4.recommendation = null;
+    } else if (places.status === 'complete' && places.places.length) {
         const near = places.places.slice(0, 3).map((p) => `${p.name} (${p.distance_m}m)`);
         q4.status = 'Verified';
         q4.finding = `The pin sits in a built-up, serviced area. Nearest recorded landmarks: ${near.join(', ')}.`;
@@ -2253,13 +2333,13 @@ function assembleReport(row, ctx) {
     // ── What we still need from the customer ────────────────────────────────
     const requests = [];
     if (photos.status === 'no_photos') {
-        requests.push('Photos of the gate, the building, and the street — the advert published none we could pull.');
+        requests.push('Photos of the gate, the building, and the street — upload them on this report or send them on WhatsApp.');
     }
     if (checks.document_count === 0) {
         requests.push(NO_DOCS_ASK);
     }
     if (!locationOk) {
-        requests.push('A dropped WhatsApp pin or the estate name and nearest landmark.');
+        requests.push('A dropped pin, or the estate name plus street and a nearby landmark — upload on this report or send on WhatsApp.');
     }
 
     const identity = {
@@ -2322,7 +2402,7 @@ function assembleReport(row, ctx) {
                   'A neighbour and access check — who is on site, and how you get in.',
               ],
               quote:
-                  'Ask for a quote on WhatsApp. L2 On-site is a field visit, not a second public price. It reduces physical uncertainty. Title still needs a lawyer.',
+                  'Ask for a quote here or on WhatsApp. L2 On-site is a field visit, not a second public price. It reduces physical uncertainty. Title still needs a lawyer.',
           }
         : {
               recommended: false,
@@ -2387,6 +2467,15 @@ function naira(n) {
     return `₦${v.toLocaleString('en-NG')}`;
 }
 
+/** Asking/comp prices below a cheap annual rent are almost always parse errors (₦3 from "3 bedroom"). */
+const MIN_PLAUSIBLE_NGN = 50_000;
+const MAX_PLAUSIBLE_NGN = 50_000_000_000;
+
+function plausibleNaira(n) {
+    const v = Number(n);
+    return Number.isFinite(v) && v >= MIN_PLAUSIBLE_NGN && v <= MAX_PLAUSIBLE_NGN;
+}
+
 /**
  * "Am I being overcharged because I live abroad?"
  *
@@ -2398,6 +2487,7 @@ function buildPriceSection({ asking, internal, publicComps, area }) {
     const op = (internal && internal.status === 'complete' && internal.opinion) || null;
     const internalN = op && Number(op.sample_size) ? Number(op.sample_size) : 0;
     const publicN = publicComps && publicComps.status === 'complete' ? Number(publicComps.count) || 0 : 0;
+    const ask = plausibleNaira(asking) ? Number(asking) : null;
 
     let low = null;
     let high = null;
@@ -2427,14 +2517,18 @@ function buildPriceSection({ asking, internal, publicComps, area }) {
         basis = 'a thin set of comparable listings';
     } else if (publicN > 0) {
         low = publicComps.low_ngn;
-            high = publicComps.high_ngn;
+        high = publicComps.high_ngn;
         mid = publicComps.median_ngn;
         sampleN = publicN;
         basis = 'a thin set of public adverts';
         for (const s of publicComps.samples || []) sources.push({ title: s.title, url: s.url, source: s.source, date: s.date });
     }
 
-    if (!asking && !mid) {
+    if (!plausibleNaira(low)) low = null;
+    if (!plausibleNaira(high)) high = null;
+    if (!plausibleNaira(mid)) mid = null;
+
+    if (!ask && !mid) {
         return {
             key: 'price',
             label: 'Price against the area',
@@ -2450,15 +2544,15 @@ function buildPriceSection({ asking, internal, publicComps, area }) {
     let status = 'Evidence found';
     let verdict = null;
 
-    if (asking) bits.push(`The advert asks ${naira(asking)}.`);
+    if (ask) bits.push(`The advert asks ${naira(ask)}.`);
     if (band) {
         bits.push(
             `Comparable ${area ? `${area} ` : ''}properties sit at ${band}${sampleN ? ` across ${sampleN} comparable${sampleN === 1 ? '' : 's'}` : ''}, based on ${basis}.`
         );
     }
 
-    if (asking && mid) {
-        const ratio = Number(asking) / Number(mid);
+    if (ask && mid) {
+        const ratio = Number(ask) / Number(mid);
         if (ratio >= 1.35) {
             verdict = 'Above range';
             status = 'Evidence found';
@@ -3247,6 +3341,7 @@ module.exports = {
     EVIDENCE_STATUSES,
     STATUSES,
     createOrUpdateIntake,
+    attachPortalEvidence,
     shouldUpdateExistingOrder,
     applyQuote,
     initializePayment,
@@ -3275,6 +3370,7 @@ module.exports = {
     paystackConfigured,
     normalizePhone,
     assembleReport,
+    buildPriceSection,
     tidyAdvertArea,
     sellerForSearch,
     readableVerifyUrl,

@@ -5,6 +5,8 @@
  *   POST /verification-orders
  *   GET  /verification-orders/public/:publicId
  *   POST /verification-orders/:publicId/pay
+ *   POST /verification-orders/:publicId/media
+ *   POST /verification-orders/:publicId/request-l2
  *   POST /verification-orders/webhooks/paystack
  *
  * Admin / ADK:
@@ -22,7 +24,9 @@
 
 const express = require('express');
 const crypto = require('crypto');
+const multer = require('multer');
 const svc = require('../services/verification-orders');
+const { verifyFirebaseToken } = require('../middleware/auth');
 
 const publicRouter = express.Router();
 const adminRouter = express.Router();
@@ -41,6 +45,25 @@ function requireAdkOrAdmin(req, res, next) {
     const tok = req.headers['x-admin-token'] || req.headers['x-adk-secret'];
     if (tok === ADMIN_TOKEN || tok === ADK_SECRET) return next();
     return res.status(401).json({ error: 'Unauthorized' });
+}
+
+function requireCustomerOrAdk(req, res, next) {
+    const tok = req.headers['x-admin-token'] || req.headers['x-adk-secret'];
+    if (tok === ADMIN_TOKEN || tok === ADK_SECRET) return next();
+    return verifyFirebaseToken(req, res, next);
+}
+
+const mediaUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 12 * 1024 * 1024, files: 8 },
+});
+
+function maybeMultipartFiles(req, res, next) {
+    const ct = String(req.headers['content-type'] || '');
+    if (ct.includes('multipart/form-data')) {
+        return mediaUpload.array('files', 8)(req, res, next);
+    }
+    return next();
 }
 
 function verifyPaystackSignature(req) {
@@ -120,6 +143,63 @@ publicRouter.post('/:publicId/pay', async (req, res) => {
         });
     } catch (err) {
         res.status(500).json({ error: err.message });
+    }
+});
+
+publicRouter.post('/:publicId/media', requireCustomerOrAdk, maybeMultipartFiles, async (req, res) => {
+    try {
+        const files = Array.isArray(req.files) ? req.files : [];
+        const body = req.body || {};
+        const mediaUrls = Array.isArray(body.media_urls)
+            ? body.media_urls
+            : body.media_urls
+              ? [body.media_urls]
+              : [];
+        const documentUrls = Array.isArray(body.document_urls)
+            ? body.document_urls
+            : body.document_urls
+              ? [body.document_urls]
+              : [];
+        if (!files.length && !mediaUrls.length && !documentUrls.length) {
+            return res.status(400).json({ error: 'Upload a photo or document' });
+        }
+        const row = await svc.attachPortalEvidence(req.params.publicId, {
+            files,
+            mediaUrls,
+            documentUrls,
+            source: 'dashboard',
+            contactEmail: (req.user && (req.user.email || req.body && req.body.email)) || null,
+        });
+        res.json({
+            ok: true,
+            order: svc.customerSafeOrder(row, { includeReport: true }),
+            attached: files.length + mediaUrls.length + documentUrls.length,
+        });
+    } catch (err) {
+        if (err && err.status === 404) {
+            return res.status(404).json({ error: 'Report not found' });
+        }
+        console.error('[verification-orders] media attach failed:', err.message);
+        res.status(500).json({ error: 'Could not attach files' });
+    }
+});
+
+publicRouter.post('/:publicId/request-l2', requireCustomerOrAdk, async (req, res) => {
+    try {
+        const existing = await svc.getByPublicId(req.params.publicId);
+        if (!existing) return res.status(404).json({ error: 'Job not found' });
+        const result = await svc.requestL2(existing, {
+            createdBy: (req.user && (req.user.email || req.user.id)) || 'dashboard',
+        });
+        res.json({
+            ok: true,
+            reused: result.reused,
+            field_job_id: result.field_job_id,
+            order: svc.customerSafeOrder(result.row || existing, { includeReport: true }),
+        });
+    } catch (err) {
+        console.error('[verification-orders] customer request-l2:', err.message);
+        res.status(err.status || 500).json({ error: err.message || 'Could not request L2 On-site' });
     }
 });
 

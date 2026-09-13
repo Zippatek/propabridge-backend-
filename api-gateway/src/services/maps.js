@@ -42,6 +42,74 @@ function geocodeQueryFallbacks(address) {
     return [...new Set([raw, withCountry, commaCity, areaOnly ? `${areaOnly}, Nigeria` : null].filter(Boolean))];
 }
 
+/** Words that must not count as proof Google found the typed estate. */
+const GEOCODE_STOP_TOKENS = new Set([
+    'nigeria', 'ng', 'estate', 'estates', 'phase', 'court', 'close', 'street', 'road',
+    'avenue', 'gardens', 'garden', 'city', 'layout', 'extension', 'village', 'town',
+    'area', 'district', 'housing', 'homes', 'plus', 'new', 'international', 'the',
+    'and', 'of', 'in', 'near', 'by', 'lagos', 'abuja', 'state', 'lga', 'plot', 'land',
+    'house', 'duplex', 'apartment', 'flat', 'for', 'sale', 'rent', 'bedroom', 'federal',
+    'republic',
+]);
+
+const PRECISE_GEOCODE_TYPES = new Set([
+    'street_address', 'premise', 'subpremise', 'route', 'intersection',
+    'neighborhood', 'sublocality', 'sublocality_level_1', 'sublocality_level_2',
+    'sublocality_level_3', 'establishment', 'point_of_interest', 'park',
+    'airport', 'university', 'shopping_mall', 'plus_code',
+]);
+
+const CITY_GEOCODE_TYPES = new Set(['locality', 'administrative_area_level_2', 'postal_town']);
+
+function distinctiveQueryTokens(query) {
+    return String(query || '')
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .split(/\s+/)
+        .filter((t) => t.length >= 4 && !GEOCODE_STOP_TOKENS.has(t));
+}
+
+function viewportSpanDeg(viewport) {
+    if (!viewport || !viewport.northeast || !viewport.southwest) return null;
+    return Math.max(
+        Math.abs(Number(viewport.northeast.lat) - Number(viewport.southwest.lat)),
+        Math.abs(Number(viewport.northeast.lng) - Number(viewport.southwest.lng))
+    );
+}
+
+/**
+ * Google Geocoding with components=country:NG will happily return the country
+ * centroid (or a random city) for a nonsense estate name. That pin must not
+ * become "Address Verified" or 0m amenities.
+ */
+function isUsablePlaceGeocode(hit, query) {
+    if (!hit || hit.lat == null || hit.lng == null) return false;
+    const types = Array.isArray(hit.types) ? hit.types : [];
+    const formatted = String(hit.formatted || '').trim();
+    if (!formatted) return false;
+    if (/^(nigeria|federal republic of nigeria)\.?$/i.test(formatted)) return false;
+    if (types.includes('country') && !types.some((t) => PRECISE_GEOCODE_TYPES.has(t) || CITY_GEOCODE_TYPES.has(t))) {
+        return false;
+    }
+    const span = viewportSpanDeg(hit.viewport);
+    // Nigeria itself is ~10°. A state-sized blob is not an estate pin.
+    if (span != null && span > 2.5) return false;
+
+    const tokens = distinctiveQueryTokens(query);
+    const hay = formatted.toLowerCase();
+    const tokenMatch = tokens.length ? tokens.some((t) => hay.includes(t)) : null;
+    if (tokenMatch === false) return false;
+
+    const hasPrecise = types.some((t) => PRECISE_GEOCODE_TYPES.has(t));
+    const hasCity = types.some((t) => CITY_GEOCODE_TYPES.has(t));
+    if (hasPrecise) return true;
+    if (hasCity && (tokenMatch === true || tokens.length === 0)) return true;
+    if (hit.location_type === 'APPROXIMATE' && !hasPrecise && !hasCity) return false;
+    if (hit.partial_match && tokenMatch !== true) return false;
+    if (hit.source === 'known_area') return true;
+    return false;
+}
+
 function getDistanceFromLatLonInKm(lat1, lon1, lat2, lon2) {
     const R = 6371; // Radius of the earth in km
     const dLat = deg2rad(lat2 - lat1);
@@ -111,11 +179,17 @@ async function geocodeOnce(address, key) {
     const response = await axios.get(url);
     if (response.data.status === 'OK' && response.data.results.length > 0) {
         const r = response.data.results[0];
+        const geometry = r.geometry || {};
+        const loc = geometry.location || {};
         return {
-            lat: r.geometry.location.lat,
-            lng: r.geometry.location.lng,
+            lat: loc.lat,
+            lng: loc.lng,
             formatted: r.formatted_address || address,
             types: r.types || [],
+            location_type: geometry.location_type || null,
+            viewport: geometry.viewport || null,
+            partial_match: Boolean(r.partial_match),
+            usable: true,
         };
     }
     return null;
@@ -123,16 +197,25 @@ async function geocodeOnce(address, key) {
 
 async function geocode(address) {
     const key = resolveMapsKey();
-    if (!key) return knownAreaPin(address);
+    let lastRejected = null;
+    if (!key) {
+        const known = knownAreaPin(address);
+        if (known && isUsablePlaceGeocode(known, address)) return { ...known, usable: true };
+        return known ? { ...known, usable: false } : null;
+    }
     try {
         for (const q of geocodeQueryFallbacks(address)) {
             const hit = await geocodeOnce(q, key);
-            if (hit) return hit;
+            if (!hit) continue;
+            if (isUsablePlaceGeocode(hit, address)) return hit;
+            lastRejected = { ...hit, usable: false };
         }
     } catch (err) {
         console.error('[Maps API] Geocode failed:', err.message);
     }
-    return knownAreaPin(address);
+    const known = knownAreaPin(address);
+    if (known && isUsablePlaceGeocode(known, address)) return { ...known, usable: true };
+    return lastRejected;
 }
 
 /**
@@ -173,4 +256,6 @@ module.exports = {
     geocode,
     knownAreaPin,
     geocodeQueryFallbacks,
+    isUsablePlaceGeocode,
+    distinctiveQueryTokens,
 };
