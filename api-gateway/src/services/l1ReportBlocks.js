@@ -443,7 +443,7 @@ function buildCompetingClaim({ dupListing, dupPins, samePhotos, sellerRisk }) {
     if (dupListing && dupListing.status === 'complete' && dupCount > 0) {
         concern = true;
         bits.push(
-            `The same property appears to be advertised in ${dupCount} other place${dupCount === 1 ? '' : 's'}. Multiple adverts are normal when agents share stock — compare the prices and the named contact.`
+            `We found ${dupCount} other public advert${dupCount === 1 ? '' : 's'} for similar properties in this area. That is not proof it is the same plot — compare the prices and the named contact.`
         );
         sources.push(...(dupListing.listings || []));
     } else if (dupListing && dupListing.status === 'complete') {

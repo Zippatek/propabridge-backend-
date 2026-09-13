@@ -132,6 +132,8 @@ const {
     assert.strictEqual(claim.status, 'Evidence found');
     assert.ok(claim.text.includes(DOUBLE_SALE_LIMIT));
     assert.ok(/not evidence of a double sale/i.test(claim.text));
+    assert.ok(/similar properties/i.test(claim.text));
+    assert.ok(!/the same property appears to be advertised/i.test(claim.text));
 }
 
 {

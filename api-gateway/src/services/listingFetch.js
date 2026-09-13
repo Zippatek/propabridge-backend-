@@ -70,6 +70,26 @@ function uniqueTokens(tokens) {
     return out;
 }
 
+const SKIP_SLUG_WORDS = new Set([
+    'bedroom',
+    'bedrooms',
+    'bathroom',
+    'bathrooms',
+    'property',
+    'properties',
+    'listing',
+    'listings',
+    'brand',
+    'new',
+    'at',
+    'in',
+    'the',
+    'and',
+    'for',
+    'with',
+    'near',
+]);
+
 function parseListingUrl(rawUrl) {
     if (!rawUrl || !/^https?:\/\//i.test(String(rawUrl))) return null;
     let u;
@@ -80,12 +100,15 @@ function parseListingUrl(rawUrl) {
     }
     const host = u.hostname.replace(/^www\./, '');
     const parts = u.pathname.split('/').filter(Boolean);
-    const pathBlob = parts.join('-');
     const slugRaw = decodeURIComponent(parts[parts.length - 1] || '');
     const slug = slugRaw.replace(/\.[a-z0-9]+$/i, '');
-    const tokens = `${pathBlob}`.split(/[-_]+/).filter(Boolean);
+    const tokens = slug.split(/[-_]+/).filter(Boolean);
     const last = tokens[tokens.length - 1] || '';
     if (/^[a-z0-9]{4,10}$/i.test(last) && /\d/.test(last) && /[a-z]/i.test(last)) {
+        tokens.pop();
+    }
+    // WordPress duplicate slugs end in -2, -3, -4. That is not a district name.
+    if (/^\d{1,2}$/.test(tokens[tokens.length - 1] || '')) {
         tokens.pop();
     }
 
@@ -94,6 +117,11 @@ function parseListingUrl(rawUrl) {
     let intent = null;
     let propertyType = null;
     const locationTokens = [];
+
+    for (const part of parts) {
+        const t = decodeURIComponent(part).toLowerCase();
+        if (INTENT_MAP[t]) intent = INTENT_MAP[t];
+    }
 
     for (let i = 0; i < tokens.length; i += 1) {
         const t = tokens[i].toLowerCase();
@@ -122,7 +150,7 @@ function parseListingUrl(rawUrl) {
             propertyType = t === 'selfcontain' ? 'self-contain' : t;
             continue;
         }
-        if (['bedroom', 'bedrooms', 'bathroom', 'bathrooms', 'property'].includes(t)) continue;
+        if (SKIP_SLUG_WORDS.has(t)) continue;
         locationTokens.push(tokens[i]);
     }
 
@@ -192,17 +220,96 @@ function pickPrice(text) {
     return Number.isFinite(n) && n > 0 ? n : null;
 }
 
-function extractFromHtml(html, baseUrl) {
-    const title = metaContent(html, 'og:title') || metaContent(html, 'twitter:title');
-    const description = metaContent(html, 'og:description') || metaContent(html, 'twitter:description');
-    const image = metaContent(html, 'og:image') || metaContent(html, 'twitter:image');
-    const images = [];
-    if (image) images.push(image.startsWith('http') ? image : new URL(image, baseUrl).toString());
-    const ogImages = String(html || '').matchAll(/<meta[^>]+property=["']og:image["'][^>]*content=["']([^"']+)["']/gi);
-    for (const m of ogImages) {
-        const u = decodeHtml(m[1]);
-        if (u && !images.includes(u)) images.push(u.startsWith('http') ? u : new URL(u, baseUrl).toString());
+const SKIP_IMAGE = /logo|icon|avatar|placeholder|sprite|favicon|gravatar|css-images|\/poi\/|fullsizerender/i;
+const RELATED_SOCIAL = /pinterest\.com|facebook\.com|twitter\.com|wa\.me/i;
+const SIZE_SUFFIX = /-\d{2,4}x\d{2,4}(?=\.[a-z]+$)/i;
+
+function absolutizeUrl(raw, baseUrl) {
+    let u = decodeHtml(raw).replace(/&amp;/g, '&').trim();
+    if (!u || RELATED_SOCIAL.test(u)) return null;
+    if (u.startsWith('//')) u = `https:${u}`;
+    if (!/^https?:\/\//i.test(u)) {
+        try {
+            u = new URL(u, baseUrl).toString();
+        } catch {
+            return null;
+        }
     }
+    return u;
+}
+
+function isListingPhotoUrl(u) {
+    if (!u || !/^https?:\/\//i.test(u)) return false;
+    if (SKIP_IMAGE.test(u) || RELATED_SOCIAL.test(u)) return false;
+    if (!/\.(jpe?g|png|webp)(\?|$)/i.test(u.split('?')[0])) return false;
+    if (/\/themes\/|\/sass\/|\/cache\//i.test(u)) return false;
+    return true;
+}
+
+function canonicalPhotoUrl(u) {
+    return String(u || '').replace(SIZE_SUFFIX, '');
+}
+
+function pushPhoto(images, raw, baseUrl) {
+    const abs = absolutizeUrl(raw, baseUrl);
+    if (!isListingPhotoUrl(abs)) return;
+    const full = canonicalPhotoUrl(abs);
+    if (!images.includes(full)) images.push(full);
+}
+
+function extractGalleryImages(html, baseUrl) {
+    const gallery = [];
+    const blob = String(html || '');
+    // WP Residence / prettyPhoto: <a href=https://... rel=prettyPhoto class=prettygalery>
+    const galleryRe =
+        /<a\b[^>]*href=["']?([^"'\s>]+)["']?[^>]*(?:prettyPhoto|prettygalery|lightbox_trigger)|<a\b[^>]*(?:prettyPhoto|prettygalery|lightbox_trigger)[^>]*href=["']?([^"'\s>]+)/gi;
+    for (const m of blob.matchAll(galleryRe)) {
+        pushPhoto(gallery, m[1] || m[2], baseUrl);
+    }
+    if (gallery.length) return gallery.slice(0, 8);
+
+    const fallback = [];
+    const og = metaContent(blob, 'og:image') || metaContent(blob, 'twitter:image');
+    if (og) pushPhoto(fallback, og, baseUrl);
+    for (const m of blob.matchAll(/<meta[^>]+property=["']og:image["'][^>]*content=["']([^"']+)["']/gi)) {
+        pushPhoto(fallback, m[1], baseUrl);
+    }
+    for (const m of blob.matchAll(/<img\b[^>]*\bsrc=["']?([^"'\s>]+)/gi)) {
+        pushPhoto(fallback, m[1], baseUrl);
+    }
+    return fallback.slice(0, 8);
+}
+
+function stripTags(s) {
+    return decodeHtml(String(s || '').replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+}
+
+function extractPropertyAddress(html) {
+    const blob = String(html || '');
+    const area =
+        (blob.match(/Area:\s*(?:<[^>]+>\s*)*([A-Za-z][A-Za-z-]{1,40})/i) || [])[1] || null;
+    const city =
+        (blob.match(/City:\s*(?:<[^>]+>\s*)*([A-Za-z][A-Za-z-]{1,40})/i) || [])[1] || null;
+    const bits = [area && decodeHtml(area).trim(), city && decodeHtml(city).trim()].filter(Boolean);
+    return bits.length ? bits.join(', ') : null;
+}
+
+function inferIntentFromText(text) {
+    const blob = String(text || '');
+    if (/\b(for\s+sale|available for sale|buying properties|houses in sales|house[s]? in sales)\b/i.test(blob)) {
+        return 'sale';
+    }
+    if (/\b(for\s+rent|to let|short[- ]?let)\b/i.test(blob)) return 'rent';
+    return null;
+}
+
+function extractFromHtml(html, baseUrl) {
+    const title =
+        metaContent(html, 'og:title') ||
+        metaContent(html, 'twitter:title') ||
+        stripTags((String(html || '').match(/<h1[^>]*>([\s\S]*?)<\/h1>/i) || [])[1]);
+    const description = metaContent(html, 'og:description') || metaContent(html, 'twitter:description');
+    const images = extractGalleryImages(html, baseUrl);
 
     let jsonTitle = null;
     let jsonPrice = null;
@@ -250,20 +357,23 @@ function extractFromHtml(html, baseUrl) {
         fromHref ||
         null;
 
-    const blob = `${title || ''} ${description || ''} ${jsonTitle || ''}`;
+    const pageText = stripTags(String(html || '').slice(0, 20000));
+    const blob = `${title || ''} ${description || ''} ${jsonTitle || ''} ${pageText}`;
     const bedM = blob.match(/(\d+)\s*(?:bed|beds|bedroom|bedrooms)\b/i);
     const bathM = blob.match(/(\d+)\s*(?:bath|baths|bathroom|bathrooms)\b/i);
     const price = jsonPrice || pickPrice(title) || pickPrice(description) || pickPrice(String(html).slice(0, 80000));
     const { extractPaymentSignals } = require('./l1ReportBlocks');
+    const address = jsonAddress || extractPropertyAddress(html);
 
     return {
         title: decodeHtml(jsonTitle || title),
         description: decodeHtml(description),
-        address: jsonAddress || null,
-        images: images.slice(0, 6),
+        address,
+        images: images.slice(0, 8),
         bedrooms: bedM ? Number(bedM[1]) : null,
         bathrooms: bathM ? Number(bathM[1]) : null,
         price_ngn: price,
+        intent: inferIntentFromText(blob),
         payment_signals: extractPaymentSignals(blob),
         agent_name: agentName,
     };
@@ -332,8 +442,11 @@ function mergeListingFacts(urlFacts, htmlFacts) {
     const bedrooms = b.bedrooms || a.bedrooms || null;
     const bathrooms = b.bathrooms || a.bathrooms || null;
     const { tidyAdvertArea } = require('./l1ReportBlocks');
-    const area = tidyAdvertArea(a.area || b.address || null);
-    const intent = a.intent || null;
+    const htmlArea = tidyAdvertArea(b.address || null);
+    const slugArea = tidyAdvertArea(a.area || null);
+    // A fetched page address beats a URL-slug parse ("properties at guzape 4").
+    const area = htmlArea || slugArea;
+    const intent = a.intent || b.intent || null;
     const propertyType = a.property_type || null;
     const claimedBits = [
         bedrooms != null ? `${bedrooms}-bed` : null,
@@ -360,6 +473,11 @@ function mergeListingFacts(urlFacts, htmlFacts) {
         fetched: Boolean(b.title || (b.images && b.images.length)),
         payment_signals: b.payment_signals || null,
         agent_name: b.agent_name || null,
+        pin_precision: /\b(plot|street|road|crescent|avenue|close|drive)\b/i.test(String(b.address || ''))
+            ? 'address'
+            : area
+              ? 'area'
+              : 'unknown',
     };
 }
 
@@ -380,6 +498,7 @@ module.exports = {
     hostLabel,
     parseListingUrl,
     extractFromHtml,
+    extractGalleryImages,
     mergeListingFacts,
     fetchPublicListing,
 };

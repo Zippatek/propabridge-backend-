@@ -196,11 +196,25 @@ async function sellerRiskNews({ seller, agency, estate, city, budget }) {
  * This is the closest honest signal we can produce toward the double-selling fear —
  * it evidences duplicate advertising, never a duplicate sale.
  */
+function looksLikeListingDetail(url) {
+    const u = String(url || '');
+    if (/showtype|\/property-for-rent\/house\/in\/|\/for-rent\/houses\/[^/]+\/[^/]+\/showtype/i.test(u)) {
+        return false;
+    }
+    if (/\/for-rent\/houses\/?(\?|$)/i.test(u)) return false;
+    return true;
+}
+
 async function duplicateListingSearch({ listing, area, city, budget, sourceHost }) {
     if (!searchConfigured()) return { status: 'not_run', note: 'search not configured' };
     const beds = listing && listing.bedrooms;
     const type = (listing && listing.property_type) || null;
-    const intent = listing && listing.listing_type === 'sale' ? 'for sale' : 'for rent';
+    const intent =
+        listing && listing.listing_type === 'sale'
+            ? 'for sale'
+            : listing && listing.listing_type === 'rent'
+              ? 'for rent'
+              : null;
     const place = placeQuery(area, city);
     if (!place || (!beds && !type)) return { status: 'not_run', note: 'not enough listing detail' };
 
@@ -208,7 +222,10 @@ async function duplicateListingSearch({ listing, area, city, budget, sourceHost 
         .filter(Boolean)
         .join(' ');
     const res = await search(q, { budget, num: 8 });
-    const others = (res.results || []).filter((r) => !sourceHost || r.source !== sourceHost);
+    const others = (res.results || []).filter((r) => {
+        if (sourceHost && r.source === sourceHost) return false;
+        return looksLikeListingDetail(r.url || r.link);
+    });
 
     return {
         status: 'complete',
@@ -227,7 +244,12 @@ async function publicCompsSearch({ listing, area, city, budget }) {
     const place = placeQuery(area, city);
     const beds = listing && listing.bedrooms;
     const type = (listing && listing.property_type) || 'house';
-    const intent = listing && listing.listing_type === 'sale' ? 'for sale' : 'for rent';
+    const intent =
+        listing && listing.listing_type === 'sale'
+            ? 'for sale'
+            : listing && listing.listing_type === 'rent'
+              ? 'for rent'
+              : 'for sale';
     if (!place) return { status: 'not_run', note: 'no area supplied' };
 
     const q = `${beds ? `${beds} bedroom ` : ''}${type} ${intent} ${place} price propertypro OR nigeriapropertycentre`;

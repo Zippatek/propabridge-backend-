@@ -159,8 +159,15 @@ async function analyzeListingPhotos(photoUrls = [], claim = {}) {
     }
 
     const done = photos.filter((p) => p.status === 'complete');
-    const suspect = done.some((p) => CAUTION_VERDICTS.has(p.verdict));
-    const contradicts = done.some((p) => p.matches_claim === false);
+    const notProperty = done.filter(
+        (p) =>
+            p.verdict === 'not_a_property' ||
+            p.scene === 'document' ||
+            p.scene === 'other'
+    );
+    const notPropertyMedia = done.length > 0 && notProperty.length === done.length;
+    const suspect = !notPropertyMedia && done.some((p) => CAUTION_VERDICTS.has(p.verdict));
+    const contradicts = !notPropertyMedia && done.some((p) => p.matches_claim === false);
     const concerns = done
         .filter((p) => p.concern && (CAUTION_VERDICTS.has(p.verdict) || p.matches_claim === false))
         .map((p) => p.concern);
@@ -178,11 +185,18 @@ async function analyzeListingPhotos(photoUrls = [], claim = {}) {
         concerns: Array.from(new Set(concerns)).slice(0, 3),
         contradicts_claim: contradicts,
         suspect,
+        not_property_media: notPropertyMedia,
     };
 }
 
 /** Plain-language sentence for the customer report. Never names the model. */
-function photoText(result, photoCount) {
+function photoText(result, photoCount, opts = {}) {
+    const source = opts.source || 'listing';
+    const nounFor = (n) => {
+        if (source === 'upload') return `${n} photo${n === 1 ? '' : 's'} you sent`;
+        if (source === 'listing') return `${n} listing photo${n === 1 ? '' : 's'}`;
+        return `${n} advert photo${n === 1 ? '' : 's'}`;
+    };
     if (!result || result.status === 'no_photos') {
         return photoCount
             ? 'Photos were supplied but could not be read.'
@@ -190,10 +204,13 @@ function photoText(result, photoCount) {
     }
     if (result.status === 'not_run') {
         const why = result.note ? ` (${String(result.note).slice(0, 120)})` : '';
-        return `${result.photos.length || photoCount || 0} advert photo${(result.photos.length || photoCount) === 1 ? '' : 's'} retrieved — image analysis did not complete${why}.`;
+        return `${result.photos.length || photoCount || 0} photo${(result.photos.length || photoCount) === 1 ? '' : 's'} retrieved — image analysis did not complete${why}.`;
     }
     const n = result.analyzed;
-    const noun = `${n} advert photo${n === 1 ? '' : 's'}`;
+    const noun = nounFor(n);
+    if (result.not_property_media) {
+        return `${noun} checked. They are not photos of the property (ID, document, or unrelated image), so this is not an advert-photo check.`;
+    }
     if (result.contradicts_claim) {
         return `${noun} checked. At least one photo does not match what the advert claims. ${result.concerns[0] || ''}`.trim();
     }

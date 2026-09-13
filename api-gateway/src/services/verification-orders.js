@@ -104,7 +104,7 @@ function quoteForBuyerType(buyerType, notesBlob) {
             currency: 'USD',
             amount: PRICE_USD,
             quote_notes:
-                'Diaspora test price: US$75 for a remote property check (photos, location, public imagery). Not a legal title authentication.',
+                'Diaspora test price: US$75 for a remote property check (listing photos, location, public imagery). Not a legal title authentication.',
         };
     }
     return {
@@ -112,7 +112,7 @@ function quoteForBuyerType(buyerType, notesBlob) {
         currency: 'NGN',
         amount: PRICE_NGN,
         quote_notes:
-            'Nigeria test price: ₦50,000 for a remote property check (photos, location, public imagery). Not a legal title authentication.',
+            'Nigeria test price: ₦50,000 for a remote property check (listing photos, location, public imagery). Not a legal title authentication.',
     };
 }
 
@@ -509,6 +509,7 @@ async function createOrUpdateIntake(body = {}) {
     }
     if (!existing && phone && body.resume !== false) existing = await findActiveByPhone(phone);
 
+    const updating = shouldUpdateExistingOrder(existing, body);
     const patch = {
         source: existing ? existing.source : source,
         contact_name: body.contact_name || body.name || existing?.contact_name || null,
@@ -527,8 +528,8 @@ async function createOrUpdateIntake(body = {}) {
         buyer_type: ['local', 'diaspora'].includes(body.buyer_type)
             ? body.buyer_type
             : existing?.buyer_type || null,
-        media_urls: mergeJsonArray(existing?.media_urls, body.media_urls),
-        document_urls: mergeJsonArray(existing?.document_urls, body.document_urls),
+        media_urls: mergeJsonArray(updating ? existing?.media_urls : [], body.media_urls),
+        document_urls: mergeJsonArray(updating ? existing?.document_urls : [], body.document_urls),
     };
     if (!patch.listing_url && isHttpUrl(patch.location_text)) {
         patch.listing_url = String(patch.location_text).trim();
@@ -575,7 +576,7 @@ async function createOrUpdateIntake(body = {}) {
     let row;
     const priorMedia = Array.isArray(existing?.media_urls) ? existing.media_urls.length : 0;
     const priorDocs = Array.isArray(existing?.document_urls) ? existing.document_urls.length : 0;
-    if (shouldUpdateExistingOrder(existing, body)) {
+    if (updating) {
         const { rows } = await pool.query(
             `UPDATE verification_orders SET
                 contact_name = COALESCE($2, contact_name),
@@ -1305,10 +1306,13 @@ async function documentConsistency(row) {
 function listingGeocodeQuery(row, listing) {
     const typed = String(row.location_text || '').trim();
     const typedIsUrl = isHttpUrl(typed);
+    const typedLooksLikeTitle = /\b(bedroom|duplex|apartment|bungalow|terrace|penthouse|maisonette)\b/i.test(
+        typed
+    );
     const parts = [
-        !typedIsUrl ? typed : null,
-        listing && listing.area,
+        !typedIsUrl && !typedLooksLikeTitle ? typed : null,
         listing && listing.address,
+        listing && listing.area,
         row.estate_name,
         row.city,
         'Nigeria',
@@ -1442,17 +1446,22 @@ async function runChecks(row) {
         checks.needs_human.push('location');
     }
 
-    const photoUrls = [];
+    const uploadedPhotoUrls = [];
     for (const m of Array.isArray(row.media_urls) ? row.media_urls : []) {
         const u = readableVerifyUrl(typeof m === 'string' ? m : m && m.url);
-        if (u && isHttpUrl(u)) photoUrls.push(u);
+        if (u && isHttpUrl(u) && !/\.pdf(\?|$)/i.test(u)) uploadedPhotoUrls.push(u);
     }
-    const customerPhotoCount = photoUrls.length;
+    const listingPhotoUrls = [];
     if (listing && Array.isArray(listing.images)) {
         for (const u of listing.images) {
-            if (u && isHttpUrl(u) && !photoUrls.includes(u)) photoUrls.push(u);
+            if (u && isHttpUrl(u) && !listingPhotoUrls.includes(u)) listingPhotoUrls.push(u);
         }
     }
+    // Listing gallery first. Never treat a previous job's WhatsApp ID / dashboard
+    // screenshot as this advert's photos.
+    const photoUrls = listingPhotoUrls.length ? listingPhotoUrls : uploadedPhotoUrls;
+    const customerPhotoCount = uploadedPhotoUrls.length;
+    const photoSource = listingPhotoUrls.length ? 'listing' : uploadedPhotoUrls.length ? 'upload' : 'none';
 
     const claim = {
         property_type: listing && listing.property_type,
@@ -1554,7 +1563,7 @@ async function runChecks(row) {
                         neighborhood: listing && listing.area,
                         property_type: (listing && listing.property_type) || 'house',
                         bedrooms: listing && listing.bedrooms,
-                        listing_type: (listing && listing.listing_type) || 'rent',
+                        listing_type: (listing && listing.listing_type) || null,
                         latitude: lat,
                         longitude: lng,
                     });
@@ -1669,6 +1678,7 @@ async function runChecks(row) {
         lng,
         formatted,
         photoUrls,
+        photoSource,
         customerPhotoCount,
         street,
         satellite,
@@ -1696,6 +1706,7 @@ function assembleReport(row, ctx) {
         lng,
         formatted,
         photoUrls,
+        photoSource = 'none',
         customerPhotoCount,
         street,
         satellite,
@@ -1766,6 +1777,14 @@ function assembleReport(row, ctx) {
             : 'The address resolves inside Nigeria.';
         q1.recommendation = null;
     }
+    const areaOnlyPin =
+        (listing && listing.pin_precision === 'area') ||
+        (listing &&
+            listing.area &&
+            !/\b(plot|street|road|crescent)\b/i.test(String(listing.address || '')));
+    if (locationOk && q1.status === 'Verified' && areaOnlyPin) {
+        q1.finding += ' This is a district-level pin — the advert did not give a street or plot number.';
+    }
     if (locationOk && street.status === 'ok') {
         q1.finding += ` ${streetViewTextFor(street)}`;
     } else if (locationOk && street.status === 'no_coverage') {
@@ -1775,11 +1794,16 @@ function assembleReport(row, ctx) {
     // ── Q2 · Does the physical reality match the claim and photos? ───────────
     const { photoText } = require('./photoAuthenticity');
     const q2 = {};
-    const photoLine = photoText(photos, customerPhotoCount);
-    if (photos.status === 'no_photos') {
+    const photoLine = photoText(photos, (photoUrls && photoUrls.length) || customerPhotoCount, {
+        source: photoSource,
+    });
+    if (photos.status === 'no_photos' || photos.not_property_media) {
         q2.status = 'Could not verify';
         q2.finding = photoLine;
-        q2.recommendation = 'Send photos of the gate, the building, and the street on WhatsApp and we will add this section at no extra cost.';
+        q2.recommendation =
+            photoSource === 'upload'
+                ? 'Send photos of the gate, the building, and the street — not an ID or a screenshot — and we will add this section.'
+                : 'Send photos of the gate, the building, and the street on WhatsApp and we will add this section at no extra cost.';
     } else if (photos.contradicts_claim) {
         q2.status = 'Evidence found';
         q2.finding = photoLine;
@@ -1807,7 +1831,12 @@ function assembleReport(row, ctx) {
     const osmBuildings = footprint.status === 'complete' ? footprint.building_count : null;
     const q3 = {};
     if (satellite.status === 'complete' && analysis) {
-        if (builtPresent === true) {
+        if (builtPresent === true && osmBuildings === 0) {
+            q3.status = 'Evidence found';
+            q3.finding =
+                'Satellite imagery shows a built structure at this pin. Independent mapping data records no building outlines within 90m, so treat the pin as approximate.';
+            q3.recommendation = 'A person at the pin would confirm which building, if any, is the advertised one.';
+        } else if (builtPresent === true) {
             q3.status = 'Verified';
             q3.finding = 'Satellite imagery shows a built structure at this pin.';
             q3.recommendation = null;
@@ -1836,7 +1865,7 @@ function assembleReport(row, ctx) {
         q3.finding = 'Satellite change analysis did not complete for this pin.';
         q3.recommendation = null;
     }
-    if (osmBuildings != null) {
+    if (osmBuildings != null && !(builtPresent === true && osmBuildings === 0)) {
         q3.finding += osmBuildings > 0
             ? ` Independent mapping data records ${osmBuildings} building outline${osmBuildings === 1 ? '' : 's'} within 90m.`
             : ' Independent mapping data records no building outlines within 90m of the pin.';
@@ -2074,7 +2103,10 @@ function assembleReport(row, ctx) {
     }));
 
     // ── Verdict + the one line the buyer actually acts on ────────────────────
-    const photosJunk = Boolean(photos.suspect || photos.contradicts_claim);
+    const photosJunk =
+        photoSource === 'listing' &&
+        Boolean(photos.suspect || photos.contradicts_claim) &&
+        !photos.not_property_media;
     const vacantVsHouse =
         satellite.status === 'complete' &&
         analysis &&
@@ -2155,17 +2187,23 @@ function assembleReport(row, ctx) {
             images: timeline,
         });
     }
-    if (photos.status === 'complete' && photos.photos.length) {
+    if (photos.status === 'complete' && photos.photos.length && !photos.not_property_media) {
+        const photoNoun = photoSource === 'listing' ? 'Listing photos' : photoSource === 'upload' ? 'Photos you sent' : 'Advert photos';
         evidence.push({
             kind: 'photos',
-            label: 'Advert photos',
+            label: photoNoun,
             status: photos.suspect || photos.contradicts_claim ? 'caution' : 'ok',
-            text: sanitizeCustomerText(photoText(photos, customerPhotoCount)),
+            text: sanitizeCustomerText(
+                photoText(photos, (photoUrls && photoUrls.length) || customerPhotoCount, { source: photoSource })
+            ),
             images: photos.photos
                 .filter((p) => p.status === 'complete')
                 .map((p) => ({
                     url: p.url,
-                    label: p.concern || (p.scene ? `Advert photo — ${p.scene}` : 'Advert photo'),
+                    label:
+                        p.scene === 'document' || p.verdict === 'not_a_property'
+                            ? 'Not a listing photo'
+                            : p.concern || (p.scene ? `Listing photo — ${p.scene}` : 'Listing photo'),
                 })),
         });
     }
@@ -2231,8 +2269,10 @@ function assembleReport(row, ctx) {
               reason:
                   verdict === 'High risk'
                       ? 'What we can see from here does not line up with the advert. A person standing at the pin is the next honest step.'
-                      : streetSatConflict
-                        ? 'Street, satellite, or listing photos do not agree. A field visit would settle what actually stands at the pin.'
+                  : streetSatConflict
+                    ? photoSource === 'listing' && photosJunk
+                      ? 'Listing photos do not agree with the pin. A field visit would settle what actually stands there.'
+                      : 'Street, satellite, or listing photos do not agree. A field visit would settle what actually stands at the pin.'
                         : 'This L1 Remote check left open questions. A field visit would add evidence we cannot collect from here.',
               adds: [
                   'Live photos taken at the pin, GPS-stamped, not recycled from the advert.',
@@ -2591,7 +2631,7 @@ function buildSecuritySection({ sellerRisk, agency, dupListing, dupPins, row, li
     if (dupListing && dupListing.status === 'complete' && dupListing.count > 0) {
         concern = true;
         bits.push(
-            `The same property appears to be advertised in ${dupListing.count} other place${dupListing.count === 1 ? '' : 's'}. Multiple adverts are normal when agents share stock, but compare the prices and the named contact — a different price or a different "owner" is worth an explanation.`
+            `We found ${dupListing.count} other public advert${dupListing.count === 1 ? '' : 's'} for similar properties in this area. That is not proof it is the same plot — compare the prices and the named contact.`
         );
         sources.push(...(dupListing.listings || []));
     }
