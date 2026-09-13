@@ -211,7 +211,7 @@ async function captureStreetView(publicId, lat, lng) {
 function streetViewText(sv) {
     if (!sv || sv.status === 'not_run') return 'Street imagery was not available for this check.';
     if (sv.status === 'no_coverage') {
-        return 'No street imagery at this location — Google has never driven this road.';
+        return 'No street-level imagery at this pin.';
     }
     const bits = [];
     if (sv.distance_m != null && sv.distance_m > 25) {

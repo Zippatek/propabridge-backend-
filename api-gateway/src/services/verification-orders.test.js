@@ -89,4 +89,38 @@ function baseCtx(overrides) {
     assert.strictEqual(section.status, 'Could not verify');
 }
 
+{
+    const { sanitizeCustomerText, L1_FOOTER, assembleReport } = require('./verification-orders');
+    assert.ok(!/AGIS|telephone|maps, satellite/i.test(sanitizeCustomerText(
+        'L1 Remote — an independent check from maps, satellite, street imagery, listing photos, and public records. We will not telephone AGIS. We still have no AGIS login.'
+    )));
+    assert.ok(!/Google/i.test(sanitizeCustomerText(
+        'Google has never driven a road at this location, which is itself a sign of limited access.'
+    )));
+    assert.ok(/street-level imagery/i.test(sanitizeCustomerText(
+        'No street imagery at this location — Google has never driven this road.'
+    )));
+    assert.ok(/compare what is on the page/i.test(sanitizeCustomerText(
+        'Send C of O / deed / survey. We will only compare text. We will not telephone AGIS.'
+    )));
+    assert.ok(L1_FOOTER.includes('not title insurance'));
+    assert.ok(!/AGIS/i.test(L1_FOOTER));
+
+    const { report } = assembleReport(baseRow(), baseCtx());
+    const publicBlob = [
+        report.disclaimer,
+        report.scope && report.scope.what_this_is,
+        report.scope && report.scope.what_this_is_not,
+        ...(report.limits || []),
+        ...(report.requests || []),
+        report.lawyer_pack && report.lawyer_pack.intro,
+        report.lawyer_pack && report.lawyer_pack.what_we_did_not,
+    ].filter(Boolean).join('\n');
+    assert.ok(!/AGIS/i.test(publicBlob));
+    assert.ok(!/telephone/i.test(publicBlob));
+    assert.ok(!/maps, satellite/i.test(publicBlob));
+    assert.ok(!/Earth Engine|Sentinel|Nova|Bedrock/i.test(publicBlob));
+    assert.ok(/lawyer/i.test(publicBlob));
+}
+
 console.log('verification-orders.test.js ok');

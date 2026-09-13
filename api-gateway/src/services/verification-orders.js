@@ -104,7 +104,7 @@ function quoteForBuyerType(buyerType, notesBlob) {
             currency: 'USD',
             amount: PRICE_USD,
             quote_notes:
-                'Diaspora test price: US$75 for a remote property check (listing photos, location, public imagery). Not a legal title authentication.',
+                'Diaspora test price: US$75 for an L1 Remote check. Not title insurance and not an on-site visit. Title still needs a lawyer.',
         };
     }
     return {
@@ -112,7 +112,7 @@ function quoteForBuyerType(buyerType, notesBlob) {
         currency: 'NGN',
         amount: PRICE_NGN,
         quote_notes:
-            'Nigeria test price: ₦50,000 for a remote property check (listing photos, location, public imagery). Not a legal title authentication.',
+            'Nigeria test price: ₦50,000 for an L1 Remote check. Not title insurance and not an on-site visit. Title still needs a lawyer.',
     };
 }
 
@@ -160,19 +160,21 @@ function reportPageUrl(publicId) {
     return `${DASHBOARD_PUBLIC.replace(/\/$/, '')}/verify/report/${publicId}`;
 }
 
+const L1_FOOTER =
+    'L1 Remote · not title insurance · not an on-site visit · title still needs a lawyer';
+
 const DEFAULT_SCOPE = {
     what_this_is:
-        'L1 Remote — an independent check from maps, satellite, street imagery, listing photos, and public records.',
-    what_this_is_not:
-        'Not a land-registry search, not title insurance, and not an on-site visit. Title still needs a lawyer.',
+        'L1 Remote is an independent check of the advert. It is not title insurance and not an on-site visit. Title still needs a lawyer.',
+    what_this_is_not: '',
 };
 
 const DEFAULT_LIMITS = [
-    'This report is L1 Remote: an independent, evidence-based check. It is not a legal opinion and not title insurance.',
-    'We did not search any land registry. We have no connection to AGIS or any government records system, and no access to court, police, or EFCC databases.',
-    'Imagery and mapping show location and physical condition. They are not conclusive as to boundaries, plot extent, or who owns the land.',
+    'This report is L1 Remote: an independent check of the advert. It is not a legal opinion and not title insurance.',
+    'Title and ownership sit outside this check. Instruct a Nigerian property lawyer to run a land-registry search and a court search in your own name.',
+    'What we can see of location and condition is not conclusive as to boundaries, plot extent, or who owns the land.',
     'A check that found nothing is not proof that nothing exists. It means nothing was visible in the sources we could reach.',
-    'L2 On-site is a physical visit. It can reduce uncertainty about what stands at the pin. It is still not title insurance and not an AGIS search.',
+    'L2 On-site is a field visit. It can reduce uncertainty about what stands at the pin. It is still not title insurance. Title still needs a lawyer.',
     'Nothing here replaces a lawyer, a registered surveyor, or a physical inspection, and nothing here is a financial guarantee.',
 ];
 
@@ -182,9 +184,7 @@ function customerReport(row) {
     const report = {
         job_id: row.public_id,
         headline: json.headline || 'Property check',
-        disclaimer:
-            json.disclaimer ||
-            'L1 Remote — independent, evidence-based property check from maps, satellite and street imagery, and public listing data. Not a land-registry search, not a legal opinion, and not title insurance.',
+        disclaimer: json.disclaimer || DEFAULT_SCOPE.what_this_is,
         verdict: json.verdict || null,
         recommendation: json.recommendation || null,
         issued_at: json.issued_at || row.report_ready_at || null,
@@ -282,6 +282,75 @@ function sanitizeCustomerText(text) {
     s = s.replace(/vision failed:[^.]*\.?/gi, '');
     s = s.replace(/(?:our analysis|bedrock|amazon nova)\s+\d{3}:[^.]*\.?/gi, '');
     s = s.replace(/the detected file MIME type[^.]*\.?/gi, '');
+    s = s.replace(
+        /Google has never driven a road at this location(?:, which is itself a sign of limited access)?\.?/gi,
+        'No street-level imagery at this pin.'
+    );
+    s = s.replace(
+        /No street imagery at this location — Google has never driven this road\.?/gi,
+        'No street-level imagery at this pin.'
+    );
+    s = s.replace(/Google has never driven this road\.?/gi, 'No street-level imagery at this pin.');
+    s = s.replace(
+        /We will only compare text\. We will not telephone AGIS\.?/gi,
+        'We compare what is on the page, not a registry search.'
+    );
+    s = s.replace(/We will not telephone AGIS\.?/gi, '');
+    s = s.replace(/We still have no AGIS login\.?/gi, '');
+    s = s.replace(/We have no AGIS login\.?/gi, '');
+    s = s.replace(
+        /it is still not title insurance and not an AGIS search\.?/gi,
+        'It is still not title insurance. Title still needs a lawyer.'
+    );
+    s = s.replace(/not an AGIS search/gi, 'not title insurance');
+    s = s.replace(
+        /We did not search any land registry\. We have no connection to AGIS or any government records system(?:, and no access to court, police, or EFCC databases)?\.?/gi,
+        'Title and ownership sit outside this check. Instruct a Nigerian property lawyer to run a land-registry search and a court search in your own name.'
+    );
+    s = s.replace(
+        /We did not search any land registry and we have no connection to AGIS or any government records system\.?/gi,
+        'Title and ownership sit outside this check. Instruct a Nigerian property lawyer to run a land-registry search and a court search in your own name.'
+    );
+    s = s.replace(
+        /we do not authenticate title at a land registry\.?/gi,
+        'Title still needs a lawyer.'
+    );
+    s = s.replace(
+        /L1 Remote — an independent check from maps, satellite, street imagery, listing photos, and public records\.?/gi,
+        'L1 Remote is an independent check of the advert.'
+    );
+    s = s.replace(
+        /L1 Remote — independent, evidence-based property check from maps, satellite and street imagery(?:, public listing data(?:, and anything you uploaded)?)?\. Not a land-registry search, not a legal opinion, and not title insurance\.?/gi,
+        'L1 Remote is an independent check of the advert. It is not title insurance and not an on-site visit. Title still needs a lawyer.'
+    );
+    s = s.replace(
+        /independent, evidence-based property check from maps, satellite and street imagery(?:, and public listing data)?\.?/gi,
+        'an independent check of the advert.'
+    );
+    s = s.replace(
+        /Remote check from maps, satellite, street imagery, and listing photos\.?/gi,
+        'L1 Remote.'
+    );
+    s = s.replace(
+        /Remote maps, satellite, street imagery, and listing photos(?: — not a land-registry authentication)?\.?/gi,
+        'L1 Remote.'
+    );
+    s = s.replace(
+        /Remote check · maps, satellite, street imagery, listing photos/gi,
+        'L1 Remote'
+    );
+    s = s.replace(
+        /Not a land-registry search, not title insurance, and not an on-site visit\. Title still needs a lawyer\.?/gi,
+        'It is not title insurance and not an on-site visit. Title still needs a lawyer.'
+    );
+    s = s.replace(
+        /L1 Remote\. Not a land-registry search and not a legal opinion(?:[—. ]+title still needs your lawyer)?\.?/gi,
+        L1_FOOTER
+    );
+    s = s.replace(
+        /Not a land-registry search and not a legal opinion\. Title still needs your lawyer\.?/gi,
+        L1_FOOTER
+    );
     if (leak && /image analysis did not complete/i.test(s)) {
         return 'Photo analysis did not complete. Upload the listing photos on this report or send them on WhatsApp.';
     }
@@ -405,16 +474,16 @@ function buildReportText(row, report) {
             ? `\n*Seller and payment*\n${sanitizeCustomerText(report.payment_hygiene.text)}`
             : null,
         report.lawyer_pack && report.lawyer_pack.searches
-            ? `\n*Lawyer pack*\n${report.lawyer_pack.searches.map((s, i) => `${i + 1}. ${s}`).join('\n')}\n${report.lawyer_pack.intro || ''}`
+            ? `\n*Lawyer pack*\n${report.lawyer_pack.searches.map((s, i) => `${i + 1}. ${s}`).join('\n')}\n${sanitizeCustomerText(report.lawyer_pack.intro || '')}`
             : null,
         report.requests && report.requests.length ? `\n*To finish this report we need*\n${report.requests.map((r) => `• ${r}`).join('\n')}` : null,
         l2,
         '',
-        'Full report with map, satellite and street images:',
+        'Full report:',
         reportPageUrl(row.public_id),
         '',
         `GTBank *${pay.account_number}* · ₦50,000 Nigeria / US$75 diaspora · narration ${pay.narration}`,
-        'L1 Remote. Not a land-registry search and not a legal opinion. Title still needs your lawyer.',
+        L1_FOOTER,
     ]
         .filter((x) => x != null && String(x).trim() !== '')
         .join('\n')
@@ -2010,7 +2079,7 @@ function assembleReport(row, ctx) {
             ? ` The nearest road with street imagery is about ${street.distance_m}m away, so road access to the plot itself is unconfirmed.`
             : ' A public road runs within sight of the pin.';
     } else if (street.status === 'no_coverage') {
-        q4.finding += ' Google has never driven a road at this location, which is itself a sign of limited access.';
+        q4.finding += ' No street-level imagery at this pin, which can be a sign of limited access.';
     }
 
     // ── Q5 · What still needs a lawyer ──────────────────────────────────────
@@ -2201,14 +2270,14 @@ function assembleReport(row, ctx) {
 
     // ── Scope and limits — what this report does not establish ───────────────
     const limits = [
-        'This report is L1 Remote: an independent, evidence-based check. It is not a legal opinion and not title insurance.',
-        'We did not search any land registry. We have no connection to AGIS or any government records system, and no access to court, police, or EFCC databases.',
-        'Imagery and mapping show location and physical condition. They are not conclusive as to boundaries, plot extent, or who owns the land.',
+        'This report is L1 Remote: an independent check of the advert. It is not a legal opinion and not title insurance.',
+        'Title and ownership sit outside this check. Instruct a Nigerian property lawyer to run a land-registry search and a court search in your own name.',
+        'What we can see of location and condition is not conclusive as to boundaries, plot extent, or who owns the land.',
         'Flood and terrain figures are proxies from open elevation and satellite water data. They are not a flood-zone determination and no such determination is available to us.',
         'Price figures are a market signal from listing prices. They are not a valuation; a formal valuation must be signed by a registered estate surveyor and valuer.',
         'Search results are what third parties have published. We report the source and the date; we do not vouch for it.',
         'A check that found nothing is not proof that nothing exists. It means nothing was visible in the sources we could reach.',
-        'L2 On-site is a physical visit. It can reduce uncertainty about what stands at the pin. It is still not title insurance and not an AGIS search.',
+        'L2 On-site is a field visit. It can reduce uncertainty about what stands at the pin. It is still not title insurance. Title still needs a lawyer.',
         'Nothing here replaces a lawyer, a registered surveyor, or a physical inspection, and nothing here is a financial guarantee.',
     ];
 
@@ -2394,7 +2463,7 @@ function assembleReport(row, ctx) {
                   : streetSatConflict
                     ? photoSource === 'listing' && photosJunk
                       ? 'Listing photos do not agree with the pin. A field visit would settle what actually stands there.'
-                      : 'Street, satellite, or listing photos do not agree. A field visit would settle what actually stands at the pin.'
+                      : 'What we can see from here does not agree. A field visit would settle what actually stands at the pin.'
                         : 'This L1 Remote check left open questions. A field visit would add evidence we cannot collect from here.',
               adds: [
                   'Live photos taken at the pin, GPS-stamped, not recycled from the advert.',
@@ -2446,8 +2515,7 @@ function assembleReport(row, ctx) {
                 : null,
         requests,
         gaps,
-        disclaimer:
-            'L1 Remote — independent, evidence-based property check from maps, satellite and street imagery, public listing data, and anything you uploaded. Not a land-registry search, not a legal opinion, and not title insurance.',
+        disclaimer: DEFAULT_SCOPE.what_this_is,
         payment: paymentBlock(row),
         map_image_url: checks.map_image_url || null,
         photo_urls: photoUrls.slice(0, 4),
@@ -3303,7 +3371,7 @@ async function sprintMetrics() {
 
 function intakePrompt(missing, row) {
     const feeHint =
-        'Nigeria test price ₦50,000. Diaspora test price US$75. Complex / development checks are quoted. We do not sell the property and we do not authenticate title at a land registry.';
+        'Nigeria test price ₦50,000. Diaspora test price US$75. Complex / development checks are quoted. L1 Remote is an independent check of the advert. It is not title insurance and not an on-site visit. Title still needs a lawyer.';
     if (!missing.length) {
         return {
             kind: 'quoted',
@@ -3374,4 +3442,6 @@ module.exports = {
     tidyAdvertArea,
     sellerForSearch,
     readableVerifyUrl,
+    sanitizeCustomerText,
+    L1_FOOTER,
 };

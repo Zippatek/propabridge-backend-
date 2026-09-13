@@ -22,7 +22,7 @@ const LAWYER_SEARCHES = [
 ];
 
 const LAWYER_INTRO =
-    'We can introduce an independent Nigerian property lawyer. They do not work for the seller. They are not Propabridge. They will charge their own fee. We still have no AGIS login.';
+    'We can introduce an independent Nigerian property lawyer. They do not work for the seller. They are not Propabridge. They will charge their own fee.';
 
 const LAWYER_L2 =
     'A person at the pin reduces physical uncertainty — who is on site, and whether the gate matches. It still does not perfect title.';
@@ -31,7 +31,7 @@ const DOUBLE_SALE_LIMIT =
     'We cannot prove the plot was not sold twice. A lawyer must search the registry.';
 
 const NO_DOCS_ASK =
-    'Send C of O / deed / survey. We will only compare text. We will not telephone AGIS.';
+    'Send C of O / deed / survey. We compare what is on the page, not a registry search.';
 
 const PERSONAL_ACCOUNT_RE =
     /\b(personal account|pay into my|send to my account|my opay|my palmpay|my moniepoint|pay me directly)\b/i;
@@ -530,7 +530,8 @@ function buildLawyerPack({ recommendL2 }) {
         searches: LAWYER_SEARCHES.slice(),
         intro: LAWYER_INTRO,
         l2_note: recommendL2 ? LAWYER_L2 : null,
-        what_we_did_not: 'We did not search any land registry. We have no AGIS login.',
+        what_we_did_not:
+            'Title and ownership sit outside this check. Instruct a Nigerian property lawyer to run a land-registry search and a court search in your own name.',
     };
 }
 

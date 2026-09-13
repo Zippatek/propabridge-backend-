@@ -65,8 +65,8 @@ const {
         listing: { area: 'Katampe' },
     });
     assert.strictEqual(table.status, 'Requires legal/title confirmation');
-    assert.ok(table.ask.includes('AGIS') === false ? table.ask === NO_DOCS_ASK : true);
     assert.strictEqual(table.ask, NO_DOCS_ASK);
+    assert.ok(!/AGIS|telephone/i.test(NO_DOCS_ASK));
 }
 
 {
@@ -154,7 +154,9 @@ const {
     assert.strictEqual(pack.searches.join('\n'), LAWYER_SEARCHES.join('\n'));
     assert.ok(/independent Nigerian property lawyer/i.test(pack.intro));
     assert.ok(/not Propabridge/i.test(pack.intro));
-    assert.ok(/no AGIS login/i.test(pack.intro));
+    assert.ok(!/AGIS|telephone/i.test(pack.intro));
+    assert.ok(!/AGIS|telephone/i.test(pack.what_we_did_not || ''));
+    assert.ok(/lawyer/i.test(pack.what_we_did_not));
     assert.ok(pack.l2_note);
 }
 
