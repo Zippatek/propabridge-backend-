@@ -7,7 +7,7 @@
 const ADK_BASE = (
     process.env.PROPA_ADK_BASE ||
     process.env.ADK_BASE_URL ||
-    'https://propabridge-adk-480235407496.us-central1.run.app'
+    'https://adk.propabridge.com'
 ).replace(/\/+$/, '');
 
 const ADK_SECRET =
