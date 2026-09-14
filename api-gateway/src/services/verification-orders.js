@@ -3162,6 +3162,8 @@ async function sendReport(row, { force = false } = {}) {
     const phone = current.whatsapp_from || current.contact_phone;
     let sent = false;
     let sendError = null;
+    let deliveryStatus = null;
+    let messageSid = null;
     if (phone) {
         try {
             const text = sanitizeCustomerText(current.report_text);
@@ -3169,9 +3171,17 @@ async function sendReport(row, { force = false } = {}) {
                 sendError = 'Refusing Looker field-job template on buyer WhatsApp';
                 console.warn('[verification-orders] ' + sendError);
             } else {
-                const { sendWhatsApp } = require('./twilio');
-                await sendWhatsApp(phone, text);
-                sent = true;
+                const { sendSellerWhatsApp } = require('./twilio');
+                const result = await sendSellerWhatsApp(phone, text, {
+                    // Reports may complete after the 24-hour service window. This
+                    // must be an approved UTILITY template in production.
+                    templateContentSid: process.env.TWILIO_VERIFY_REPORT_TEMPLATE_SID || null,
+                    templateVariables: { 1: current.public_id, 2: reportPageUrl(current.public_id) },
+                });
+                sent = Boolean(result && result.ok);
+                messageSid = result && result.sid;
+                deliveryStatus = result && result.status;
+                sendError = result && result.error;
             }
         } catch (e) {
             sendError = e.message;
@@ -3183,12 +3193,138 @@ async function sendReport(row, { force = false } = {}) {
             status = CASE WHEN $2 THEN 'delivered' ELSE status END,
             delivered_at = CASE WHEN $2 THEN NOW() ELSE delivered_at END,
             referral_asked_at = CASE WHEN $2 THEN NOW() ELSE referral_asked_at END,
+            whatsapp_context_state = CASE WHEN $2 THEN 'report_sent' ELSE whatsapp_context_state END,
+            whatsapp_report_sid = COALESCE($3, whatsapp_report_sid),
+            whatsapp_report_status = COALESCE($4, whatsapp_report_status),
+            whatsapp_report_error = CASE WHEN $5 IS NULL THEN whatsapp_report_error ELSE $5 END,
+            whatsapp_report_sent_at = CASE WHEN $2 THEN NOW() ELSE whatsapp_report_sent_at END,
             updated_at = NOW()
          WHERE id = $1
          RETURNING *`,
-        [current.id, sent]
+        [current.id, sent, messageSid || null, deliveryStatus || null, sendError || null]
     );
+    if (!sent) await alertVerificationOps(current, 'report_delivery_failed', sendError || 'WhatsApp report was not delivered');
     return { row: rows[0], sent, sendError };
+}
+
+function verificationStartTemplateSid() {
+    return String(process.env.TWILIO_VERIFY_STARTED_TEMPLATE_SID || '').trim() || null;
+}
+
+async function alertVerificationOps(row, reason, detail) {
+    const publicId = row && row.public_id ? row.public_id : 'unknown';
+    const reportUrl = reportPageUrl(publicId);
+    const message = [
+        '🚨 *Verification attention needed*',
+        `Job: *${publicId}*`,
+        `Reason: ${reason.replace(/_/g, ' ')}`,
+        detail ? `Detail: ${String(detail).slice(0, 500)}` : null,
+        `Open: ${reportUrl}`,
+    ].filter(Boolean).join('\n');
+    try {
+        const { sendOpsAlert } = require('./twilio');
+        await sendOpsAlert(message);
+    } catch (err) {
+        console.warn('[verification-orders] ops WhatsApp alert failed:', err.message);
+    }
+    try {
+        const { ingestCandidates } = require('./adminNotifications');
+        await ingestCandidates([{
+            kind: 'verification_attention', priority: 'high',
+            title: `Verification · ${publicId}`,
+            body: `${reason.replace(/_/g, ' ')}${detail ? ` — ${String(detail).slice(0, 300)}` : ''}`,
+            href: `/admin/verification-orders?publicId=${encodeURIComponent(publicId)}`,
+            source_type: 'verification_order', source_id: publicId,
+            metadata: { public_id: publicId, reason },
+        }]);
+    } catch (err) {
+        console.warn('[verification-orders] admin notification skipped:', err.message);
+    }
+}
+
+async function sendStartAcknowledgement(row, { force = false } = {}) {
+    if (!row || !row.contact_phone) return { ok: false, skipped: 'no_phone' };
+    if (!force && row.whatsapp_initial_sent_at) return { ok: true, skipped: 'already_attempted' };
+    const contentSid = verificationStartTemplateSid();
+    let sid = null;
+    let status = 'failed';
+    let error = null;
+    if (!contentSid) {
+        error = 'TWILIO_VERIFY_STARTED_TEMPLATE_SID is not configured';
+    } else {
+        try {
+            const { sendWhatsAppTemplate, waitForWhatsAppDelivery } = require('./twilio');
+            sid = await sendWhatsAppTemplate(row.contact_phone, contentSid, {
+                1: row.public_id,
+                2: String(row.location_text || row.estate_name || 'your property').slice(0, 180),
+                3: reportPageUrl(row.public_id),
+            });
+            const delivery = await waitForWhatsAppDelivery(sid);
+            status = delivery && delivery.status ? delivery.status : 'queued';
+            error = delivery && delivery.errorMessage ? delivery.errorMessage : null;
+            if (['failed', 'undelivered', 'canceled'].includes(status)) error = error || `WhatsApp ${status}`;
+        } catch (err) {
+            error = err.message || 'Could not send WhatsApp template';
+        }
+    }
+    const ok = Boolean(sid) && !error && !['failed', 'undelivered', 'canceled'].includes(status);
+    const { rows } = await pool.query(
+        `UPDATE verification_orders SET
+            whatsapp_started_at = COALESCE(whatsapp_started_at, NOW()),
+            whatsapp_context_state = CASE WHEN $2 THEN 'awaiting_customer' ELSE 'needs_human' END,
+            whatsapp_initial_sid = $3,
+            whatsapp_initial_status = $4,
+            whatsapp_initial_error = $5,
+            whatsapp_initial_sent_at = NOW(),
+            automation_escalated_at = CASE WHEN $2 THEN automation_escalated_at ELSE NOW() END,
+            automation_escalation_reason = CASE WHEN $2 THEN automation_escalation_reason ELSE 'initial_whatsapp_delivery_failed' END,
+            updated_at = NOW()
+         WHERE id = $1 RETURNING *`,
+        [row.id, ok, sid, status, error]
+    );
+    const updated = rows[0] || row;
+    if (!ok) await alertVerificationOps(updated, 'initial_whatsapp_delivery_failed', error);
+    return { ok, sid, status, error, row: updated };
+}
+
+async function noteWhatsAppInbound(publicId) {
+    const row = await getByPublicId(publicId);
+    if (!row) return null;
+    const { rows } = await pool.query(
+        `UPDATE verification_orders SET whatsapp_last_inbound_at = NOW(), whatsapp_context_state = 'active', updated_at = NOW() WHERE id = $1 RETURNING *`,
+        [row.id]
+    );
+    return rows[0] || row;
+}
+
+async function markNeedsHuman(publicId, reason) {
+    const row = await getByPublicId(publicId);
+    if (!row) return null;
+    const { rows } = await pool.query(
+        `UPDATE verification_orders SET status = 'needs_human', whatsapp_context_state = 'needs_human',
+            automation_escalated_at = NOW(), automation_escalation_reason = $2, updated_at = NOW()
+          WHERE id = $1 RETURNING *`, [row.id, String(reason || 'verification_context_unclear').slice(0, 500)]
+    );
+    const updated = rows[0] || row;
+    await alertVerificationOps(updated, 'verification_context_unclear', reason);
+    return updated;
+}
+
+async function sweepWhatsAppAutomation() {
+    const minutes = Math.max(5, Number(process.env.VERIFICATION_HUMAN_SLA_MINUTES || 15));
+    const { rows } = await pool.query(
+        `SELECT * FROM verification_orders
+          WHERE whatsapp_context_state = 'needs_human'
+            AND automation_escalated_at IS NOT NULL
+            AND automation_escalated_at < NOW() - ($1::text || ' minutes')::interval
+            AND status <> 'cancelled'
+          ORDER BY automation_escalated_at ASC LIMIT 100`, [String(minutes)]
+    );
+    for (const row of rows) {
+        await alertVerificationOps(row, 'human_sla_breached', row.automation_escalation_reason || 'No human takeover recorded');
+        await pool.query(`UPDATE verification_orders SET automation_escalated_at = NOW(), updated_at = NOW() WHERE id = $1`, [row.id]);
+    }
+    return { ok: true, escalated: rows.length, sla_minutes: minutes };
 }
 
 async function listOrders({ status, source, q, limit = 100 } = {}) {
@@ -3450,6 +3586,10 @@ module.exports = {
     requestL2,
     l2ListingId,
     sendReport,
+    sendStartAcknowledgement,
+    noteWhatsAppInbound,
+    markNeedsHuman,
+    sweepWhatsAppAutomation,
     listOrders,
     listOrdersForContact,
     adminPatch,
