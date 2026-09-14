@@ -2217,6 +2217,7 @@ function assembleReport(row, ctx) {
         street,
         terrain,
         disco: discoForLocation({ city: claimedCity, area: claimedArea, address: formatted }),
+        footprint,
     });
     sections.push(infraSection);
 
@@ -2718,6 +2719,31 @@ function buildPriceSection({ asking, internal, publicComps, area }) {
     }
         bits.push('This is a market signal from listing prices, not a valuation. A formal valuation must be signed by a registered estate surveyor and valuer.');
 
+    // Individual asking prices we actually scraped — for honest chart bars, not invented bands.
+    const comps = [];
+    const pushComp = (row) => {
+        if (!row || !plausibleNaira(row.price_ngn)) return;
+        const price_ngn = Number(row.price_ngn);
+        if (comps.some((c) => c.price_ngn === price_ngn && c.label === (row.title || row.label || 'Comparable'))) return;
+        comps.push({
+            label: String(row.title || row.label || 'Comparable').slice(0, 72),
+            price_ngn,
+            source: row.source || null,
+            url: row.url || null,
+        });
+    };
+    for (const s of (publicComps && publicComps.samples) || []) pushComp(s);
+    if (!comps.length && op && Array.isArray(op.comps)) {
+        for (const c of op.comps.slice(0, 10)) {
+            pushComp({
+                title: c.title || c.neighborhood || c.area || 'Comparable',
+                price_ngn: c.price_ngn,
+                source: c.source || c.source_tier || null,
+                url: c.url || c.listing_url || null,
+            });
+        }
+    }
+
     return {
         key: 'price',
         label: 'Price against the area',
@@ -2733,6 +2759,7 @@ function buildPriceSection({ asking, internal, publicComps, area }) {
             sample_n: sampleN,
             band,
             thin,
+            comps: comps.slice(0, 10),
         },
     };
 }
@@ -2825,7 +2852,7 @@ function buildEnvironmentSection({ terrain, areaRisk, isLandClaim }) {
 }
 
 /** Roads, amenities and utility context that we can actually observe or attribute. */
-function buildInfrastructureSection({ places, street, terrain, disco }) {
+function buildInfrastructureSection({ places, street, terrain, disco, footprint }) {
     const bits = [];
     let status = 'Could not verify';
 
@@ -2895,6 +2922,11 @@ function buildInfrastructureSection({ places, street, terrain, disco }) {
 
     if (!bits.length) bits.push('Infrastructure context did not load for this pin.');
 
+    const buildingsWithin90 =
+        footprint && footprint.status === 'complete' && Number.isFinite(Number(footprint.building_count))
+            ? Number(footprint.building_count)
+            : null;
+
     return {
         key: 'infrastructure',
         label: 'Infrastructure and services',
@@ -2906,6 +2938,7 @@ function buildInfrastructureSection({ places, street, terrain, disco }) {
             disco: disco || null,
             road_distance_m: street && street.distance_m != null ? street.distance_m : null,
             night_radiance: terrain && terrain.ok ? terrain.night_radiance ?? null : null,
+            buildings_within_90m: buildingsWithin90,
         },
     };
 }
