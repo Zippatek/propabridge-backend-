@@ -211,6 +211,7 @@ function customerReport(row) {
         sections: (json.sections || []).map((s) => ({
             ...s,
             text: sanitizeCustomerText(s.text),
+            viz: s.viz && typeof s.viz === 'object' ? s.viz : undefined,
         })),
         checklist: json.checklist || [],
         limits: json.limits && json.limits.length ? json.limits : DEFAULT_LIMITS,
@@ -2642,7 +2643,7 @@ function buildPriceSection({ asking, internal, publicComps, area }) {
     if (thin) {
         bits.push(`Thin sample — ${sampleN} comparable${sampleN === 1 ? '' : 's'} is not enough for a confident figure. Treat this as a direction, not a number.`);
     }
-    bits.push('This is a market signal from listing prices, not a valuation. A formal valuation must be signed by a registered estate surveyor and valuer.');
+        bits.push('This is a market signal from listing prices, not a valuation. A formal valuation must be signed by a registered estate surveyor and valuer.');
 
     return {
         key: 'price',
@@ -2651,6 +2652,15 @@ function buildPriceSection({ asking, internal, publicComps, area }) {
         verdict,
         text: bits.join(' '),
         sources: sources.slice(0, 3),
+        viz: {
+            ask,
+            low,
+            high,
+            mid,
+            sample_n: sampleN,
+            band,
+            thin,
+        },
     };
 }
 
@@ -2729,6 +2739,15 @@ function buildEnvironmentSection({ terrain, areaRisk, isLandClaim }) {
         status: concern ? 'Evidence found' : status,
         text: bits.join(' '),
         sources: dedupeSources(sources).slice(0, 4),
+        viz: {
+            relief_m: terrain && terrain.ok ? terrain.height_above_local_low_m ?? null : null,
+            water_at_pct: terrain && terrain.ok ? terrain.water_occurrence_pct_at_plot ?? null : null,
+            water_near_pct: terrain && terrain.ok ? terrain.water_occurrence_pct_within_1km ?? null : null,
+            slope_deg: terrain && terrain.ok ? terrain.slope_deg ?? null : null,
+            press_flood: Boolean(areaRisk && areaRisk.flood && areaRisk.flood.count > 0),
+            press_demolition: Boolean(areaRisk && areaRisk.demolition && areaRisk.demolition.count > 0),
+            terrain_ok: Boolean(terrain && terrain.ok),
+        },
     };
 }
 
@@ -2748,10 +2767,11 @@ function buildInfrastructureSection({ places, street, terrain, disco }) {
         fuel: 'filling station',
         bank: 'bank or ATM',
     };
-    const found = Object.entries(am)
-        .filter(([k]) => labels[k])
+    const foundRows = Object.entries(am)
+        .filter(([k, v]) => labels[k] && v && v.distance_m != null)
         .sort((a, b) => a[1].distance_m - b[1].distance_m)
-        .map(([k, v]) => `${labels[k]} ${formatDistance(v.distance_m)}`);
+        .map(([k, v]) => ({ label: labels[k], distance_m: Number(v.distance_m) }));
+    const found = foundRows.map((row) => `${row.label} ${formatDistance(row.distance_m)}`);
 
     if (found.length) {
         status = 'Verified';
@@ -2795,6 +2815,12 @@ function buildInfrastructureSection({ places, street, terrain, disco }) {
         status,
         text: bits.join(' '),
         sources: [],
+        viz: {
+            amenities: foundRows.slice(0, 8),
+            disco: disco || null,
+            road_distance_m: street && street.distance_m != null ? street.distance_m : null,
+            night_radiance: terrain && terrain.ok ? terrain.night_radiance ?? null : null,
+        },
     };
 }
 
