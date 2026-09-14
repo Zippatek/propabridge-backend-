@@ -149,6 +149,18 @@ const {
 }
 
 {
+    const claim = buildCompetingClaim({
+        dupListing: { status: 'error' },
+        dupPins: { status: 'complete', count: 0 },
+        samePhotos: { status: 'not_run' },
+        sellerRisk: { seller: { sources: [] }, estate: { sources: [] } },
+    });
+    assert.ok(/duplicate-advert search did not complete/i.test(claim.text));
+    assert.notStrictEqual(claim.status, 'Verified');
+    assert.strictEqual(claim.status, 'Could not verify');
+}
+
+{
     const pack = buildLawyerPack({ recommendL2: true });
     assert.strictEqual(pack.searches.length, 4);
     assert.strictEqual(pack.searches.join('\n'), LAWYER_SEARCHES.join('\n'));

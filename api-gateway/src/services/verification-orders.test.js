@@ -129,4 +129,50 @@ function baseCtx(overrides) {
     assert.ok(/lawyer/i.test(publicBlob));
 }
 
+{
+    const { firstSentence, customerReport } = require('./verification-orders');
+    assert.strictEqual(
+        firstSentence(
+            'Comparable Apo resettlement properties sit at ₦51.0m – ₦249m across 8 comparables, based on current public adverts for similar properties. This is a market signal.'
+        ),
+        'Comparable Apo resettlement properties sit at ₦51.0m – ₦249m across 8 comparables, based on current public adverts for similar properties.'
+    );
+    assert.strictEqual(
+        firstSentence(
+            'The plot sits about 25.9m above the lowest ground within 1km, which is comfortably elevated for this catchment. Demolition was reported.'
+        ),
+        'The plot sits about 25.9m above the lowest ground within 1km, which is comfortably elevated for this catchment.'
+    );
+
+    const served = customerReport({
+        public_id: 'VO-6187EC96',
+        report_json: {
+            summary: 'Comparable Apo resettlement properties sit at ₦51. The plot sits about 25.',
+            competing_claim: {
+                status: 'Verified',
+                text: 'A duplicate-advert search did not complete. No other Propabridge check sits within 60m of this pin.',
+                label: 'Competing claim / double-sale',
+            },
+            sections: [
+                {
+                    key: 'price',
+                    status: 'Evidence found',
+                    text: 'Comparable Apo resettlement properties sit at ₦51.0m – ₦249m across 8 comparables, based on current public adverts for similar properties. This is a market signal from listing prices, not a valuation.',
+                },
+                {
+                    key: 'environment',
+                    status: 'Evidence found',
+                    text: 'The plot sits about 25.9m above the lowest ground within 1km, which is comfortably elevated for this catchment. Demolition or building-approval enforcement has been reported in this area.',
+                },
+            ],
+            answers: [],
+        },
+    });
+    assert.ok(/₦51\.0m/.test(served.summary));
+    assert.ok(/25\.9m/.test(served.summary));
+    assert.ok(!/sit at ₦51\.(?:\s|$)/.test(served.summary));
+    assert.ok(!/about 25\.(?:\s|$)/.test(served.summary));
+    assert.strictEqual(served.competing_claim.status, 'Could not verify');
+}
+
 console.log('verification-orders.test.js ok');
