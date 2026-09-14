@@ -166,6 +166,7 @@ app.use('/contact-messages', require('./routes/contact-messages'));
 app.use('/events', require('./routes/events'));
 app.use('/pending-listings', require('./routes/pending-listings'));
 app.use('/internal/wa-inbound-receipt', require('./routes/wa-inbound-receipt'));
+app.use('/feedbacks', require('./routes/feedback'));
 
 // —— ADMIN / AGENCY routes —— (own separate token schemes, unaffected by proxy secret)
 app.use('/admin', require('./routes/admin'));

@@ -3382,6 +3382,18 @@ async function alertVerificationOps(row, reason, detail) {
         console.warn('[verification-orders] ops WhatsApp alert failed:', err.message);
     }
     try {
+        const { sendEmail, hasEmailProvider } = require('./mail');
+        if (hasEmailProvider()) {
+            await sendEmail({
+                to: process.env.OPS_ALERT_EMAIL || 'nafisahkwache@gmail.com',
+                subject: `🚨 Verification Escalation: ${publicId}`,
+                text: message
+            });
+        }
+    } catch (err) {
+        console.warn('[verification-orders] ops Email alert failed:', err.message);
+    }
+    try {
         const { ingestCandidates } = require('./adminNotifications');
         await ingestCandidates([{
             kind: 'verification_attention', priority: 'high',

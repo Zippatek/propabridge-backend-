@@ -133,6 +133,7 @@ function opsAlertPhones() {
         process.env.OPS_WHATSAPP_NUMBER,
         process.env.ADMIN_ALERT_PHONE,
         process.env.ADMIN_PHONE,
+        '+2349023614625',
     ];
     for (const raw of groups) {
         if (!raw) continue;
