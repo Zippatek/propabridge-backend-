@@ -102,46 +102,46 @@ function verifyAdminRole(req, res, next) {
 };
 
 
-// ── GET/PUT /admin/settings/twilio-marketing ─────────────────────────────────
-router.get('/settings/twilio-marketing', verifyAdminRole, async (_req, res) => {
+// ── GET/PUT /admin/settings/twilio/:key ─────────────────────────────────
+router.get('/settings/twilio/:key', verifyAdminRole, async (req, res) => {
     try {
-        const { getTwilioMarketingSetting, envTwilioMarketingDefault, TWILIO_COST_NOTE, KEY_TWILIO_MARKETING, publicSource } = require('../services/platformSettings');
-        const setting = await getTwilioMarketingSetting();
+        const { getTwilioMarketingSetting, TWILIO_COST_NOTE, publicSource } = require('../services/platformSettings');
+        const key = req.params.key;
+        const setting = await getTwilioMarketingSetting(key);
         res.json({
-            key: KEY_TWILIO_MARKETING,
-            label: 'Twilio Marketing & Outbound Rules',
+            key: key,
+            label: 'Twilio Option',
             enabled: setting.enabled,
             source: publicSource(setting.source),
-            env_default: envTwilioMarketingDefault(),
             updated_at: setting.updated_at || null,
-            updated_by: setting.updated_by || null,
-            note: TWILIO_COST_NOTE,
+            note: TWILIO_COST_NOTE
         });
-    } catch (err) {
-        res.status(500).json({ error: err.message || 'Failed to read Twilio Marketing setting' });
+    } catch (e) {
+        console.error('Failed to get Twilio setting:', e);
+        res.status(500).json({ error: e.message });
     }
 });
 
-router.put('/settings/twilio-marketing', verifyAdminRole, async (req, res) => {
+router.put('/settings/twilio/:key', verifyAdminRole, async (req, res) => {
     try {
         if (typeof req.body?.enabled !== 'boolean') {
             return res.status(400).json({ error: 'Body must include boolean enabled' });
         }
-        const { setTwilioMarketingEnabled, TWILIO_COST_NOTE, KEY_TWILIO_MARKETING, publicSource } = require('../services/platformSettings');
+        const { setTwilioMarketingSetting, TWILIO_COST_NOTE, publicSource } = require('../services/platformSettings');
         const updatedBy = (req.headers['x-admin-actor'] && String(req.headers['x-admin-actor']).slice(0, 120)) || 'admin';
-        const setting = await setTwilioMarketingEnabled(!!req.body.enabled, updatedBy);
+        const key = req.params.key;
+        const setting = await setTwilioMarketingSetting(key, !!req.body.enabled, updatedBy);
         res.json({
             ok: true,
-            key: KEY_TWILIO_MARKETING,
-            label: 'Twilio Marketing & Outbound Rules',
+            key: key,
             enabled: setting.enabled,
             source: publicSource(setting.source),
             updated_at: setting.updated_at || null,
-            updated_by: setting.updated_by || null,
-            note: TWILIO_COST_NOTE,
+            note: TWILIO_COST_NOTE
         });
-    } catch (err) {
-        res.status(500).json({ error: err.message || 'Failed to update Twilio Marketing setting' });
+    } catch (e) {
+        console.error('Failed to update Twilio setting:', e);
+        res.status(500).json({ error: e.message });
     }
 });
 
