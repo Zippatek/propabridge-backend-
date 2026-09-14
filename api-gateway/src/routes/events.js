@@ -57,10 +57,11 @@ router.get('/stats', requireAdmin, async (req, res) => {
             topPropertiesResult,
             topAreasResult,
             dailyResult,
-            deviceResult,
+            uniqueSessionsResult,
             topCountriesResult,
             topButtonsResult,
             rageClicksResult,
+            topRoutesResult,
         ] = await Promise.all([
             // Total event counts per type (all time + last N days)
             pool.query(`
@@ -144,13 +145,13 @@ router.get('/stats', requireAdmin, async (req, res) => {
             // Top clicked buttons
             pool.query(`
                 SELECT
-                    COALESCE(properties->>'text', 'Unknown') AS button_text,
+                    COALESCE(properties->>'text', properties->>'tag', 'Unknown Element') AS button_text,
+                    COALESCE(properties->>'path', 'Unknown') AS path,
                     COUNT(*) AS clicks
                 FROM page_events
                 WHERE created_at >= ${since}
                   AND event = 'button_clicked'
-                  AND properties->>'text' IS NOT NULL
-                GROUP BY button_text
+                GROUP BY button_text, path
                 ORDER BY clicks DESC
                 LIMIT 15
             `),
@@ -158,7 +159,7 @@ router.get('/stats', requireAdmin, async (req, res) => {
             // Rage clicks (frustration metrics)
             pool.query(`
                 SELECT
-                    COALESCE(properties->>'text', 'Unknown') AS element_text,
+                    COALESCE(properties->>'text', properties->>'tag', 'Unknown') AS element_text,
                     COALESCE(properties->>'path', 'Unknown') AS path,
                     COUNT(*) AS count
                 FROM page_events
@@ -167,6 +168,20 @@ router.get('/stats', requireAdmin, async (req, res) => {
                 GROUP BY element_text, path
                 ORDER BY count DESC
                 LIMIT 10
+            `),
+
+            // Top routes (Flow/Skeleton)
+            pool.query(`
+                SELECT
+                    COALESCE(properties->>'path', 'Unknown') AS path,
+                    COUNT(*) AS views,
+                    COUNT(DISTINCT session_id) AS unique_visitors
+                FROM page_events
+                WHERE created_at >= ${since}
+                  AND event = 'page_viewed'
+                GROUP BY path
+                ORDER BY views DESC
+                LIMIT 20
             `),
         ]);
 
@@ -183,7 +198,7 @@ router.get('/stats', requireAdmin, async (req, res) => {
             if (!dailyMap[d]) dailyMap[d] = {};
             dailyMap[d][row.event] = parseInt(row.count);
         }
-        for (const row of deviceResult.rows) {
+        for (const row of uniqueSessionsResult.rows) {
             const d = row.day.toISOString().slice(0, 10);
             if (!dailyMap[d]) dailyMap[d] = {};
             dailyMap[d].unique_sessions = parseInt(row.unique_sessions);
@@ -202,8 +217,9 @@ router.get('/stats', requireAdmin, async (req, res) => {
             })),
             top_areas: topAreasResult.rows.map(r => ({ ...r, views: parseInt(r.views) })),
             top_countries: topCountriesResult.rows.map(r => ({ ...r, visitors: parseInt(r.visitors) })),
-            top_buttons: topButtonsResult.rows.map(r => ({ text: r.button_text, clicks: parseInt(r.clicks) })),
+            top_buttons: topButtonsResult.rows.map(r => ({ text: r.button_text, path: r.path, clicks: parseInt(r.clicks) })),
             rage_clicks: rageClicksResult.rows.map(r => ({ text: r.element_text, path: r.path, count: parseInt(r.count) })),
+            top_routes: topRoutesResult.rows.map(r => ({ path: r.path, views: parseInt(r.views), unique_visitors: parseInt(r.unique_visitors) })),
             daily,
         });
     } catch (err) {
