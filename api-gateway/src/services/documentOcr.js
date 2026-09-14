@@ -105,7 +105,7 @@ If this is a survey plan, copy any printed coordinates (decimal or degrees/minut
         return {
             extracted_text: text.slice(0, 4000),
             parsed_fields: parsed,
-            engine: 'nova',
+            engine: 'propa_ai',
         };
     } catch (e) {
         console.warn('[documentOcr] Nova OCR failed:', e.message);
@@ -167,7 +167,7 @@ async function runDocumentOcrCheck(client, verificationId, {
     if (!ocr) {
         return {
             status: 'unavailable',
-            note: 'OCR engines unavailable (Amazon Nova / Bedrock or FRAUD_SERVICE_URL)',
+            note: 'Document analysis engines unavailable',
         };
     }
 

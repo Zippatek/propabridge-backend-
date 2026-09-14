@@ -1325,6 +1325,29 @@ async function ensureAffiliateCloserLedger() {
  * columns; admin /scheduler/remind then failed with "no lead_phone".
  * Idempotent — safe on every boot. Returns { healed }.
  */
+
+async function ensurePageEventsTable() {
+    const client = await pool.connect();
+    try {
+        await client.query(`
+            CREATE TABLE IF NOT EXISTS page_events (
+                id SERIAL PRIMARY KEY,
+                event VARCHAR(255) NOT NULL,
+                session_id VARCHAR(255),
+                properties JSONB DEFAULT '{}'::jsonb,
+                created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+            );
+        `);
+        await client.query(`CREATE INDEX IF NOT EXISTS idx_page_events_event ON page_events(event);`).catch(()=>{});
+        await client.query(`CREATE INDEX IF NOT EXISTS idx_page_events_created_at ON page_events(created_at);`).catch(()=>{});
+        await client.query(`CREATE INDEX IF NOT EXISTS idx_page_events_session_id ON page_events(session_id);`).catch(()=>{});
+    } catch (e) {
+        console.warn('[Migrate] ensurePageEventsTable failed (pg-mem?):', e.message);
+    } finally {
+        client.release();
+    }
+}
+
 async function healAppointmentLeadPhones() {
     const client = await pool.connect();
     try {
@@ -2046,5 +2069,6 @@ module.exports = {
     ensureUsersStatusColumn,
     ensureUnifiedAccountLinks,
     ensureListingPricingDetails,
+    ensurePageEventsTable,
     healAppointmentLeadPhones,
 };

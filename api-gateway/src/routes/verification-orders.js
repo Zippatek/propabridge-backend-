@@ -79,6 +79,13 @@ function verifyPaystackSignature(req) {
 publicRouter.post('/', async (req, res) => {
     try {
         const { row, missing } = await svc.createOrUpdateIntake(req.body || {});
+        // A web form is business-initiated WhatsApp contact: use an approved
+        // utility template asynchronously so form latency stays predictable.
+        if (row && row.source === 'web' && !row.whatsapp_initial_sent_at) {
+            setImmediate(() => svc.sendStartAcknowledgement(row).catch((err) =>
+                console.error('[verification-orders] initial WhatsApp acknowledgement:', err.message)
+            ));
+        }
         const prompt = svc.intakePrompt(missing, row);
         const includeReport = Boolean(row && (row.report_text || row.report_json));
         res.status(201).json({
@@ -95,6 +102,20 @@ publicRouter.post('/', async (req, res) => {
         }
         console.error('[verification-orders] POST failed:', err.message);
         res.status(500).json({ error: 'Could not start verification job' });
+    }
+});
+
+publicRouter.get('/mine', requireCustomerOrAdk, async (req, res) => {
+    try {
+        const email = (req.user && req.user.email) || req.query.email;
+        const phone = (req.user && req.user.phone) || req.query.phone;
+        const rows = await svc.listOrdersForContact({ email, phone, limit: 50 });
+        res.json({
+            ok: true,
+            orders: rows.map((row) => svc.customerSafeOrder(row, { includeReport: true })),
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
     }
 });
 
@@ -242,6 +263,48 @@ adminRouter.put('/sprint', requireAdmin, async (req, res) => {
         res.json({ ok: true, settings, ...metrics });
     } catch (err) {
         res.status(500).json({ error: err.message });
+    }
+});
+
+// Cloud Scheduler calls this every five minutes. It intentionally has no
+// in-process timer: instances can scale to zero or duplicate timers under load.
+adminRouter.post('/automation/sweep', requireAdkOrAdmin, async (_req, res) => {
+    try {
+        res.json(await svc.sweepWhatsAppAutomation());
+    } catch (err) {
+        console.error('[verification-orders] automation sweep:', err.message);
+        res.status(500).json({ ok: false, error: err.message });
+    }
+});
+
+adminRouter.post('/:id/whatsapp-inbound', requireAdkOrAdmin, async (req, res) => {
+    try {
+        const row = await svc.noteWhatsAppInbound(req.params.id);
+        if (!row) return res.status(404).json({ error: 'Not found' });
+        res.json({ ok: true, data: row });
+    } catch (err) {
+        res.status(500).json({ ok: false, error: err.message });
+    }
+});
+
+adminRouter.post('/:id/escalate', requireAdkOrAdmin, async (req, res) => {
+    try {
+        const row = await svc.markNeedsHuman(req.params.id, req.body && req.body.reason);
+        if (!row) return res.status(404).json({ error: 'Not found' });
+        res.json({ ok: true, data: row });
+    } catch (err) {
+        res.status(500).json({ ok: false, error: err.message });
+    }
+});
+
+adminRouter.post('/:id/send-start', requireAdkOrAdmin, async (req, res) => {
+    try {
+        const existing = (await svc.getById(req.params.id)) || (await svc.getByPublicId(req.params.id));
+        if (!existing) return res.status(404).json({ error: 'Not found' });
+        const result = await svc.sendStartAcknowledgement(existing, { force: true });
+        res.json({ ok: result.ok, sent: result.ok, status: result.status, send_error: result.error, data: result.row || existing });
+    } catch (err) {
+        res.status(500).json({ ok: false, error: err.message });
     }
 });
 

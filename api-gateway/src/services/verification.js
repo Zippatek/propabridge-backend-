@@ -1463,7 +1463,7 @@ async function analyzeSatelliteVision(client, verificationId) {
         return { status: 'unavailable', note: 'GOOGLE_MAPS_KEY not configured' };
     }
     if (!bedrockConfigured()) {
-        return { status: 'unavailable', note: 'Amazon Nova (Bedrock) is not configured' };
+        return { status: 'unavailable', note: 'Propa AI Vision is not configured' };
     }
 
     // 1. Geometry + type from the verification/listing record.
@@ -1857,10 +1857,10 @@ async function attachSentinelChips(raw, listingId) {
 function humanizeGeoCheckNote(note) {
     const s = String(note || '');
     if (/invalid_grant|account not found/i.test(s)) {
-        return 'Earth Engine credentials are invalid. Recheck saved Maps and footprint results only.';
+        return 'Satellite analysis credentials are invalid. Recheck saved Maps and footprint results only.';
     }
     if (/429|RESOURCE_EXHAUSTED|prepayment|credits|AI Studio/i.test(s)) {
-        return 'AI Vision is temporarily unavailable. Recheck saved Earth Engine and footprint results.';
+        return 'AI Vision is temporarily unavailable. Recheck saved satellite and footprint results.';
     }
     if (/GOOGLE_MAPS|satellite image fetch failed|Static Maps/i.test(s)) {
         return 'Google Maps imagery failed. Recheck saved other checks — try again.';
@@ -1869,7 +1869,7 @@ function humanizeGeoCheckNote(note) {
         return s.slice(0, 280);
     }
     if (/no_python|EARTHENGINE|credentials not mounted/i.test(s)) {
-        return 'Earth Engine is not available on this server. Recheck saved Maps and footprint results only.';
+        return 'Satellite analysis is not available on this server. Recheck saved Maps and footprint results only.';
     }
     return s.slice(0, 280);
 }
@@ -2077,7 +2077,7 @@ async function runSentinelTemporalCheck(client, verificationId, { force = false,
     if (!hasCreds) {
         return {
             status: 'unavailable',
-            note: 'Earth Engine SA credentials not mounted (EARTHENGINE_SA_KEY / GOOGLE_APPLICATION_CREDENTIALS)',
+            note: 'Satellite analysis credentials not mounted',
         };
     }
 

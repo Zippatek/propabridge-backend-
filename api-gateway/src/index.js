@@ -248,7 +248,7 @@ app.get('/api-status', async (req, res) => {
     status: 'running',
     databaseMode: dbConfig.isMock ? 'pg-mem (mock)' : 'postgres (real)',
     databaseVersion: dbVersion,
-    ai: process.env.AWS_BEARER_TOKEN_BEDROCK ? 'Amazon Nova (Bedrock) connected' : 'Bedrock token not set',
+    ai: process.env.AWS_BEARER_TOKEN_BEDROCK ? 'Propa AI connected' : 'Propa AI not configured',
     whatsapp: (() => {
       try {
         const { getWhatsAppStatus } = require('./services/twilio');
@@ -323,7 +323,7 @@ server.listen(PORT, async () => {
     console.error('[Startup] Database connection failed:', e.message);
   }
   try {
-    const { runStartupMigrations, ensurePropertiesPropertyIdColumn, ensureAgencyIdentityColumns, ensureDeveloperConsolidation, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns, ensurePropertyTextMetadataAndAuditTables, ensureOpenBuildingsInfra, ensureLandMapInfra, ensurePaymentInfra, ensurePropertyMediaUrlConstraint, ensurePropertyTypeTaxonomy, ensureListingVerificationPropertyType, ensureListingVerificationImagerySource, ensureListingVerificationConstructionStatus, ensureNeighborhoodVerification, ensureListingPublishLog, ensureFieldJobsInfra, ensureAuthenticatedCapturesInfra, ensureIntakeOutreachInfra, ensurePartnerDemandOs, ensureAffiliateCloserLedger, ensureLocationIntelColumn, ensureSatelliteVisionCacheColumns, ensurePlatformSettingsTable, ensureUsersStatusColumn, ensureUnifiedAccountLinks, ensureListingPricingDetails, healAppointmentLeadPhones, ensurePinProvenance, ensureFieldJobQaGate, ensureVerificationOutcomes, ensureAppointmentNoShowStatus, ensureMediaProvenanceAndGallery, verificationCoverageSnapshot } = require('./db/auto-migrate');
+    const { runStartupMigrations, ensurePropertiesPropertyIdColumn, ensureAgencyIdentityColumns, ensureDeveloperConsolidation, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns, ensurePropertyTextMetadataAndAuditTables, ensureOpenBuildingsInfra, ensureLandMapInfra, ensurePaymentInfra, ensurePropertyMediaUrlConstraint, ensurePropertyTypeTaxonomy, ensureListingVerificationPropertyType, ensureListingVerificationImagerySource, ensureListingVerificationConstructionStatus, ensureNeighborhoodVerification, ensureListingPublishLog, ensureFieldJobsInfra, ensureAuthenticatedCapturesInfra, ensureIntakeOutreachInfra, ensurePartnerDemandOs, ensureAffiliateCloserLedger, ensureLocationIntelColumn, ensureSatelliteVisionCacheColumns, ensurePlatformSettingsTable, ensureUsersStatusColumn, ensureUnifiedAccountLinks, ensureListingPricingDetails, ensurePageEventsTable, healAppointmentLeadPhones, ensurePinProvenance, ensureFieldJobQaGate, ensureVerificationOutcomes, ensureAppointmentNoShowStatus, ensureMediaProvenanceAndGallery, verificationCoverageSnapshot } = require('./db/auto-migrate');
     try {
       const r = await runStartupMigrations();
       if (r.applied > 0) {
@@ -409,6 +409,7 @@ server.listen(PORT, async () => {
     await ensureListingPricingDetails().catch(e =>
       console.error('[Startup] listing pricing details safeguard failed (non-fatal):', e.message)
     );
+    await ensurePageEventsTable().catch(e => console.error("[Startup] ensurePageEventsTable failed:", e.message));
     await healAppointmentLeadPhones().catch(e =>
       console.error('[Startup] Appointment lead_phone heal failed (non-fatal):', e.message)
     );

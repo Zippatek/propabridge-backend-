@@ -18,9 +18,16 @@ function requireAdmin(req, res, next) {
 
 // ── POST /events — ingest a tracking event ───────────────────────────────────
 router.post('/', async (req, res) => {
-    const { event, properties, session_id } = req.body || {};
+    let { event, properties, session_id } = req.body || {};
     if (!event || typeof event !== 'string') {
         return res.status(400).json({ error: 'event is required' });
+    }
+
+    properties = properties || {};
+    // Try to extract country from common headers (Cloudflare, Vercel, generic)
+    const country = req.headers['cf-ipcountry'] || req.headers['x-vercel-ip-country'] || 'Unknown';
+    if (!properties.country && country !== 'Unknown') {
+        properties.country = country;
     }
 
     // Respond immediately — fire and forget
@@ -30,7 +37,7 @@ router.post('/', async (req, res) => {
         await pool.query(
             `INSERT INTO page_events (event, session_id, properties)
              VALUES ($1, $2, $3::jsonb)`,
-            [event.slice(0, 100), session_id || null, JSON.stringify(properties || {})]
+            [event.slice(0, 100), session_id || null, JSON.stringify(properties)]
         );
     } catch (err) {
         // Silent — never break the web app over analytics
@@ -50,7 +57,11 @@ router.get('/stats', requireAdmin, async (req, res) => {
             topPropertiesResult,
             topAreasResult,
             dailyResult,
-            deviceResult,
+            uniqueSessionsResult,
+            topCountriesResult,
+            topButtonsResult,
+            rageClicksResult,
+            topRoutesResult,
         ] = await Promise.all([
             // Total event counts per type (all time + last N days)
             pool.query(`
@@ -117,6 +128,61 @@ router.get('/stats', requireAdmin, async (req, res) => {
                 GROUP BY day
                 ORDER BY day ASC
             `),
+
+            // Top countries
+            pool.query(`
+                SELECT
+                    COALESCE(properties->>'country', 'Unknown') AS country,
+                    COUNT(DISTINCT session_id) AS visitors
+                FROM page_events
+                WHERE created_at >= ${since}
+                  AND session_id IS NOT NULL
+                GROUP BY country
+                ORDER BY visitors DESC
+                LIMIT 10
+            `),
+
+            // Top clicked buttons
+            pool.query(`
+                SELECT
+                    COALESCE(properties->>'text', properties->>'tag', 'Unknown Element') AS button_text,
+                    COALESCE(properties->>'path', 'Unknown') AS path,
+                    COUNT(*) AS clicks
+                FROM page_events
+                WHERE created_at >= ${since}
+                  AND event = 'button_clicked'
+                GROUP BY button_text, path
+                ORDER BY clicks DESC
+                LIMIT 15
+            `),
+
+            // Rage clicks (frustration metrics)
+            pool.query(`
+                SELECT
+                    COALESCE(properties->>'text', properties->>'tag', 'Unknown') AS element_text,
+                    COALESCE(properties->>'path', 'Unknown') AS path,
+                    COUNT(*) AS count
+                FROM page_events
+                WHERE created_at >= ${since}
+                  AND event = 'rage_click'
+                GROUP BY element_text, path
+                ORDER BY count DESC
+                LIMIT 10
+            `),
+
+            // Top routes (Flow/Skeleton)
+            pool.query(`
+                SELECT
+                    COALESCE(properties->>'path', 'Unknown') AS path,
+                    COUNT(*) AS views,
+                    COUNT(DISTINCT session_id) AS unique_visitors
+                FROM page_events
+                WHERE created_at >= ${since}
+                  AND event = 'page_viewed'
+                GROUP BY path
+                ORDER BY views DESC
+                LIMIT 20
+            `),
         ]);
 
         // Build totals map
@@ -132,7 +198,7 @@ router.get('/stats', requireAdmin, async (req, res) => {
             if (!dailyMap[d]) dailyMap[d] = {};
             dailyMap[d][row.event] = parseInt(row.count);
         }
-        for (const row of deviceResult.rows) {
+        for (const row of uniqueSessionsResult.rows) {
             const d = row.day.toISOString().slice(0, 10);
             if (!dailyMap[d]) dailyMap[d] = {};
             dailyMap[d].unique_sessions = parseInt(row.unique_sessions);
@@ -150,6 +216,10 @@ router.get('/stats', requireAdmin, async (req, res) => {
                 unique_visitors: parseInt(r.unique_visitors),
             })),
             top_areas: topAreasResult.rows.map(r => ({ ...r, views: parseInt(r.views) })),
+            top_countries: topCountriesResult.rows.map(r => ({ ...r, visitors: parseInt(r.visitors) })),
+            top_buttons: topButtonsResult.rows.map(r => ({ text: r.button_text, path: r.path, clicks: parseInt(r.clicks) })),
+            rage_clicks: rageClicksResult.rows.map(r => ({ text: r.element_text, path: r.path, count: parseInt(r.count) })),
+            top_routes: topRoutesResult.rows.map(r => ({ path: r.path, views: parseInt(r.views), unique_visitors: parseInt(r.unique_visitors) })),
             daily,
         });
     } catch (err) {

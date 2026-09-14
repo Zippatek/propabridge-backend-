@@ -228,6 +228,20 @@ router.put('/settings/radar-prospecting', verifyAdminRole, async (req, res) => {
     }
 });
 
+router.get('/ops/errors', verifyAdminRole, async (req, res) => {
+    try {
+        const { fetchOpsErrors } = require('../services/opsErrors');
+        const window = String(req.query.window || '1h');
+        const rawLimit = parseInt(String(req.query.limit || '80'), 10);
+        const limit = Math.min(Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : 80, 200);
+        const errors = await fetchOpsErrors({ window, limit });
+        res.json({ ok: true, window, count: errors.length, errors });
+    } catch (err) {
+        console.error('[ops/errors GET]', err.message);
+        res.status(500).json({ error: err.message || 'Failed to read ops errors' });
+    }
+});
+
 /** Upcoming / all appointments (agency + consumer scheduler rows), soonest first. */
 router.get('/appointments', verifyAdminRole, async (req, res) => {
     try {
@@ -2671,7 +2685,7 @@ router.post('/manual-satellite-analysis', verifyAdminRole, async (req, res) => {
 
     const { bedrockConfigured, converseJson } = require('../services/bedrock');
     if (!bedrockConfigured()) {
-        return res.status(503).json({ error: 'AI Vision is not configured (Amazon Nova / Bedrock).' });
+        return res.status(503).json({ error: 'Propa AI Vision is not configured.' });
     }
 
     try {
