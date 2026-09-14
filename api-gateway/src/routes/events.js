@@ -59,6 +59,8 @@ router.get('/stats', requireAdmin, async (req, res) => {
             dailyResult,
             deviceResult,
             topCountriesResult,
+            topButtonsResult,
+            rageClicksResult,
         ] = await Promise.all([
             // Total event counts per type (all time + last N days)
             pool.query(`
@@ -138,6 +140,34 @@ router.get('/stats', requireAdmin, async (req, res) => {
                 ORDER BY visitors DESC
                 LIMIT 10
             `),
+
+            // Top clicked buttons
+            pool.query(`
+                SELECT
+                    COALESCE(properties->>'text', 'Unknown') AS button_text,
+                    COUNT(*) AS clicks
+                FROM page_events
+                WHERE created_at >= ${since}
+                  AND event = 'button_clicked'
+                  AND properties->>'text' IS NOT NULL
+                GROUP BY button_text
+                ORDER BY clicks DESC
+                LIMIT 15
+            `),
+
+            // Rage clicks (frustration metrics)
+            pool.query(`
+                SELECT
+                    COALESCE(properties->>'text', 'Unknown') AS element_text,
+                    COALESCE(properties->>'path', 'Unknown') AS path,
+                    COUNT(*) AS count
+                FROM page_events
+                WHERE created_at >= ${since}
+                  AND event = 'rage_click'
+                GROUP BY element_text, path
+                ORDER BY count DESC
+                LIMIT 10
+            `),
         ]);
 
         // Build totals map
@@ -172,6 +202,8 @@ router.get('/stats', requireAdmin, async (req, res) => {
             })),
             top_areas: topAreasResult.rows.map(r => ({ ...r, views: parseInt(r.views) })),
             top_countries: topCountriesResult.rows.map(r => ({ ...r, visitors: parseInt(r.visitors) })),
+            top_buttons: topButtonsResult.rows.map(r => ({ text: r.button_text, clicks: parseInt(r.clicks) })),
+            rage_clicks: rageClicksResult.rows.map(r => ({ text: r.element_text, path: r.path, count: parseInt(r.count) })),
             daily,
         });
     } catch (err) {
