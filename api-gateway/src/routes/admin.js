@@ -2671,7 +2671,7 @@ router.post('/manual-satellite-analysis', verifyAdminRole, async (req, res) => {
 
     const { bedrockConfigured, converseJson } = require('../services/bedrock');
     if (!bedrockConfigured()) {
-        return res.status(503).json({ error: 'AI Vision is not configured (Amazon Nova / Bedrock).' });
+        return res.status(503).json({ error: 'Propa AI Vision is not configured.' });
     }
 
     try {

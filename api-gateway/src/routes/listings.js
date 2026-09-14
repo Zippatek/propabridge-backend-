@@ -302,7 +302,7 @@ router.get('/search', async (req, res) => {
                 const prop = await getProperty(resId);
                 if (prop) listings.push(prop);
             }
-            return res.json({ success: true, method: 'vertex_ai', count: listings.length, data: listings });
+            return res.json({ success: true, method: 'propa_ai', count: listings.length, data: listings });
         }
 
         // 2. Fallback: Parse query with Gemini and search DB
@@ -322,7 +322,7 @@ router.get('/search', async (req, res) => {
             console.error('[CDN Enforcement] Leak detected in /search:', err.message);
         }
 
-        res.json({ success: true, method: 'gemini_fallback', query: q, filters, count: listings.length, data: listings });
+        res.json({ success: true, method: 'propa_ai_fallback', query: q, filters, count: listings.length, data: listings });
     } catch (err) {
         console.error('GET /listings/search error:', err.message);
         res.status(500).json({ error: err.message });
@@ -1270,7 +1270,7 @@ router.get('/:id/satellite-analysis', requireAdmin, async (req, res) => {
         // 3. Amazon Nova Pro vision on the Maps Static chip (imagery still from Google Maps).
         const { bedrockConfigured, converseJson } = require('../services/bedrock');
         if (!bedrockConfigured()) {
-            return res.status(503).json({ error: 'AI Vision is not configured (Amazon Nova / Bedrock).' });
+            return res.status(503).json({ error: 'Propa AI Vision is temporarily unavailable.' });
         }
 
         const propertyType = l.property_type || 'property';

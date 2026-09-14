@@ -98,6 +98,20 @@ publicRouter.post('/', async (req, res) => {
     }
 });
 
+publicRouter.get('/mine', requireCustomerOrAdk, async (req, res) => {
+    try {
+        const email = (req.user && req.user.email) || req.query.email;
+        const phone = (req.user && req.user.phone) || req.query.phone;
+        const rows = await svc.listOrdersForContact({ email, phone, limit: 50 });
+        res.json({
+            ok: true,
+            orders: rows.map((row) => svc.customerSafeOrder(row, { includeReport: true })),
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
 publicRouter.get('/public/:publicId', async (req, res) => {
     try {
         const row = await svc.getByPublicId(req.params.publicId);

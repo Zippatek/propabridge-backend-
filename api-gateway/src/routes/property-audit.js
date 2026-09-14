@@ -542,11 +542,11 @@ function humanGeminiFailureMessage(status, raw) {
         low.includes('billing') ||
         low.includes('credit')
     ) {
-        return 'Gemini declined the request due to quota or billing limits on your API project.';
+        return 'AI analysis declined the request due to quota or billing limits.';
     }
-    if (status === 429) return 'Gemini rate limit exceeded; try again later.';
-    if (status === 401 || status === 403) return 'Gemini API rejected the credentials for this gateway.';
-    return status ? `Gemini API error (${status}).` : 'Gemini API request failed.';
+    if (status === 429) return 'AI rate limit exceeded; try again later.';
+    if (status === 401 || status === 403) return 'AI analysis rejected the credentials for this gateway.';
+    return status ? `AI analysis error (${status}).` : 'AI analysis request failed.';
 }
 
 /**
@@ -740,7 +740,7 @@ async function aiAutofixSuggest(row, targetFields, userContext) {
     if (!bedrockConfigured()) {
         return {
             ok: false,
-            message: 'AI autofix is not configured (Amazon Nova / Bedrock)',
+            message: 'AI autofix is not configured',
             provider_detail: undefined
         };
     }
@@ -763,7 +763,7 @@ async function aiAutofixSuggest(row, targetFields, userContext) {
         console.error('[property-audit autofix ai] Nova failed:', e.message);
         return {
             ok: false,
-            message: e.message || 'Nova request failed',
+            message: e.message || 'AI request failed',
             provider_detail: undefined,
         };
     }
@@ -1057,7 +1057,7 @@ async function runPropertyAutofixJob({
     const geminiFallbackPayload =
         geminiFallbackMeta !== null
             ? {
-                error: 'gemini_unavailable',
+                error: 'ai_unavailable',
                 message: geminiFallbackMeta.message,
                 ...(geminiFallbackMeta.provider_detail != null
                     ? { provider_detail: geminiFallbackMeta.provider_detail }

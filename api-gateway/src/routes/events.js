@@ -18,9 +18,16 @@ function requireAdmin(req, res, next) {
 
 // ── POST /events — ingest a tracking event ───────────────────────────────────
 router.post('/', async (req, res) => {
-    const { event, properties, session_id } = req.body || {};
+    let { event, properties, session_id } = req.body || {};
     if (!event || typeof event !== 'string') {
         return res.status(400).json({ error: 'event is required' });
+    }
+
+    properties = properties || {};
+    // Try to extract country from common headers (Cloudflare, Vercel, generic)
+    const country = req.headers['cf-ipcountry'] || req.headers['x-vercel-ip-country'] || 'Unknown';
+    if (!properties.country && country !== 'Unknown') {
+        properties.country = country;
     }
 
     // Respond immediately — fire and forget
@@ -30,7 +37,7 @@ router.post('/', async (req, res) => {
         await pool.query(
             `INSERT INTO page_events (event, session_id, properties)
              VALUES ($1, $2, $3::jsonb)`,
-            [event.slice(0, 100), session_id || null, JSON.stringify(properties || {})]
+            [event.slice(0, 100), session_id || null, JSON.stringify(properties)]
         );
     } catch (err) {
         // Silent — never break the web app over analytics
@@ -51,6 +58,7 @@ router.get('/stats', requireAdmin, async (req, res) => {
             topAreasResult,
             dailyResult,
             deviceResult,
+            topCountriesResult,
         ] = await Promise.all([
             // Total event counts per type (all time + last N days)
             pool.query(`
@@ -117,6 +125,19 @@ router.get('/stats', requireAdmin, async (req, res) => {
                 GROUP BY day
                 ORDER BY day ASC
             `),
+
+            // Top countries
+            pool.query(`
+                SELECT
+                    COALESCE(properties->>'country', 'Unknown') AS country,
+                    COUNT(DISTINCT session_id) AS visitors
+                FROM page_events
+                WHERE created_at >= ${since}
+                  AND session_id IS NOT NULL
+                GROUP BY country
+                ORDER BY visitors DESC
+                LIMIT 10
+            `),
         ]);
 
         // Build totals map
@@ -150,6 +171,7 @@ router.get('/stats', requireAdmin, async (req, res) => {
                 unique_visitors: parseInt(r.unique_visitors),
             })),
             top_areas: topAreasResult.rows.map(r => ({ ...r, views: parseInt(r.views) })),
+            top_countries: topCountriesResult.rows.map(r => ({ ...r, visitors: parseInt(r.visitors) })),
             daily,
         });
     } catch (err) {

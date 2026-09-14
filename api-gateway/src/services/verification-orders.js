@@ -367,19 +367,19 @@ function sanitizeCustomerText(text) {
     s = s.replace(/\bstreet\s+view\b/gi, 'street-level photo');
     s = s.replace(/\bvilla nova\b/gi, 'Villa Nova');
     s = s.replace(/photos,?\s*(?:Nova\s+)?vision,?\s*(?:and\s+)?documents/gi, 'photos and documents');
-    s = s.replace(/\bamazon\s+nova(?:\s*[-]?\s*(?:lite|pro|vision))?\b/gi, 'our analysis');
-    s = s.replace(/\bnova\s+vision\b/gi, 'our analysis');
-    s = s.replace(/\bnova[- ]?(lite|pro)\b/gi, 'our analysis');
+    s = s.replace(/\bamazon\s+nova(?:\s*[-]?\s*(?:lite|pro|vision))?\b/gi, 'Propa AI');
+    s = s.replace(/\bnova\s+vision\b/gi, 'Propa AI');
+    s = s.replace(/\bnova[- ]?(lite|pro)\b/gi, 'Propa AI');
     s = s.replace(/\bnova\b/gi, (m, offset, str) =>
-        /villa\s$/i.test(str.slice(Math.max(0, offset - 6), offset)) ? m : 'our analysis'
+        /villa\s$/i.test(str.slice(Math.max(0, offset - 6), offset)) ? m : 'Propa AI'
     );
-    s = s.replace(/\b(?:amazon\s+)?bedrock\b/gi, 'our analysis');
-    s = s.replace(/\bgemini[- ]?\w*/gi, 'our analysis');
-    s = s.replace(/\bclaude(?:[- ]?[\w.]+)?\b/gi, 'our analysis');
-    s = s.replace(/\b(?:amazon\s+)?titan\b/gi, 'our analysis');
-    s = s.replace(/\bopenai\b/gi, 'our analysis');
-    s = s.replace(/\bchatgpt\b/gi, 'our analysis');
-    s = s.replace(/\blitellm\b/gi, 'our analysis');
+    s = s.replace(/\b(?:amazon\s+)?bedrock\b/gi, 'Propa AI');
+    s = s.replace(/\bgemini[- ]?\w*/gi, 'Propa AI');
+    s = s.replace(/\bclaude(?:[- ]?[\w.]+)?\b/gi, 'Propa AI');
+    s = s.replace(/\b(?:amazon\s+)?titan\b/gi, 'Propa AI');
+    s = s.replace(/\bopenai\b/gi, 'Propa AI');
+    s = s.replace(/\bchatgpt\b/gi, 'Propa AI');
+    s = s.replace(/\blitellm\b/gi, 'Propa AI');
     s = s.replace(/\bserper(?:\.dev)?\b/gi, 'public reporting');
     s = s.replace(/\blead\s+radar\b/gi, 'public reporting');
     s = s.replace(/\btwilio\b/gi, '');
@@ -3205,13 +3205,37 @@ async function listOrders({ status, source, q, limit = 100 } = {}) {
     if (q) {
         params.push(`%${q}%`);
         clauses.push(
-            `(public_id ILIKE $${params.length} OR contact_name ILIKE $${params.length} OR contact_phone ILIKE $${params.length} OR location_text ILIKE $${params.length})`
+            `(public_id ILIKE $${params.length} OR contact_name ILIKE $${params.length} OR contact_phone ILIKE $${params.length} OR contact_email ILIKE $${params.length} OR location_text ILIKE $${params.length})`
         );
     }
     params.push(Math.min(Number(limit) || 100, 500));
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
     const { rows } = await pool.query(
         `SELECT * FROM verification_orders ${where} ORDER BY created_at DESC LIMIT $${params.length}`,
+        params
+    );
+    return rows;
+}
+
+async function listOrdersForContact({ email, phone, limit = 50 } = {}) {
+    const clauses = [];
+    const params = [];
+    const mail = String(email || '').trim().toLowerCase();
+    if (mail) {
+        params.push(mail);
+        clauses.push(`LOWER(TRIM(COALESCE(contact_email, ''))) = $${params.length}`);
+    }
+    const key = normalizePhone(phone);
+    if (key) {
+        params.push(key);
+        clauses.push(
+            `(contact_phone = $${params.length} OR whatsapp_from = $${params.length})`
+        );
+    }
+    if (!clauses.length) return [];
+    params.push(Math.min(Number(limit) || 50, 100));
+    const { rows } = await pool.query(
+        `SELECT * FROM verification_orders WHERE ${clauses.join(' OR ')} ORDER BY created_at DESC LIMIT $${params.length}`,
         params
     );
     return rows;
@@ -3427,6 +3451,7 @@ module.exports = {
     l2ListingId,
     sendReport,
     listOrders,
+    listOrdersForContact,
     adminPatch,
     getByPublicId,
     getById,
