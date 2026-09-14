@@ -178,6 +178,34 @@ const DEFAULT_LIMITS = [
     'Nothing here replaces a lawyer, a registered surveyor, or a physical inspection, and nothing here is a financial guarantee.',
 ];
 
+/** Rebuild the buyer-facing summary so decimal amounts (₦51.0m, 25.9m) are never chopped. */
+function rebuildCustomerSummary(json) {
+    const answers = json.answers || [];
+    const sections = json.sections || [];
+    const items = [
+        ...answers.filter((a) => a.status === 'Evidence found' && a.finding).map((a) => a.finding),
+        ...sections
+            .filter((s) => s.status === 'Evidence found' && s.text && s.key !== 'competing_claim')
+            .map((s) => firstSentence(s.text)),
+    ]
+        .map((t) => String(t || '').trim())
+        .filter(Boolean)
+        .slice(0, 3);
+    if (items.length) return items.join(' ');
+    return json.summary || null;
+}
+
+/** Incomplete duplicate-advert search must never read as Verified on old stored reports. */
+function normalizeCompetingClaim(claim) {
+    if (!claim || typeof claim !== 'object') return null;
+    const text = String(claim.text || '');
+    let status = claim.status;
+    if (/duplicate-advert search did not complete/i.test(text) && status === 'Verified') {
+        status = 'Could not verify';
+    }
+    return { ...claim, status };
+}
+
 function customerReport(row) {
     const json = row.report_json && typeof row.report_json === 'object' ? row.report_json : {};
     const pay = json.payment && typeof json.payment === 'object' ? json.payment : paymentBlock(row);
@@ -213,19 +241,33 @@ function customerReport(row) {
             text: sanitizeCustomerText(s.text),
             viz: s.viz && typeof s.viz === 'object' ? s.viz : undefined,
         })),
-        checklist: json.checklist || [],
+        checklist: (() => {
+            const claim = normalizeCompetingClaim(json.competing_claim);
+            return (json.checklist || []).map((c) => {
+                if (
+                    claim &&
+                    c &&
+                    c.key === 'competing_claim' &&
+                    claim.status === 'Could not verify' &&
+                    c.state === 'pass'
+                ) {
+                    return { ...c, state: 'not_run' };
+                }
+                return c;
+            });
+        })(),
         limits: json.limits && json.limits.length ? json.limits : DEFAULT_LIMITS,
         legal_next: json.legal_next || [],
         lawyer_pack: json.lawyer_pack || null,
         document_table: json.document_table || null,
-        competing_claim: json.competing_claim || null,
+        competing_claim: normalizeCompetingClaim(json.competing_claim),
         survey_vs_pin: json.survey_vs_pin || null,
         payment_hygiene: json.payment_hygiene || null,
         price_note: json.price_note ? sanitizeCustomerText(json.price_note) : null,
         duplicate_pin_note: json.duplicate_pin_note || null,
         requests: json.requests || [],
         gaps: json.gaps || [],
-        summary: json.summary ? sanitizeCustomerText(json.summary) : null,
+        summary: rebuildCustomerSummary(json),
         delivery_tier: json.delivery_tier || row.delivery_tier || 'L1',
         delivery_label: json.delivery_label || 'L1 Remote',
         recommended_tier: json.recommended_tier || row.recommended_tier || null,
@@ -1174,6 +1216,24 @@ function bucketFor(types) {
     return null;
 }
 
+/** Spas / beauty salons often arrive typed as hospital; never treat them as clinics. */
+const FAKE_HOSPITAL_RE =
+    /\b(skin|beauty|spa|cosmetic|cure|wellness|aesthetics?|massage|nails?|salon)\b/i;
+
+function isPlausibleHospitalName(name) {
+    return !FAKE_HOSPITAL_RE.test(String(name || ''));
+}
+
+/** Distances under this are usually the pin itself or an unconfirmed co-located POI. */
+const AT_PIN_DISTANCE_M = 30;
+
+function formatAmenityDistance(distanceM, { atPin } = {}) {
+    if (atPin || (distanceM != null && Number(distanceM) < AT_PIN_DISTANCE_M)) {
+        return 'at pin / unconfirmed';
+    }
+    return formatDistance(distanceM);
+}
+
 async function placesNearby(lat, lng, { type, radius = 1500 } = {}) {
     const key = mapsKey();
     const url =
@@ -1235,6 +1295,7 @@ async function nearbyContext(lat, lng) {
     const amenities = {};
     for (const p of all) {
         if (!p.bucket) continue;
+        if (p.bucket === 'hospital' && !isPlausibleHospitalName(p.name)) continue;
         if (!amenities[p.bucket] || p.distance_m < amenities[p.bucket].distance_m) {
             amenities[p.bucket] = { name: p.name, distance_m: p.distance_m };
         }
@@ -2063,9 +2124,21 @@ function assembleReport(row, ctx) {
         q4.finding = 'We could not place this on a map, so we did not check nearby amenities.';
         q4.recommendation = null;
     } else if (places.status === 'complete' && places.places.length) {
-        const near = places.places.slice(0, 3).map((p) => `${p.name} (${p.distance_m}m)`);
+        const near = places.places
+            .filter((p) => p && p.name)
+            .filter((p) => !(p.bucket === 'hospital' && !isPlausibleHospitalName(p.name)))
+            .slice(0, 3)
+            .map((p) => {
+                const dist =
+                    p.distance_m != null && Number(p.distance_m) < AT_PIN_DISTANCE_M
+                        ? 'at pin / unconfirmed'
+                        : `${p.distance_m}m`;
+                return `${p.name} (${dist})`;
+            });
         q4.status = 'Verified';
-        q4.finding = `The pin sits in a built-up, serviced area. Nearest recorded landmarks: ${near.join(', ')}.`;
+        q4.finding = near.length
+            ? `The pin sits in a built-up, serviced area. Nearest recorded landmarks: ${near.join(', ')}.`
+            : 'The pin sits in a built-up area, but nearby landmark labels were unconfirmed.';
         q4.recommendation = null;
     } else if (places.status === 'complete') {
         q4.status = 'Evidence found';
@@ -2769,9 +2842,22 @@ function buildInfrastructureSection({ places, street, terrain, disco }) {
     };
     const foundRows = Object.entries(am)
         .filter(([k, v]) => labels[k] && v && v.distance_m != null)
+        .filter(([k, v]) => k !== 'hospital' || isPlausibleHospitalName(v.name))
         .sort((a, b) => a[1].distance_m - b[1].distance_m)
-        .map(([k, v]) => ({ label: labels[k], distance_m: Number(v.distance_m) }));
-    const found = foundRows.map((row) => `${row.label} ${formatDistance(row.distance_m)}`);
+        .map(([k, v]) => {
+            const distance_m = Number(v.distance_m);
+            const at_pin = Number.isFinite(distance_m) && distance_m < AT_PIN_DISTANCE_M;
+            return {
+                label: labels[k],
+                name: v.name || null,
+                distance_m,
+                at_pin,
+            };
+        });
+    const found = foundRows.map((row) => {
+        const nameBit = row.name ? ` (${row.name})` : '';
+        return `${row.label}${nameBit} ${formatAmenityDistance(row.distance_m, { atPin: row.at_pin })}`;
+    });
 
     if (found.length) {
         status = 'Verified';
@@ -2961,8 +3047,17 @@ function sectionState(sections, key) {
 }
 
 function firstSentence(text) {
-    const m = String(text || '').match(/^[^.]+\./);
-    return m ? m[0] : String(text || '').slice(0, 160);
+    const s = String(text || '').trim();
+    if (!s) return '';
+    // Never split on decimal points inside amounts (₦51.0m, 25.9m).
+    for (let i = 0; i < s.length; i++) {
+        if (s[i] !== '.') continue;
+        const prev = s[i - 1];
+        const next = s[i + 1];
+        if (prev && /\d/.test(prev) && next && /[\dA-Za-z]/.test(next)) continue;
+        return s.slice(0, i + 1).trim();
+    }
+    return s.length > 280 ? `${s.slice(0, 279).trim()}…` : s;
 }
 
 /** Only speak about price when there are enough comparables to mean anything. */
@@ -3637,6 +3732,7 @@ module.exports = {
     normalizePhone,
     assembleReport,
     buildPriceSection,
+    firstSentence,
     tidyAdvertArea,
     sellerForSearch,
     readableVerifyUrl,

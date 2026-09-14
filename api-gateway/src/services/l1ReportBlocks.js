@@ -509,7 +509,10 @@ function buildCompetingClaim({ dupListing, dupPins, samePhotos, sellerRisk }) {
 
     let status = 'Verified';
     if (concern) status = 'Evidence found';
-    else if ((dupListing && dupListing.status !== 'complete') && (dupPins && dupPins.status !== 'complete')) {
+    else if (!dupListing || dupListing.status !== 'complete') {
+        // "A duplicate-advert search did not complete." must never read as Verified.
+        status = 'Could not verify';
+    } else if (samePhotos && samePhotos.status && samePhotos.status !== 'complete' && samePhotos.status !== 'not_run') {
         status = 'Could not verify';
     }
 
