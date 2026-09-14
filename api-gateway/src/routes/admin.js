@@ -101,6 +101,50 @@ function verifyAdminRole(req, res, next) {
     next();
 };
 
+
+// ── GET/PUT /admin/settings/twilio-marketing ─────────────────────────────────
+router.get('/settings/twilio-marketing', verifyAdminRole, async (_req, res) => {
+    try {
+        const { getTwilioMarketingSetting, envTwilioMarketingDefault, TWILIO_COST_NOTE, KEY_TWILIO_MARKETING, publicSource } = require('../services/platformSettings');
+        const setting = await getTwilioMarketingSetting();
+        res.json({
+            key: KEY_TWILIO_MARKETING,
+            label: 'Twilio Marketing & Outbound Rules',
+            enabled: setting.enabled,
+            source: publicSource(setting.source),
+            env_default: envTwilioMarketingDefault(),
+            updated_at: setting.updated_at || null,
+            updated_by: setting.updated_by || null,
+            note: TWILIO_COST_NOTE,
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message || 'Failed to read Twilio Marketing setting' });
+    }
+});
+
+router.put('/settings/twilio-marketing', verifyAdminRole, async (req, res) => {
+    try {
+        if (typeof req.body?.enabled !== 'boolean') {
+            return res.status(400).json({ error: 'Body must include boolean enabled' });
+        }
+        const { setTwilioMarketingEnabled, TWILIO_COST_NOTE, KEY_TWILIO_MARKETING, publicSource } = require('../services/platformSettings');
+        const updatedBy = (req.headers['x-admin-actor'] && String(req.headers['x-admin-actor']).slice(0, 120)) || 'admin';
+        const setting = await setTwilioMarketingEnabled(!!req.body.enabled, updatedBy);
+        res.json({
+            ok: true,
+            key: KEY_TWILIO_MARKETING,
+            label: 'Twilio Marketing & Outbound Rules',
+            enabled: setting.enabled,
+            source: publicSource(setting.source),
+            updated_at: setting.updated_at || null,
+            updated_by: setting.updated_by || null,
+            note: TWILIO_COST_NOTE,
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message || 'Failed to update Twilio Marketing setting' });
+    }
+});
+
 // ── GET/PUT /admin/settings/earth-engine ─────────────────────────────────────
 // Persistent cost-control toggle for Google Earth Engine (Sentinel temporal).
 // Default ON. Off skips EE init/spawn and returns last cached result when present.
