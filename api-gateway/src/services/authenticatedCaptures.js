@@ -248,7 +248,7 @@ async function getByToken(token) {
     const { rows } = await pool.query(
         `SELECT c.*, l.title as listing_title, l.address as listing_address 
          FROM authenticated_captures c 
-         LEFT JOIN listings l ON c.listing_id = l.id 
+         LEFT JOIN properties l ON c.listing_id = l.id::text 
          WHERE c.token = $1`,
         [token],
     );
