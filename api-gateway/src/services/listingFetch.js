@@ -394,7 +394,7 @@ function preferGalleryPhotos(images, baseUrl) {
     if (npc.length) return npc;
     const aceintel = list.filter((u) => /\/listing-uploads\/gallery\//i.test(u));
     if (aceintel.length) return aceintel;
-    const pp = list.filter((u) => /images\.(?:privateproperty\.com\.ng|propertypro\.ng)\/large\//i.test(u));
+    const pp = list.filter((u) => /images\.(?:privateproperty\.com\.ng|propertypro\.ng)\/(?:large|medium)\//i.test(u));
     if (pp.length) return pp;
     const jiji = list.filter((u) => /jijistatic\.net\/\d+_/.test(u) && !/_MjAwLTIwMC/i.test(u));
     if (jiji.length) {
@@ -411,7 +411,21 @@ function preferGalleryPhotos(images, baseUrl) {
         }
         return [...byId.values()];
     }
-    return list.filter((u) => !/\/thumbs\/|og-/i.test(u) || list.length <= 2);
+    
+    // Additional Major Nigerian Sites
+    const hutbay = list.filter((u) => /(?:hutbay\.blob\.core\.windows\.net|images\.hutbay\.com)\/listings\//i.test(u));
+    if (hutbay.length) return hutbay;
+    
+    const castles = list.filter((u) => /castles\.com\.ng\/wp-content\/uploads\//i.test(u) && !/favicon|logo/i.test(u));
+    if (castles.length) return castles;
+    
+    const buyletlive = list.filter((u) => /(?:buyletlive\.com|buyletlive\.s3)\/(?:properties|listings|uploads)\//i.test(u));
+    if (buyletlive.length) return buyletlive;
+
+    const rentsmallsmall = list.filter((u) => /rentsmallsmall.*\/uploads\/properties\//i.test(u));
+    if (rentsmallsmall.length) return rentsmallsmall;
+
+    return list.filter((u) => !/\/thumbs\/|og-|logo|favicon|avatar-?|icon/i.test(u) || list.length <= 2);
 }
 
 function stripTags(s) {
