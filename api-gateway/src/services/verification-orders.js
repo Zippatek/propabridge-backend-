@@ -2396,10 +2396,10 @@ function assembleReport(row, ctx) {
 
     const recommendation =
         verdict === 'High risk'
-            ? 'Do not send any money. What the advert claims and what we can see do not line up. Take this report to a lawyer first.'
+            ? 'Critical discrepancies detected between the seller’s claims and the physical/digital reality. A formal legal review is required before proceeding.'
             : verdict === 'Caution'
-              ? 'Do not send money yet. The points marked below need an answer from the seller, and title still needs a lawyer.'
-              : 'Nothing in what we could check contradicts the advert. Title and ownership still need a lawyer before you transfer money.';
+              ? 'Our scan detected open questions regarding this property. Resolve the points marked below with the seller before making any financial commitment.'
+              : 'Physical and digital records align with the advert. Proceed with standard legal title verification before closing.';
 
     // Executive summary: the two or three lines a buyer forwards to family.
     const headlineItems = [
