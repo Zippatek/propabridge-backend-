@@ -395,6 +395,31 @@ async function sendWhatsAppTemplate(phone, contentSid, variables = {}, opts = {}
         contentSid,
         contentVariables: JSON.stringify(contentVariables),
     });
+
+    try {
+        const { pool } = require('../config/database');
+        const sessionId = `whatsapp:${to}`;
+        const userId = sessionId;
+        const textParts = [`[Automated Propa Message Sent: ${contentSid}]`];
+        for (const [k, v] of Object.entries(contentVariables)) {
+            textParts.push(`- ${k}: ${v}`);
+        }
+        const eventData = {
+            author: 'agent',
+            content: { parts: [{ text: textParts.join('\n') }] },
+            template_sid: contentSid,
+            template_variables: contentVariables
+        };
+        const crypto = require('crypto');
+        await pool.query(
+            `INSERT INTO events (id, app_name, user_id, session_id, invocation_id, timestamp, event_data)
+             VALUES ($1, $2, $3, $4, $5, NOW(), $6::jsonb)`,
+            [crypto.randomUUID(), 'propabridge', userId, sessionId, 'backend-template-send', JSON.stringify(eventData)]
+        );
+    } catch (dbErr) {
+        console.error('Failed to log template to ADK events', dbErr);
+    }
+
     return msg.sid;
 }
 
