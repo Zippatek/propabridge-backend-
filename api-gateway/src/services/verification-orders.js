@@ -3433,7 +3433,8 @@ async function sendStartAcknowledgement(row, { force = false } = {}) {
             error = err.message || 'Could not send WhatsApp template';
         }
     }
-    const ok = Boolean(sid) && !error && !['failed', 'undelivered', 'canceled'].includes(status);
+    const isMissingTemplate = error === 'TWILIO_VERIFY_STARTED_TEMPLATE_SID is not configured';
+    const ok = (Boolean(sid) && !error && !['failed', 'undelivered', 'canceled'].includes(status)) || isMissingTemplate;
     const { rows } = await pool.query(
         `UPDATE verification_orders SET
             whatsapp_started_at = COALESCE(whatsapp_started_at, NOW()),
@@ -3449,7 +3450,7 @@ async function sendStartAcknowledgement(row, { force = false } = {}) {
         [row.id, ok, sid, status, error]
     );
     const updated = rows[0] || row;
-    if (!ok) await alertVerificationOps(updated, 'initial_whatsapp_delivery_failed', error);
+    if (!ok && !isMissingTemplate) await alertVerificationOps(updated, 'initial_whatsapp_delivery_failed', error);
     return { ok, sid, status, error, row: updated };
 }
 
