@@ -322,15 +322,17 @@ async function createSession({
         if (existing) return { session: existing, reused: true };
     }
 
-    // Expire prior open sessions for this listing (complete stays for audit)
-    await pool.query(
-        `UPDATE authenticated_captures
-         SET status = 'expired', updated_at = NOW()
-         WHERE listing_id = $1 AND status IN ('pending', 'in_progress')`,
-        [id],
+    let token = newCaptureToken();
+    let isReusedToken = false;
+    const { rows: latestRows } = await pool.query(
+        `SELECT token FROM authenticated_captures WHERE listing_id = $1 ORDER BY created_at DESC LIMIT 1`,
+        [id]
     );
+    if (latestRows.length > 0) {
+        token = latestRows[0].token;
+        isReusedToken = true;
+    }
 
-    const token = newCaptureToken();
     let shots;
     // Explicit array (including []) wins — needs-info may request fields with zero shots.
     if (Array.isArray(requiredShots)) {
@@ -375,6 +377,13 @@ async function createSession({
             $6::jsonb,
             '{}'::jsonb
          )
+         ON CONFLICT (token) DO UPDATE SET
+            status = 'pending',
+            required_shots = $3::jsonb,
+            geofence = COALESCE($4::jsonb, authenticated_captures.geofence),
+            created_by = $5::text,
+            requested_items = $6::jsonb,
+            updated_at = NOW()
          RETURNING *`,
         [
             token,
@@ -385,7 +394,7 @@ async function createSession({
             itemsPayload ? JSON.stringify(itemsPayload) : null,
         ],
     );
-    return { session: mapCapture(rows[0]), reused: false };
+    return { session: mapCapture(rows[0]), reused: !isReusedToken ? false : true };
 }
 
 /**
