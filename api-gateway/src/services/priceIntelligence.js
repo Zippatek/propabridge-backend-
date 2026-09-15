@@ -56,15 +56,33 @@ function isPriceFindingCode(code) {
 
 function parsePriceNg(price) {
     if (price == null) return null;
-    let n;
-    if (typeof price === 'number') {
-        n = price;
-    } else {
-        const match = String(price).match(/(?:₦|NGN\s*)?(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)/i);
-        if (!match) return null;
-        n = Number(match[1].replace(/,/g, ''));
+    if (typeof price === 'number') return price > 0 ? price : null;
+    
+    const str = String(price);
+    
+    // 1. Look for explicit Naira
+    const ngnMatch = str.match(/(?:₦|NGN)\s*(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)/i);
+    if (ngnMatch) {
+        const n = Number(ngnMatch[1].replace(/,/g, ''));
+        if (Number.isFinite(n) && n > 0) return n;
     }
-    return Number.isFinite(n) && n > 0 ? n : null;
+    
+    // 2. Look for explicit USD
+    const usdMatch = str.match(/(?:\$|USD)\s*(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)/i);
+    if (usdMatch) {
+        // Multiply by an approximate exchange rate (e.g., 1500 NGN/USD) if no NGN is present
+        const n = Number(usdMatch[1].replace(/,/g, '')) * 1500;
+        if (Number.isFinite(n) && n > 0) return n;
+    }
+    
+    // 3. Fallback to the first number found
+    const match = str.match(/(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)/);
+    if (match) {
+        const n = Number(match[1].replace(/,/g, ''));
+        if (Number.isFinite(n) && n > 0) return n;
+    }
+    
+    return null;
 }
 
 function parseIntMaybe(v) {
