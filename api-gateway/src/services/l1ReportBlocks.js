@@ -31,7 +31,7 @@ const DOUBLE_SALE_LIMIT =
     'We cannot prove the plot was not sold twice. A lawyer must search the registry.';
 
 const NO_DOCS_ASK =
-    'Send C of O / deed / survey. We compare what is on the page, not a registry search.';
+    'No title documents were attached to this order.';
 
 const PERSONAL_ACCOUNT_RE =
     /\b(personal account|pay into my|send to my account|my opay|my palmpay|my moniepoint|pay me directly)\b/i;

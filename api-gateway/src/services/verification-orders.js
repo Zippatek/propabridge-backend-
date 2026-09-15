@@ -2188,7 +2188,7 @@ function assembleReport(row, ctx) {
             ? documentTable.text
             : `${documentTable.text} Title and ownership sit outside this check.`,
         recommendation:
-            'Instruct a Nigerian property lawyer to run a land-registry search and a court search in your own name before you transfer any money.',
+            'A lawyer is required to confirm title.',
     };
 
     // ── Extra sections. Each shows one line if it has nothing to add. ────────
@@ -2535,7 +2535,7 @@ function assembleReport(row, ctx) {
               label: 'L2 On-site recommended',
               reason:
                   verdict === 'High risk'
-                      ? 'What we can see from here does not line up with the advert. A person standing at the pin is the next honest step.'
+                      ? 'A person standing at the pin is required.'
                   : streetSatConflict
                     ? photoSource === 'listing' && photosJunk
                       ? 'Listing photos do not agree with the pin. A field visit would settle what actually stands there.'

@@ -394,7 +394,7 @@ function preferGalleryPhotos(images, baseUrl) {
     if (npc.length) return npc;
     const aceintel = list.filter((u) => /\/listing-uploads\/gallery\//i.test(u));
     if (aceintel.length) return aceintel;
-    const pp = list.filter((u) => /images\.privateproperty\.com\.ng\/large\//i.test(u));
+    const pp = list.filter((u) => /images\.(?:privateproperty\.com\.ng|propertypro\.ng)\/large\//i.test(u));
     if (pp.length) return pp;
     const jiji = list.filter((u) => /jijistatic\.net\/\d+_/.test(u) && !/_MjAwLTIwMC/i.test(u));
     if (jiji.length) {
