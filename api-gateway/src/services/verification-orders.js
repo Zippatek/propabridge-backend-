@@ -3362,7 +3362,7 @@ async function sendReport(row, { force = false } = {}) {
 }
 
 function verificationStartTemplateSid() {
-    return String(process.env.TWILIO_VERIFY_STARTED_TEMPLATE_SID || '').trim() || null;
+    return String(process.env.TWILIO_VERIFY_STARTED_TEMPLATE_SID || 'HX57a0500d6bd527e28af5ab41fa81bbbe').trim() || null;
 }
 
 async function alertVerificationOps(row, reason, detail) {

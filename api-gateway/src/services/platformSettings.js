@@ -249,6 +249,8 @@ const RADAR_COST_NOTE =
     'Off stops new Radar/Serper prospecting API calls. Paid L1 verification report search is unchanged. ' +
     'Serper/Radar credits may still bill unused until cancelled at the provider.';
 
+const EE_COST_NOTE = 'Off skips new satellite API calls and shows the last cached result when available. The satellite analysis subscription may still bill until cancelled separately.';
+
 module.exports = {
 KEY_TWILIO_MARKETING,
     KEY_TWILIO_PRICE_DROP,
