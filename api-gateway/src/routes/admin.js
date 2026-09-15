@@ -497,6 +497,7 @@ const ADMIN_LISTING_SELECT = `
     l.created_at,
     l.updated_at,
     a.name AS agency_name,
+    a.phone AS agency_phone,
     a.id   AS agency_id,
     (dup.slug IS NOT NULL) AS duplicate_slug`;
 
@@ -1907,6 +1908,28 @@ router.post('/verifications/:listingId/geo-checks', verifyAdminRole, async (req,
 
 // Resolve a single finding. Reviewer says either 'resolved' (the issue was
 // fixed) or 'waived' (we accept the risk; mandatory note).
+router.patch('/verifications/:id/price-opinion', verifyAdminRole, async (req, res) => {
+    try {
+        const { low, mid, high } = req.body;
+        // Find the most recent price opinion for this verification
+        const { rows: po } = await pool.query(
+            `SELECT id FROM listing_price_opinions WHERE verification_id = $1 ORDER BY created_at DESC LIMIT 1`,
+            [req.params.id]
+        );
+        if (po.length === 0) return res.status(404).json({ error: 'Price opinion not found' });
+        
+        await pool.query(
+            `UPDATE listing_price_opinions 
+             SET low_ngn = $1, mid_ngn = $2, high_ngn = $3 
+             WHERE id = $4`,
+            [low || null, mid || null, high || null, po[0].id]
+        );
+        res.json({ ok: true });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
 router.patch('/findings/:findingId/payload', verifyAdminRole, async (req, res) => {
     try {
         const { rows } = await pool.query(
