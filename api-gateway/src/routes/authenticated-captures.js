@@ -196,6 +196,8 @@ publicRouter.get('/:token', async (req, res) => {
         res.json({
             token: session.token,
             listingId: session.listingId,
+            listingTitle: session.listingTitle,
+            listingAddress: session.listingAddress,
             status: session.status,
             requiredShots: session.requiredShots,
             shots: session.shots.map((s) => ({

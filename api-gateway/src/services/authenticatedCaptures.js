@@ -127,6 +127,8 @@ function mapCapture(row) {
         id: row.id,
         token: row.token,
         listingId: String(row.listing_id),
+        listingTitle: row.listing_title || null,
+        listingAddress: row.listing_address || null,
         status: row.status,
         requiredShots: Array.isArray(requiredShots) ? requiredShots : [],
         shots: Array.isArray(shots) ? shots : [],
@@ -244,7 +246,10 @@ async function parseDataUrl(dataUrl) {
 
 async function getByToken(token) {
     const { rows } = await pool.query(
-        `SELECT * FROM authenticated_captures WHERE token = $1`,
+        `SELECT c.*, l.title as listing_title, l.address as listing_address 
+         FROM authenticated_captures c 
+         LEFT JOIN listings l ON c.listing_id = l.id 
+         WHERE c.token = $1`,
         [token],
     );
     return mapCapture(rows[0]);
