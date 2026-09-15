@@ -1075,6 +1075,7 @@ router.get('/verifications', verifyAdminRole, async (req, res) => {
                 COUNT(vf.id) FILTER (WHERE vf.state = 'open' AND vf.severity = 'flag')  AS open_flags,
                 (
                   SELECT json_build_object(
+                    'id', pf.id,
                     'code', pf.code,
                     'severity', pf.severity,
                     'message', pf.message,
@@ -1906,6 +1907,21 @@ router.post('/verifications/:listingId/geo-checks', verifyAdminRole, async (req,
 
 // Resolve a single finding. Reviewer says either 'resolved' (the issue was
 // fixed) or 'waived' (we accept the risk; mandatory note).
+router.patch('/findings/:findingId/payload', verifyAdminRole, async (req, res) => {
+    try {
+        const { rows } = await pool.query(
+            `UPDATE verification_findings 
+             SET payload = payload || $1::jsonb, updated_at = NOW() 
+             WHERE id::text = $2 RETURNING *`,
+            [JSON.stringify(req.body.payload), req.params.findingId]
+        );
+        if (rows.length === 0) return res.status(404).json({ error: 'Finding not found' });
+        res.json(rows[0]);
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
 router.patch('/findings/:findingId', verifyAdminRole, async (req, res) => {
     const body = req.body || {};
     // Accept `status` as a legacy alias — some clients sent {"status":"waived"}.
