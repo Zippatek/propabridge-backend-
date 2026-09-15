@@ -121,8 +121,19 @@ publicRouter.get('/mine', requireCustomerOrAdk, async (req, res) => {
 
 publicRouter.get('/public/:publicId', async (req, res) => {
     try {
-        const row = await svc.getByPublicId(req.params.publicId);
+        let row = await svc.getByPublicId(req.params.publicId);
         if (!row) return res.status(404).json({ error: 'Report not found' });
+        
+        // Auto-claim the anonymous report if a logged-in user views it
+        const viewerEmail = req.query.email;
+        if (viewerEmail && !row.contact_email && !row.contact_phone) {
+            const pool = require('../db/database');
+            await pool.query(
+                'UPDATE verification_orders SET contact_email = $1 WHERE id = $2 AND contact_email IS NULL',
+                [viewerEmail, row.id]
+            );
+            row.contact_email = viewerEmail;
+        }
         const includeReport = ['report_ready', 'delivered', 'needs_human', 'in_progress', 'paid'].includes(
             row.status
         );
