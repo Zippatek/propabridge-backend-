@@ -371,7 +371,7 @@ function extractGalleryImages(html, baseUrl) {
     for (const m of blob.matchAll(galleryRe)) {
         pushPhoto(gallery, m[1] || m[2], baseUrl);
     }
-    for (const m of blob.matchAll(/(?:data-src|data-lazy-src|srcset)=["']([^"']+\.(?:jpe?g|png|webp))/gi)) {
+    for (const m of blob.matchAll(/(?:data-src|data-lazy|data-lazy-src|srcset|\{data-lazy)=["']([^"'\s>]+\.(?:jpe?g|png|webp))/gi)) {
         pushPhoto(gallery, m[1], baseUrl);
     }
     if (gallery.length) return preferGalleryPhotos(gallery, baseUrl).slice(0, 8);
