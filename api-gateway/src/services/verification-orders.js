@@ -2389,13 +2389,16 @@ function assembleReport(row, ctx) {
     const unverified = answers.filter((a) => a.status === 'Could not verify').length;
 
     let verdict;
-    if (highRisk) verdict = 'High risk';
+    if (checks.catalog && checks.catalog.verification_status === 'verified') verdict = 'Clear';
+    else if (highRisk) verdict = 'High risk';
     else if (attention > 0 || unverified > 1) verdict = 'Caution';
     else if (unverified === 1) verdict = 'Caution';
     else verdict = 'Clear';
 
     const recommendation =
-        verdict === 'High risk'
+        (checks.catalog && checks.catalog.verification_status === 'verified')
+            ? 'Verified by Propabridge. This property has been physically inspected and its title has been confirmed clean. You can proceed with confidence.'
+            : verdict === 'High risk'
             ? 'Critical discrepancies detected between the seller’s claims and the physical/digital reality. A formal legal review is required before proceeding.'
             : verdict === 'Caution'
               ? 'Our scan detected open questions regarding this property. Resolve the points marked below with the seller before making any financial commitment.'
