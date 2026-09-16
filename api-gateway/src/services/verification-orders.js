@@ -215,8 +215,63 @@ function normalizeCompetingClaim(claim) {
     return { ...claim, status };
 }
 
+/**
+ * Reports stored before comparables were split by transaction type can hold a
+ * band built from sale adverts measured against a yearly rent, and the
+ * "95% below the middle of the band" scam sentence that follows from it. Those
+ * rows are not regenerated, so the misleading sentence is removed on read and
+ * the band is marked unverified. A verdict that rests on nothing but that
+ * sentence is stepped down to Caution — genuine findings are left alone.
+ */
+function repairLegacyPriceComps(json) {
+    const sections = Array.isArray(json.sections) ? json.sections : null;
+    if (!sections) return json;
+    const idx = sections.findIndex((s) => s && s.key === 'price');
+    if (idx < 0) return json;
+    const price = sections[idx];
+    const viz = price.viz && typeof price.viz === 'object' ? price.viz : {};
+    // Reports written after the fix carry an explicit type_match flag.
+    if (typeof viz.type_match === 'boolean') return json;
+    if (!/below the middle of the band/.test(price.text || '')) return json;
+
+    const cleaned = String(price.text)
+        .replace(
+            /That puts the asking price roughly \d+% below the middle of the band\.\s*A price this far under the market is a common feature of advance-fee and impersonation scams\.\s*Confirm ownership before you send anything\.\s*/,
+            ''
+        )
+        .replace(
+            /Comparable[\s\S]*?properties sit at [^.]*?\.\s*/,
+            'The comparables behind this report were gathered before we separated rental adverts from sale adverts, so they may not be like-for-like. We have withdrawn the price band rather than show a comparison we cannot stand behind, and we are not treating the price as a finding either way. '
+        );
+
+    // Blank the band out of the chart payload too — the Place grid was
+    // rendering a sale band against a yearly rent.
+    const repaired = {
+        ...price,
+        status: 'Could not verify',
+        verdict: null,
+        text: cleaned,
+        viz: { ...viz, low: null, high: null, mid: null, band: null, comps: [], sample_n: 0, type_match: false },
+    };
+    const nextSections = sections.slice();
+    nextSections[idx] = repaired;
+
+    const otherAttention = nextSections.some((s) => s && s.key !== 'price' && s.status === 'Evidence found');
+    const answerAttention = (json.answers || []).some((a) => a && a.status === 'Evidence found');
+    let verdict = json.verdict;
+    let recommendation = json.recommendation;
+    if (verdict === 'High risk' && !otherAttention && !answerAttention) {
+        verdict = 'Caution';
+        recommendation =
+            'The only item that pushed this report to high risk was a price comparison we can no longer stand behind: it measured this advert against comparables of a different transaction type. Open questions remain — resolve them with the seller, and have a lawyer confirm title before paying.';
+    }
+
+    return { ...json, sections: nextSections, verdict, recommendation };
+}
+
 function customerReport(row) {
-    const json = row.report_json && typeof row.report_json === 'object' ? row.report_json : {};
+    const rawJson = row.report_json && typeof row.report_json === 'object' ? row.report_json : {};
+    const json = repairLegacyPriceComps(rawJson);
     const pay = json.payment && typeof json.payment === 'object' ? json.payment : paymentBlock(row);
     const report = {
         job_id: row.public_id,
