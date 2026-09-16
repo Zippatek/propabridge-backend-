@@ -660,27 +660,55 @@ async function ensurePaymentInfra() {
  * allow the GCS bucket host, the canonical CDN host, and Unsplash. Additive +
  * idempotent — safe on every boot. NOT VALID so legacy rows are never rejected.
  */
+/**
+ * The allowlist above predates the move to CloudFront. It was written for the
+ * GCS era and never learned about the active CDN, so every insert of a
+ * CloudFront URL failed with a check-constraint violation — which is why
+ * capture photos never reached the gallery on any listing: the capture sync
+ * only warns when its insert throws. The constraint is rebuilt on every boot
+ * from the hosts the app is actually configured to serve.
+ */
+function mediaUrlPrefixes() {
+    const prefixes = [
+        'https://storage.googleapis.com/',
+        'https://cdn.propabridge.com/',
+        'https://images.unsplash.com/',
+    ];
+    const add = (value) => {
+        const raw = String(value || '').trim();
+        if (!raw) return;
+        const host = raw.replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
+        // Hostnames only — anything else would be going straight into DDL.
+        if (!/^[a-z0-9.-]+$/i.test(host)) return;
+        const prefix = `https://${host}/`;
+        if (!prefixes.includes(prefix)) prefixes.push(prefix);
+    };
+    add(process.env.CDN_DOMAIN);
+    add(process.env.S3_PUBLIC_BASE);
+    add(process.env.MEDIA_PUBLIC_BASE);
+    if (process.env.S3_BUCKET && process.env.AWS_REGION) {
+        add(`${process.env.S3_BUCKET}.s3.${process.env.AWS_REGION}.amazonaws.com`);
+    }
+    return prefixes;
+}
+
 async function ensurePropertyMediaUrlConstraint() {
     const client = await pool.connect();
     try {
         await client.query(
             `ALTER TABLE IF EXISTS property_media DROP CONSTRAINT IF EXISTS cdn_url_only;`
         ).catch(() => {});
+        const check = mediaUrlPrefixes()
+            .map((p) => `url LIKE '${p}%'`)
+            .join(' OR ');
         await client.query(`
             DO $$
             BEGIN
-                IF to_regclass('public.property_media') IS NOT NULL
-                   AND NOT EXISTS (
-                       SELECT 1 FROM pg_constraint
-                       WHERE conname = 'property_media_public_url'
-                         AND conrelid = 'public.property_media'::regclass
-                   ) THEN
+                IF to_regclass('public.property_media') IS NOT NULL THEN
+                    ALTER TABLE property_media
+                        DROP CONSTRAINT IF EXISTS property_media_public_url;
                     ALTER TABLE property_media ADD CONSTRAINT property_media_public_url
-                        CHECK (
-                            url LIKE 'https://storage.googleapis.com/%'
-                            OR url LIKE 'https://cdn.propabridge.com/%'
-                            OR url LIKE 'https://images.unsplash.com/%'
-                        ) NOT VALID;
+                        CHECK (${check}) NOT VALID;
                 END IF;
             END $$;
         `).catch((e) => console.error('[Startup] property_media url constraint add skipped (non-fatal):', e.message));
