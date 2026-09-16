@@ -117,16 +117,19 @@ async function resolvePropertyMedia(properties) {
 
     const map = {};
     const badgeMap = {};
+    const captureUrlsMap = {};
     rows.forEach(r => {
         const key = mediaMapKey(r.property_id);
         if (!key) return;
         if (!map[key]) map[key] = [];
+        if (!captureUrlsMap[key]) captureUrlsMap[key] = [];
         // Strict runtime filtering to guarantee the contract
         if (typeof r.url === 'string' && r.url.startsWith('https://')) {
             map[key].push(r.url);
-        }
-        if (r.source === 'capture' && r.public_ok === true) {
-            badgeMap[key] = true;
+            if (r.source === 'capture') {
+                captureUrlsMap[key].push(r.url);
+                if (r.public_ok === true) badgeMap[key] = true;
+            }
         }
     });
 
@@ -135,14 +138,25 @@ async function resolvePropertyMedia(properties) {
         if (urls.length === 0 && Array.isArray(p.images)) {
             urls = filterCspSafeUrls(p.images);
         }
-        p.images = urls;
-        applyGalleryAndCover(p);
-        p.images = filterCspSafeUrls(p.images);
+        
         p.cover_image_url = toCspSafePublicUrl(p.cover_image_url) || null;
         const key = mediaMapKey(p.id);
-        if (badgeMap[key]) {
+        const captureUrls = filterCspSafeUrls(captureUrlsMap[key] || []);
+
+        if (captureUrls.length > 0) {
+            // "I want all live photos shooted to show exactly on the poperty page after the cover photo"
+            const cover = p.cover_image_url || urls[0];
+            const others = captureUrls.filter(u => u !== cover);
+            const remainingNonCaptures = urls.filter(u => u !== cover && !captureUrls.includes(u));
+            p.images = cover ? [cover, ...others, ...remainingNonCaptures] : [...others, ...remainingNonCaptures];
             p.capture_verified_photos = true;
             p.capture_photo_badge = 'Photos taken at the property during Propabridge verification';
+            p.capture_photo_urls = captureUrls;
+        } else {
+            p.images = urls;
+            applyGalleryAndCover(p);
+            p.images = filterCspSafeUrls(p.images);
+            p.capture_photo_urls = [];
         }
     }
 

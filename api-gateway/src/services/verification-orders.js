@@ -138,7 +138,7 @@ function customerSafeOrder(row, { includeReport = false } = {}) {
         city: row.city,
         payment_status: row.payment_status,
         authorization_url: row.authorization_url || null,
-        report_url: row.report_url || reportPageUrl(row.public_id),
+        report_url: row.report_url || reportPageUrl(row.public_id, row.estate_name || row.location_text),
         created_at: row.created_at,
         updated_at: row.updated_at,
         delivered_at: row.delivered_at,
@@ -156,8 +156,13 @@ function customerSafeOrder(row, { includeReport = false } = {}) {
     return out;
 }
 
-function reportPageUrl(publicId) {
-    return `${DASHBOARD_PUBLIC.replace(/\/$/, '')}/verify/report/${publicId}`;
+function reportPageUrl(publicId, title = null) {
+    if (!title) {
+        return `${DASHBOARD_PUBLIC.replace(/\/$/, '')}/verify/report/${publicId}`;
+    }
+    const { slugify } = require('../utils/normalizeVerificationEnums');
+    const slug = slugify(title);
+    return `${DASHBOARD_PUBLIC.replace(/\/$/, '')}/verify/report/${slug ? slug + '-' : ''}${publicId}`;
 }
 
 const L1_FOOTER =
@@ -524,7 +529,7 @@ function buildReportText(row, report) {
         l2,
         '',
         'Full report:',
-        reportPageUrl(row.public_id),
+        reportPageUrl(row.public_id, row.estate_name || row.location_text),
         '',
         `GTBank *${pay.account_number}* · ₦50,000 Nigeria / US$75 diaspora · narration ${pay.narration}`,
         L1_FOOTER,
@@ -1755,6 +1760,8 @@ async function runChecks(row) {
         publicCompsEnv,
         agencyEnv,
         samePhotosEnv,
+        lensEnv,
+        placesSearchEnv,
     ] = await Promise.all([
         runCheck('street_view', () => {
             if (!havePin) return { status: 'not_run', note: 'no map pin', images: [] };
@@ -1854,6 +1861,17 @@ async function runChecks(row) {
         }),
         runCheck('agency', () => agencyCrossCheck(row), { timeoutMs: 8000 }),
         runCheck('same_photos', () => samePhotoListings(photoUrls, listing), { timeoutMs: 10000 }),
+        runCheck('lens_search', () => {
+            if (!photoUrls || !photoUrls[0]) return { status: 'not_run', note: 'no photo available' };
+            const { lensSearch } = require('./webSearch');
+            return lensSearch(photoUrls[0], { budget: searchBudget });
+        }, { timeoutMs: 15000 }),
+        runCheck('places_search', () => {
+            const query = [row.estate_name || listing?.area, cityForSearch].filter(Boolean).join(', ');
+            if (!query) return { status: 'not_run', note: 'no search query' };
+            const { placesSearch } = require('./webSearch');
+            return placesSearch(query, { budget: searchBudget });
+        }, { timeoutMs: 15000 }),
     ]);
 
     const street = record('street_view', streetEnv) || { status: 'not_run', images: [] };
@@ -1895,6 +1913,10 @@ async function runChecks(row) {
     checks.agency = agency;
     const samePhotos = record('same_photos', samePhotosEnv) || { status: 'not_run', count: 0, matches: [] };
     checks.same_photos = samePhotos;
+    const lensSearch = record('lens_search', lensEnv) || { status: 'not_run' };
+    checks.lens_search = lensSearch;
+    const placesSearch = record('places_search', placesSearchEnv) || { status: 'not_run' };
+    checks.places_search = placesSearch;
     checks.search_budget = { max: searchBudget.max, used: searchBudget.used, queries: searchBudget.queries };
 
     if (row.lat !== lat || row.lng !== lng) {
@@ -3153,7 +3175,7 @@ async function persistReport(row, { checks, report, needsHuman }) {
             JSON.stringify(checks),
             JSON.stringify(report),
             reportText,
-            reportPageUrl(row.public_id),
+            reportPageUrl(row.public_id, row.estate_name || row.location_text),
         ]
     );
     const saved = rows[0];
@@ -3344,7 +3366,7 @@ async function sendReport(row, { force = false } = {}) {
                     // Reports may complete after the 24-hour service window. This
                     // must be an approved UTILITY template in production.
                     templateContentSid: process.env.TWILIO_VERIFY_REPORT_TEMPLATE_SID || null,
-                    templateVariables: { 1: current.public_id, 2: reportPageUrl(current.public_id) },
+                    templateVariables: { 1: current.public_id, 2: reportPageUrl(current.public_id, current.estate_name || current.location_text) },
                 });
                 sent = Boolean(result && result.ok);
                 messageSid = result && result.sid;
@@ -3381,7 +3403,7 @@ function verificationStartTemplateSid() {
 
 async function alertVerificationOps(row, reason, detail) {
     const publicId = row && row.public_id ? row.public_id : 'unknown';
-    const reportUrl = reportPageUrl(publicId);
+    const reportUrl = reportPageUrl(publicId, row && (row.estate_name || row.location_text));
     const message = [
         '🚨 *Verification attention needed*',
         `Job: *${publicId}*`,
@@ -3437,7 +3459,7 @@ async function sendStartAcknowledgement(row, { force = false } = {}) {
             sid = await sendWhatsAppTemplate(row.contact_phone, contentSid, {
                 1: row.public_id,
                 2: String(row.location_text || row.estate_name || 'your property').slice(0, 180),
-                3: reportPageUrl(row.public_id),
+                3: reportPageUrl(row.public_id, row.estate_name || row.location_text),
             });
             const delivery = await waitForWhatsAppDelivery(sid);
             status = delivery && delivery.status ? delivery.status : 'queued';

@@ -931,7 +931,7 @@ async function syncCaptureEvidenceToProperty(session) {
                 `INSERT INTO property_media
                     (property_id, url, position, source, capture_id, content_hash,
                      perceptual_hash, public_ok)
-                 VALUES ($1, $2, $3, 'capture', $4::uuid, $5, $6, FALSE)`,
+                 VALUES ($1, $2, $3, 'capture', $4::uuid, $5, $6, TRUE)`,
                 [
                     listingId,
                     url,
