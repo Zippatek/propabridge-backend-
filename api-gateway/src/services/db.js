@@ -601,9 +601,13 @@ function mapPropertyRow(row, media = null) {
         || process.env.NEXTAUTH_URL
         || 'https://app.propabridge.com',
     ).replace(/\/+$/, '');
-    const certificateUrl = certificateId
-        ? `${dashboardBase}/verify/certificate/${encodeURIComponent(String(certificateId))}`
-        : null;
+    let certificateUrl = null;
+    if (row.vo_public_id) {
+        const { reportPageUrl } = require('./verification-orders');
+        certificateUrl = reportPageUrl(row.vo_public_id, row.title || '');
+    } else if (certificateId) {
+        certificateUrl = `${dashboardBase}/verify/certificate/${encodeURIComponent(String(certificateId))}`;
+    }
 
     // Spread the raw row first so every DB column (year_built, title_issued_date,
     // construction_status, address, neighborhood, polygon_geojson, …) is returned.
@@ -763,7 +767,8 @@ async function getProperties(filters = {}) {
             vos.certificate_id,
             vos.vos_tier,
             vos.vos_badge,
-            vos.vos_trust_score
+            vos.vos_trust_score,
+            vo.public_id AS vo_public_id
         FROM properties
         LEFT JOIN listing_verifications lv ON lv.listing_id = properties.property_id
         LEFT JOIN LATERAL (
@@ -777,6 +782,16 @@ async function getProperties(filters = {}) {
             ORDER BY c.issued_at DESC NULLS LAST
             LIMIT 1
         ) vos ON true
+        LEFT JOIN LATERAL (
+            SELECT o.public_id
+            FROM verification_orders o
+            WHERE (o.listing_url ILIKE '%' || properties.slug || '%' 
+               OR o.listing_url ILIKE '%' || properties.property_id || '%'
+               OR o.listing_url ILIKE '%' || properties.id::text || '%')
+              AND o.status = 'delivered'
+            ORDER BY o.delivered_at DESC NULLS LAST
+            LIMIT 1
+        ) vo ON true
         ${whereClause}
         ORDER BY properties.featured DESC, COALESCE(properties.sort_order, 0) DESC, properties.updated_at DESC
         LIMIT ${limitPlaceholder}
@@ -796,7 +811,8 @@ async function getProperty(propertyId) {
             vos.certificate_id,
             vos.vos_tier,
             vos.vos_badge,
-            vos.vos_trust_score
+            vos.vos_trust_score,
+            vo.public_id AS vo_public_id
         FROM properties p
         LEFT JOIN listing_verifications lv ON lv.listing_id = p.property_id
         LEFT JOIN LATERAL (
@@ -810,6 +826,16 @@ async function getProperty(propertyId) {
             ORDER BY c.issued_at DESC NULLS LAST
             LIMIT 1
         ) vos ON true
+        LEFT JOIN LATERAL (
+            SELECT o.public_id
+            FROM verification_orders o
+            WHERE (o.listing_url ILIKE '%' || p.slug || '%' 
+               OR o.listing_url ILIKE '%' || p.property_id || '%'
+               OR o.listing_url ILIKE '%' || p.id::text || '%')
+              AND o.status = 'delivered'
+            ORDER BY o.delivered_at DESC NULLS LAST
+            LIMIT 1
+        ) vo ON true
         WHERE p.details->>'external_property_id' = $1 OR p.id::text = $1 OR p.slug = $1 OR p.property_id = $1`,
         [propertyId]
     );
