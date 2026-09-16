@@ -2060,10 +2060,10 @@ function assembleReport(row, ctx) {
     } else {
         q2.status = 'Could not verify';
         q2.finding = photoLine;
-        q2.recommendation = 'Upload photos on this report, or send them on WhatsApp, so we can compare them against the site.';
+        q2.recommendation = 'Please upload property photos for analysis.';
     }
     if (street.status === 'ok' && street.images.length) {
-        q2.finding += ' Street-level imagery is attached below so you can compare it yourself.';
+        q2.finding += ' Street-level imagery attached below.';
     }
 
     // ── Q3 · Is development consistent with the claim? ───────────────────────
@@ -2080,7 +2080,7 @@ function assembleReport(row, ctx) {
         if (builtPresent === true && osmBuildings === 0) {
             q3.status = 'Evidence found';
             q3.finding =
-                'Satellite imagery shows a built structure at this pin. Independent mapping data records no building outlines within 90m, so treat the pin as approximate.';
+                'Satellite imagery shows a built structure here, but mapping data records no outlines within 90m. Treat pin as approximate.';
             q3.recommendation = 'A person at the pin would confirm which building, if any, is the advertised one.';
         } else if (builtPresent === true) {
             q3.status = 'Verified';
@@ -2113,8 +2113,8 @@ function assembleReport(row, ctx) {
     }
     if (locationOk && osmBuildings != null && !(builtPresent === true && osmBuildings === 0)) {
         q3.finding += osmBuildings > 0
-            ? ` Independent mapping data records ${osmBuildings} building outline${osmBuildings === 1 ? '' : 's'} within 90m.`
-            : ' Independent mapping data records no building outlines within 90m of the pin.';
+            ? ` Mapping data records ${osmBuildings} building outline${osmBuildings === 1 ? '' : 's'} within 90m.`
+            : ' Mapping data records no building outlines within 90m.';
     }
 
     // ── Q4 · Access and surroundings ────────────────────────────────────────
@@ -2401,7 +2401,7 @@ function assembleReport(row, ctx) {
             : verdict === 'High risk'
             ? 'Critical discrepancies detected between the seller’s claims and the physical/digital reality. A formal legal review is required before proceeding.'
             : verdict === 'Caution'
-              ? 'Our scan detected open questions regarding this property. Resolve the points marked below with the seller before making any financial commitment.'
+              ? 'Open questions detected. Resolve with the seller or request an L2 On-site inspection before paying.'
               : 'Physical and digital records align with the advert. Proceed with standard legal title verification before closing.';
 
     // Executive summary: the two or three lines a buyer forwards to family.
