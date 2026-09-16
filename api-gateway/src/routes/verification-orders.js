@@ -127,7 +127,7 @@ publicRouter.get('/public/:publicId', async (req, res) => {
         // Auto-claim the anonymous report if a logged-in user views it
         const viewerEmail = req.query.email;
         if (viewerEmail && !row.contact_email && !row.contact_phone) {
-            const pool = require('../config/database');
+            const { pool } = require('../config/database');
             await pool.query(
                 'UPDATE verification_orders SET contact_email = $1 WHERE id = $2 AND contact_email IS NULL',
                 [viewerEmail, row.id]
