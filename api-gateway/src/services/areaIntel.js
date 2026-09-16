@@ -239,43 +239,91 @@ async function duplicateListingSearch({ listing, area, city, budget, sourceHost 
  * Live public asking prices for the same kind of property in the same area.
  * Only used to widen a thin internal comparable set — labelled as asking prices.
  */
+const RENT_WORDING = /\bfor rent\b|\brent(al|ing)?\b|\bto let\b|\bletting\b|\bper\s*(annum|year|month)\b|\/\s*(year|yr|annum|month|mo)\b|\bp\.?a\.?\b|\bannually\b|\byearly\b|\bmonthly\b/i;
+const SALE_WORDING = /\bfor sale\b|\boutright\b|\bsale price\b|\bbuy\b|\bselling\b/i;
+
+/** 'rent' | 'sale' | null, read off a search result's own wording. */
+function resultKind(blob) {
+    const rent = RENT_WORDING.test(blob);
+    const sale = SALE_WORDING.test(blob);
+    if (rent && !sale) return 'rent';
+    if (sale && !rent) return 'sale';
+    return null;
+}
+
+/**
+ * Live public asking prices for the same kind of property in the same area.
+ * Only used to widen a thin internal comparable set — labelled as asking prices.
+ *
+ * A rent figure and a sale figure are different units. Mixing them once produced
+ * a "95% below the market" scam warning on a ₦15m/year rental, so every sample
+ * must state its own transaction type and match the subject listing. When the
+ * subject's own type is unknown we refuse to build a band rather than assume
+ * sale.
+ */
 async function publicCompsSearch({ listing, area, city, budget }) {
     if (!searchConfigured()) return { status: 'not_run', note: 'search not configured' };
     const place = placeQuery(area, city);
     const beds = listing && listing.bedrooms;
     const type = (listing && listing.property_type) || 'house';
-    const intent =
+    const wanted =
         listing && listing.listing_type === 'sale'
-            ? 'for sale'
+            ? 'sale'
             : listing && listing.listing_type === 'rent'
-              ? 'for rent'
-              : 'for sale';
+              ? 'rent'
+              : null;
     if (!place) return { status: 'not_run', note: 'no area supplied' };
+    if (!wanted) {
+        return {
+            status: 'not_run',
+            intent: null,
+            type_match: false,
+            note: 'advert does not state whether it is a sale or a rental, so no price band was built',
+        };
+    }
 
-    const q = `${beds ? `${beds} bedroom ` : ''}${type} ${intent} ${place} price propertypro OR nigeriapropertycentre`;
+    const intent = wanted === 'rent' ? 'for rent' : 'for sale';
+    const period = wanted === 'rent' ? (listing.price_period === 'month' ? 'per month' : 'per annum') : '';
+    const q = `${beds ? `${beds} bedroom ` : ''}${type} ${intent} ${period} ${place} price propertypro OR nigeriapropertycentre`
+        .replace(/\s+/g, ' ')
+        .trim();
     const res = await search(q, { budget, num: 8 });
 
     const prices = [];
+    let discardedWrongType = 0;
     for (const r of res.results || []) {
         const blob = `${r.title} ${r.snippet}`;
+        const kind = resultKind(blob);
+        // Unknown-type results are dropped too: an untyped naira figure is what
+        // caused the rent-vs-sale mix-up in the first place.
+        if (kind !== wanted) {
+            discardedWrongType += 1;
+            continue;
+        }
         const m = blob.match(/(?:₦|N|NGN)\s?([\d,]{5,})/i);
         if (!m) continue;
         const n = Number(m[1].replace(/,/g, ''));
         if (Number.isFinite(n) && n >= 100000) {
-            prices.push({ price_ngn: n, ...citation(r) });
+            prices.push({ price_ngn: n, transaction_type: kind, ...citation(r) });
         }
     }
     prices.sort((a, b) => a.price_ngn - b.price_ngn);
 
     return {
         status: 'complete',
+        intent: wanted,
+        type_match: prices.length > 0,
         count: prices.length,
+        discarded_wrong_type: discardedWrongType,
         median_ngn: prices.length ? prices[Math.floor(prices.length / 2)].price_ngn : null,
         low_ngn: prices.length ? prices[0].price_ngn : null,
         high_ngn: prices.length ? prices[prices.length - 1].price_ngn : null,
         samples: prices.slice(0, 5),
         searched: [res.query],
-        note: 'Public asking prices, not sold prices.',
+        note:
+            wanted === 'rent'
+                ? 'Public rental asking prices, not sold prices. Rent only — sale adverts were discarded.'
+                : 'Public sale asking prices, not sold prices. Sale only — rental adverts were discarded.',
     };
 }
 

@@ -1192,6 +1192,41 @@ async function getCertificateForListing(listingId) {
     return mapCert(rows[0]);
 }
 
+/**
+ * The listing a certificate belongs to, for the header of the public page.
+ * Returns null rather than throwing when the listing has since been removed.
+ */
+async function certificateProperty(listingId) {
+    const id = String(listingId || '').trim();
+    if (!id) return null;
+    try {
+        const { rows } = await pool.query(
+            `SELECT property_id, title, slug, location, neighbourhood, city,
+                    bedrooms, bathrooms, price_label, listing_type
+               FROM properties
+              WHERE ($1 ~ '^[0-9]+$' AND id::text = $1)
+                 OR ($1 !~ '^[0-9]+$' AND property_id = $1)
+              LIMIT 1`,
+            [id],
+        );
+        const r = rows[0];
+        if (!r) return null;
+        return {
+            property_id: r.property_id || null,
+            title: r.title || null,
+            location: r.location || r.neighbourhood || r.city || null,
+            bedrooms: r.bedrooms != null ? Number(r.bedrooms) || null : null,
+            bathrooms: r.bathrooms != null ? Number(r.bathrooms) || null : null,
+            price_label: r.price_label || null,
+            listing_type: r.listing_type || null,
+            url: r.slug ? `https://propabridge.com/properties-details/${r.slug}` : null,
+        };
+    } catch (e) {
+        console.warn('[captures] certificate property lookup skipped:', e.message);
+        return null;
+    }
+}
+
 function publicCaptureUrl(token, baseUrl) {
     const base = resolvePublicBase(baseUrl);
     if (!base) return `/verify/capture/${token}`;
@@ -1556,6 +1591,7 @@ module.exports = {
     upsertCertificate,
     getCertificate,
     getCertificateForListing,
+    certificateProperty,
     publicCaptureUrl,
     buildCaptureInviteMessage,
     notifySellerWhatsApp,

@@ -437,6 +437,16 @@ server.listen(PORT, async () => {
       console.error('[Startup] media provenance safeguard failed (non-fatal):', e.message)
     );
 
+    // Capture evidence → public gallery. Idempotent; runs after the provenance
+    // columns exist so `source` is always writable.
+    try {
+      const { backfillCaptureMedia } = require('./db/backfill-capture-media');
+      const capMedia = await backfillCaptureMedia();
+      console.log('[CaptureMedia] backfill:', JSON.stringify(capMedia));
+    } catch (e) {
+      console.error('[Startup] capture media backfill failed (non-fatal):', e.message);
+    }
+
     const coverageAfter = await verificationCoverageSnapshot();
     console.log('[Coverage] verification coverage AFTER pin backfill:', JSON.stringify(coverageAfter));
 

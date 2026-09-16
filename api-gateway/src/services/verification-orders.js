@@ -1070,26 +1070,112 @@ async function applyPaidByReference(reference, webhookData) {
     return paid;
 }
 
+/**
+ * Read a Propabridge listing out of our own catalogue instead of guessing at it
+ * from a scrape. Accepts the public detail URL (slug), a PB-…-style property_id,
+ * or the bare numeric id. Everything the report needs to reason about price
+ * comes from here, including whether the figure is rent or a sale price.
+ */
 async function lookupCatalogListing(listingUrl) {
     if (!listingUrl) return null;
-    const m = String(listingUrl).match(/properties-details\/([a-z0-9-]+)/i);
-    const slug = m ? m[1] : null;
-    if (!slug) return null;
+    const raw = String(listingUrl).trim();
+    const slugMatch = raw.match(/properties-details\/([a-z0-9-]+)/i);
+    const idMatch = raw.match(/\b(PB-[A-Z]{2,4}-\d+)\b/i);
+    const slug = slugMatch ? slugMatch[1] : null;
+    const propertyId = idMatch ? idMatch[1].toUpperCase() : null;
+    const numericId = /^\d+$/.test(raw) ? raw : null;
+    if (!slug && !propertyId && !numericId) return null;
     try {
         const { rows } = await pool.query(
-            `SELECT p.property_id, p.title, p.location, p.city, p.neighbourhood, p.latitude, p.longitude,
-                    p.verification_status, p.listing_type, p.price, lv.construction_status, lv.physical_construction_status
+            `SELECT p.id, p.property_id, p.slug, p.title, p.location, p.city, p.neighbourhood,
+                    p.latitude, p.longitude, p.verification_status, p.verified, p.listing_type,
+                    p.transaction_type, p.price, p.price_label, p.pricing_unit, p.currency,
+                    p.bedrooms, p.bathrooms, p.size_sqm, p.property_type, p.finishing, p.amenities,
+                    p.agency_id, p.title_type, p.title_file_no,
+                    lv.construction_status, lv.physical_construction_status
              FROM properties p
              LEFT JOIN listing_verifications lv ON lv.listing_id::text = p.property_id::text
-             WHERE p.slug = $1
+             WHERE ($1::text IS NOT NULL AND p.slug = $1)
+                OR ($2::text IS NOT NULL AND p.property_id = $2)
+                OR ($3::text IS NOT NULL AND p.id::text = $3)
              LIMIT 1`,
-            [slug]
+            [slug, propertyId, numericId]
         );
-        return rows[0] || null;
+        const row = rows[0];
+        if (!row) return null;
+        row.transaction_kind = transactionKind(row);
+        row.price_period = pricePeriod(row);
+
+        // Evidence an outside advert cannot carry: our own capture certificate,
+        // confirmed capture photos, and any earlier verification order.
+        const [certRes, mediaRes, voRes] = await Promise.all([
+            pool
+                .query(
+                    `SELECT id, tier, badge, trust_score, coverage, issued_at
+                       FROM verification_os_certificates
+                      WHERE listing_id = $1 OR listing_id = $2
+                      ORDER BY issued_at DESC LIMIT 1`,
+                    [String(row.id), String(row.property_id || '')]
+                )
+                .catch(() => ({ rows: [] })),
+            pool
+                .query(
+                    `SELECT COUNT(*)::int AS n FROM property_media
+                      WHERE property_id = $1 AND source = 'capture' AND COALESCE(public_ok, TRUE) = TRUE`,
+                    [row.id]
+                )
+                .catch(() => ({ rows: [{ n: 0 }] })),
+            pool
+                .query(
+                    `SELECT public_id, report_json->>'verdict' AS verdict, updated_at
+                       FROM verification_orders
+                      WHERE listing_url ILIKE '%' || $1 || '%'
+                        AND status IN ('report_ready','delivered')
+                      ORDER BY updated_at DESC LIMIT 1`,
+                    [row.slug || '\u0000']
+                )
+                .catch(() => ({ rows: [] })),
+        ]);
+        row.certificate = certRes.rows[0] || null;
+        row.capture_photo_count = Number(mediaRes.rows[0]?.n || 0);
+        row.prior_order = voRes.rows[0] || null;
+        return row;
     } catch (e) {
         console.warn('[verification-orders] catalog lookup skipped:', e.message);
         return null;
     }
+}
+
+/**
+ * 'rent' | 'sale' | null. `listing_type` is authoritative for our own stock;
+ * scraped adverts only ever give us the wording, so fall back to that.
+ */
+function transactionKind(src) {
+    if (!src) return null;
+    const explicit = String(src.listing_type || '').toLowerCase();
+    if (explicit === 'rent' || explicit === 'lease' || explicit === 'rental') return 'rent';
+    if (explicit === 'sale' || explicit === 'sell') return 'sale';
+    const blob = [src.transaction_type, src.price_label, src.priceLabel, src.title, src.price_text]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+    if (!blob) return null;
+    if (/\bfor rent\b|\brent(al)?\b|\bto let\b|\bper\s*(year|annum|month)\b|\/\s*(year|yr|annum|month|mo)\b|\bp\.?a\.?\b/.test(blob)) {
+        return 'rent';
+    }
+    if (/\bfor sale\b|\boutright\b|\bsale price\b/.test(blob)) return 'sale';
+    return null;
+}
+
+/** 'year' | 'month' | null — only meaningful for rent. */
+function pricePeriod(src) {
+    const blob = [src && src.price_label, src && src.priceLabel, src && src.price_text, src && src.transaction_type]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+    if (/\/\s*(month|mo)\b|\bper\s*month\b|\bmonthly\b/.test(blob)) return 'month';
+    if (/\/\s*(year|yr|annum)\b|\bper\s*(year|annum)\b|\byearly\b|\bannually\b|\bp\.?a\.?\b/.test(blob)) return 'year';
+    return null;
 }
 
 function mapsKey() {
@@ -1621,12 +1707,35 @@ async function runChecks(row) {
     let listing = record('listing', listingEnv);
     checks.catalog = record('catalog', catalogEnv);
     
+    // Our own catalogue outranks a scrape of our own page: we hold the real
+    // transaction type, the period behind the price, and the specs.
     if (checks.catalog) {
+        const cat = checks.catalog;
         listing = listing || {};
-        if (checks.catalog.listing_type) listing.listing_type = checks.catalog.listing_type.toLowerCase();
-        if (checks.catalog.price && !listing.price_ngn) listing.price_ngn = Number(checks.catalog.price);
-        if (checks.catalog.title && !listing.title) listing.title = checks.catalog.title;
-        if (checks.catalog.neighbourhood && !listing.area) listing.area = checks.catalog.neighbourhood;
+        listing.source = 'propabridge_catalog';
+        listing.propabridge_listing = true;
+        if (cat.transaction_kind) listing.listing_type = cat.transaction_kind;
+        if (cat.price_period) listing.price_period = cat.price_period;
+        if (plausibleNaira(cat.price)) listing.price_ngn = Number(cat.price);
+        if (cat.price_label) listing.price_text = cat.price_label;
+        if (cat.title) listing.title = cat.title;
+        if (cat.neighbourhood) listing.area = cat.neighbourhood;
+        if (cat.city && !listing.city) listing.city = cat.city;
+        if (cat.bedrooms != null && !listing.bedrooms) listing.bedrooms = Number(cat.bedrooms) || null;
+        if (cat.bathrooms != null && !listing.bathrooms) listing.bathrooms = Number(cat.bathrooms) || null;
+        if (cat.property_type && !listing.property_type) listing.property_type = cat.property_type;
+        if (cat.size_sqm && !listing.size_sqm) listing.size_sqm = cat.size_sqm;
+    }
+
+    // Outside adverts: fall back to reading the transaction type off the page.
+    if (listing) {
+        if (!listing.listing_type) {
+            const inferred = transactionKind(listing);
+            if (inferred) listing.listing_type = inferred;
+        }
+        if (listing.listing_type === 'rent' && !listing.price_period) {
+            listing.price_period = pricePeriod(listing);
+        }
     }
 
     if (listing) {
@@ -2232,6 +2341,12 @@ function assembleReport(row, ctx) {
 
     sections.push(competingClaim);
 
+    // Where the advert data came from. A Propabridge listing is read straight
+    // out of our own record, so the price, transaction type and specs are not
+    // guesses — but that is provenance, not a title check.
+    const sourceSection = buildSourceSection({ catalog: checks.catalog, listing, listingUrl: row.listing_url });
+    if (sourceSection) sections.push(sourceSection);
+
     // Price against the area. We are not a valuer — this is a market signal.
     const priceSection = buildPriceSection({
         asking: listing && listing.price_ngn,
@@ -2239,6 +2354,7 @@ function assembleReport(row, ctx) {
         publicComps,
         area: claimedArea,
         listingType: listing && listing.listing_type,
+        pricePeriod: listing && listing.price_period,
     });
     if (priceSection) sections.push(priceSection);
 
@@ -2417,24 +2533,36 @@ function assembleReport(row, ctx) {
         !isLandClaim &&
         listing &&
         listing.property_type;
-    const priceFarUnder = sections.some((s) => s.key === 'price' && /below the middle of the band/.test(s.text || ''));
-    const highRisk =
-        Boolean(cityBlock) || Boolean(vacantVsHouse) || (!locationOk && !listing) || priceFarUnder;
+    // A price far under the band only counts when the band was built from
+    // comparables of the same transaction type and period. Comparing a yearly
+    // rent against sale adverts once produced a "95% below market" scam warning
+    // on our own listing, so the unit has to line up before this can bite.
+    const priceSec = sections.find((s) => s.key === 'price');
+    const priceTypeMatched = Boolean(priceSec && priceSec.viz && priceSec.viz.type_match);
+    const priceFarUnder =
+        priceTypeMatched && /below the middle of the/.test((priceSec && priceSec.text) || '');
+    // Price is a market signal, never physical evidence. On its own it escalates
+    // to Caution; High risk needs a second, non-price finding.
+    const nonPriceAttention =
+        answers.filter((a) => a.status === 'Evidence found').length +
+        sections.filter((s) => s.status === 'Evidence found' && s.key !== 'price').length;
+    const hardEvidence = Boolean(cityBlock) || Boolean(vacantVsHouse) || (!locationOk && !listing);
+    const highRisk = hardEvidence || (priceFarUnder && nonPriceAttention > 0);
     const sectionAttention = sections.filter((s) => s.status === 'Evidence found').length;
     const attention = answers.filter((a) => a.status === 'Evidence found').length + sectionAttention;
     const unverified = answers.filter((a) => a.status === 'Could not verify').length;
 
+    // Being our own listing is evidence, not an exemption: it is reported in the
+    // Source section and it removes the "we could not read the advert" class of
+    // doubt, but it never overwrites a real finding.
     let verdict;
-    if (checks.catalog && checks.catalog.verification_status === 'verified') verdict = 'Clear';
-    else if (highRisk) verdict = 'High risk';
+    if (highRisk) verdict = 'High risk';
     else if (attention > 0 || unverified > 1) verdict = 'Caution';
     else if (unverified === 1) verdict = 'Caution';
     else verdict = 'Clear';
 
     const recommendation =
-        (checks.catalog && checks.catalog.verification_status === 'verified')
-            ? 'Verified by Propabridge. This property has been physically inspected and its title has been confirmed clean. You can proceed with confidence.'
-            : verdict === 'High risk'
+        verdict === 'High risk'
             ? 'Critical discrepancies detected between the seller’s claims and the physical/digital reality. A formal legal review is required before proceeding.'
             : verdict === 'Caution'
               ? 'Open questions detected. Resolve with the seller or request an L2 On-site inspection before paying.'
@@ -2666,11 +2794,84 @@ function plausibleNaira(n) {
  * set. Sample size and date are always stated. A price far under the band is a
  * red flag, not a bargain.
  */
-function buildPriceSection({ asking, internal, publicComps, area, listingType }) {
+/**
+ * Provenance of the advert we checked. Only rendered when the subject is one of
+ * our own listings — it states what that does and does not buy the buyer, and
+ * never implies title was checked.
+ */
+function buildSourceSection({ catalog, listing, listingUrl }) {
+    if (!catalog) return null;
+
+    const bits = [
+        `This advert is a Propabridge listing (${catalog.property_id || catalog.slug}). The price, transaction type, bedrooms and location in this report were read from our own listing record rather than scraped, so the advert data itself is not in doubt.`,
+    ];
+    const kind = catalog.transaction_kind;
+    if (kind === 'rent') {
+        bits.push(
+            `Our record holds this as a rental at ${catalog.price_label || naira(catalog.price)}${catalog.price_period === 'month' ? ' per month' : catalog.price_period === 'year' ? ' per year' : ''}, so it is compared against rental evidence only.`
+        );
+    } else if (kind === 'sale') {
+        bits.push(`Our record holds this as a sale at ${catalog.price_label || naira(catalog.price)}.`);
+    }
+    if (catalog.capture_photo_count > 0) {
+        bits.push(
+            `${catalog.capture_photo_count} photo${catalog.capture_photo_count === 1 ? ' was' : 's were'} taken at the property during an authenticated on-site capture and carry device GPS and timestamps.`
+        );
+    }
+    if (catalog.certificate && catalog.certificate.id) {
+        bits.push(
+            `An existing Propabridge certificate covers this listing: ${catalog.certificate.id} (${catalog.certificate.tier || 'tier not stated'}).`
+        );
+    }
+    if (catalog.prior_order && catalog.prior_order.public_id) {
+        bits.push(
+            `An earlier verification order also covered this address: ${catalog.prior_order.public_id}${catalog.prior_order.verdict ? ` (${catalog.prior_order.verdict})` : ''}.`
+        );
+    }
+    bits.push(
+        'Being listed with us is provenance, not a title search. Nothing here confirms ownership or a clean title — that still needs a Nigerian property lawyer.'
+    );
+
+    const sources = [];
+    if (catalog.certificate && catalog.certificate.id) {
+        sources.push({
+            title: 'Propabridge verification certificate',
+            url: `${(process.env.DASHBOARD_PUBLIC_URL || 'https://app.propabridge.com').replace(/\/+$/, '')}/verify/certificate/${catalog.certificate.id}`,
+        });
+    }
+
+    return {
+        key: 'source',
+        label: 'Where the advert came from',
+        status: 'Verified',
+        text: bits.join(' '),
+        sources,
+        viz: {
+            source: 'Propabridge',
+            property_id: catalog.property_id || null,
+            capture_photos: catalog.capture_photo_count || 0,
+            certificate_id: (catalog.certificate && catalog.certificate.id) || null,
+            prior_order: (catalog.prior_order && catalog.prior_order.public_id) || null,
+        },
+    };
+}
+
+function buildPriceSection({ asking, internal, publicComps, area, listingType, pricePeriod }) {
     const op = (internal && internal.status === 'complete' && internal.opinion) || null;
-    const internalN = op && Number(op.sample_size) ? Number(op.sample_size) : 0;
-    const publicN = publicComps && publicComps.status === 'complete' ? Number(publicComps.count) || 0 : 0;
+    // Internal comps are already filtered to the subject's listing_type upstream
+    // and are refused outright when that type is unknown, so an opinion that
+    // came back at all is type-matched by construction.
+    const internalTyped = Boolean(op && listingType);
+    const internalN = internalTyped && Number(op.sample_size) ? Number(op.sample_size) : 0;
+    // Public comps only count when the search confirmed every sample carried the
+    // same transaction type as the subject.
+    const publicTyped = Boolean(
+        publicComps && publicComps.status === 'complete' && publicComps.type_match && publicComps.intent === listingType
+    );
+    const publicN = publicTyped ? Number(publicComps.count) || 0 : 0;
     const ask = plausibleNaira(asking) ? Number(asking) : null;
+    const unit =
+        listingType === 'rent' ? (pricePeriod === 'month' ? ' per month' : ' per year') : '';
 
     let low = null;
     let high = null;
@@ -2718,6 +2919,36 @@ function buildPriceSection({ asking, internal, publicComps, area, listingType })
             status: 'Could not verify',
             text: 'The advert did not publish a price we could read, and we did not find enough comparable listings to build a band.',
             sources: [],
+            viz: { ask: null, type_match: false, listing_type: listingType || null },
+        };
+    }
+
+    // No same-type comparables. Say so; never fall back to the other unit.
+    if (ask && !mid) {
+        const kindWord = listingType === 'rent' ? 'rental' : listingType === 'sale' ? 'sale' : 'comparable';
+        const why =
+            !listingType
+                ? 'The advert does not make clear whether this is a sale price or rent, so we did not build a price band. Ask the seller to state the transaction type in writing.'
+                : `We found no ${kindWord} comparables for this area that we could verify, so we did not build a price band. A missing band is not a finding against the price — it means we could not measure it.`;
+        return {
+            key: 'price',
+            label: 'Price against the area',
+            status: 'Could not verify',
+            text: `The advert asks ${naira(ask)}${unit}. ${why}`,
+            sources: [],
+            viz: {
+                ask,
+                low: null,
+                high: null,
+                mid: null,
+                sample_n: 0,
+                band: null,
+                thin: false,
+                comps: [],
+                type_match: false,
+                listing_type: listingType || null,
+                price_period: pricePeriod || null,
+            },
         };
     }
 
@@ -2727,11 +2958,11 @@ function buildPriceSection({ asking, internal, publicComps, area, listingType })
     let status = 'Evidence found';
     let verdict = null;
 
-    if (ask) bits.push(`The advert asks ${naira(ask)}.`);
+    if (ask) bits.push(`The advert asks ${naira(ask)}${unit}.`);
     if (band) {
         const intentText = listingType === 'rent' ? 'rental ' : listingType === 'sale' ? 'sale ' : '';
         bits.push(
-            `Comparable ${area ? `${area} ` : ''}${intentText}properties sit at ${band}${sampleN ? ` across ${sampleN} comparable${sampleN === 1 ? '' : 's'}` : ''}, based on ${basis}.`
+            `Comparable ${area ? `${area} ` : ''}${intentText}properties sit at ${band}${unit}${sampleN ? ` across ${sampleN} comparable${sampleN === 1 ? '' : 's'}` : ''}, based on ${basis}.`
         );
     }
 
@@ -2745,7 +2976,7 @@ function buildPriceSection({ asking, internal, publicComps, area, listingType })
             verdict = 'Below range — treat with caution';
             status = 'Evidence found';
             bits.push(
-                `That puts the asking price roughly ${Math.round((1 - ratio) * 100)}% below the middle of the band. A price this far under the market is a common feature of advance-fee and impersonation scams. Confirm ownership before you send anything.`
+                `That puts the asking price roughly ${Math.round((1 - ratio) * 100)}% below the middle of the ${listingType === 'rent' ? 'rental ' : ''}band. A price this far under the market is a common feature of advance-fee and impersonation scams. Confirm ownership before you send anything.`
             );
         } else {
             verdict = 'Within range';
@@ -2800,6 +3031,11 @@ function buildPriceSection({ asking, internal, publicComps, area, listingType })
             band,
             thin,
             comps: comps.slice(0, 10),
+            // True only when every comparable behind the band is the same
+            // transaction type as the subject. The verdict gate reads this.
+            type_match: true,
+            listing_type: listingType || null,
+            price_period: pricePeriod || null,
         },
     };
 }

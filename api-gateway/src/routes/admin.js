@@ -3332,4 +3332,18 @@ router.post('/notifications/ingest', verifyAdminRole, async (req, res) => {
     }
 });
 
+/**
+ * Re-run the capture → gallery backfill without a redeploy. It also runs on
+ * every boot; this route exists so ops can trigger it after a late capture.
+ */
+router.post('/maintenance/backfill-capture-media', verifyAdminRole, async (req, res) => {
+    try {
+        const { backfillCaptureMedia } = require('../db/backfill-capture-media');
+        const result = await backfillCaptureMedia();
+        res.json(result);
+    } catch (err) {
+        res.status(500).json({ ok: false, error: err.message });
+    }
+});
+
 module.exports = router;

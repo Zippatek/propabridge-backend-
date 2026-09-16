@@ -46,6 +46,115 @@ function publicCertVerdict(cert) {
     return 'Clear';
 }
 
+const TIER_LABEL = {
+    L0: 'L0 Machine review',
+    L1: 'L1 Remote',
+    L2: 'L2 Capture',
+    L3: 'L3 Field',
+    L4: 'L4 Title-deep',
+};
+
+/**
+ * What the tier actually delivers. A capture certificate must never print the
+ * L1 Remote scope line — nobody looked at satellite imagery for it.
+ */
+const TIER_SCOPE = {
+    L1: {
+        what_this_is:
+            'A remote check of the advert from maps, satellite and street imagery, listing photos and public records.',
+        what_this_is_not:
+            'Not a site visit, not a land-registry search, not a legal opinion and not title insurance.',
+    },
+    L2: {
+        what_this_is:
+            'An authenticated on-site capture. Someone stood at the property and photographed it through our app, which stamped each photo with device GPS and a server-issued challenge so the images cannot be swapped for stock or older pictures.',
+        what_this_is_not:
+            'Not a land-registry search, not a survey, not a legal opinion and not title insurance. It confirms what stands at the pin, not who owns it.',
+    },
+    L3: {
+        what_this_is: 'A Propabridge Looker visited the property and collected field evidence on our checklist.',
+        what_this_is_not:
+            'Not a land-registry search, not a legal opinion and not title insurance. Title still needs a lawyer.',
+    },
+};
+
+/** Human names for the coverage flags, in the order a buyer reads them. */
+const COVERAGE_LABELS = [
+    ['authenticated_capture', 'Authenticated on-site capture', 'Someone stood at the property and photographed it through our app, with device GPS and a server-issued challenge on every shot.'],
+    ['field_look', 'Propabridge field visit', 'A Propabridge Looker attended in person and worked through our field checklist.'],
+    ['geo', 'Location and pin', 'The map pin was cross-checked against the address the seller gave.'],
+    ['media', 'Photo authenticity', 'Listing photos were checked for reuse from other adverts and for signs of manipulation.'],
+    ['satellite', 'Satellite and footprint', 'Recent satellite imagery was compared against the claimed structure.'],
+    ['footprint', 'Building footprint', 'The building outline at the pin was measured against the claim.'],
+    ['title', 'Title documents', 'Documents supplied by the seller were read for internal consistency.'],
+];
+
+const CERT_LIMITS = [
+    'This certificate is an independent check. It is not a legal opinion and it is not title insurance.',
+    'Title and ownership sit outside this check. Instruct a Nigerian property lawyer to run a land-registry search and a court search in your own name.',
+    'A check that found nothing is not proof that nothing exists. It means nothing was visible in what we could reach.',
+    'Nothing here replaces a lawyer, a registered surveyor, or a physical inspection.',
+];
+
+const LAWYER_PACK = [
+    'Land-registry search on the title number in the seller’s name.',
+    'Court search for pending litigation or encumbrances over the parcel.',
+    'Confirm the seller’s identity matches the registered title holder.',
+    'Confirm consent to assign / governor’s consent where it applies.',
+];
+
+/**
+ * Turn the raw coverage flags into sections a buyer can read, split into what
+ * was checked and what was not. Missing flags are reported as not run — never
+ * silently dropped and never invented.
+ */
+function coverageSections(coverage) {
+    const cov = coverage && typeof coverage === 'object' ? coverage : {};
+    const checked = [];
+    const notRun = [];
+    for (const [key, label, blurb] of COVERAGE_LABELS) {
+        (cov[key] === true ? checked : notRun).push({ key, label, text: blurb });
+    }
+    return { checked, not_run: notRun };
+}
+
+/**
+ * Capture photos behind a certificate, with the GPS and timestamp evidence that
+ * makes them worth more than an advert photo. Absent fields stay null so the
+ * page can show an honest gap rather than a fabricated coordinate.
+ */
+async function certificatePhotos(listingId) {
+    if (!listingId) return [];
+    try {
+        const sessions = await captures.listForListing(listingId);
+        const complete = (sessions || []).filter((s) => s.status === 'complete');
+        const out = [];
+        for (const s of complete) {
+            for (const shot of s.shots || []) {
+                if (!captures.isRealEvidenceUrl(shot.url)) continue;
+                if (out.some((p) => p.url === shot.url)) continue;
+                const lat = Number(shot.lat);
+                const lng = Number(shot.lng);
+                out.push({
+                    url: shot.url,
+                    kind: shot.kind || null,
+                    captured_at: shot.capturedAt || s.completedAt || null,
+                    lat: Number.isFinite(lat) ? lat : null,
+                    lng: Number.isFinite(lng) ? lng : null,
+                    accuracy_m: Number.isFinite(Number(shot.accuracyM ?? shot.accuracy_m))
+                        ? Number(shot.accuracyM ?? shot.accuracy_m)
+                        : null,
+                    geofence_ok: shot.antiSpoof ? shot.antiSpoof.geofenceOk ?? null : null,
+                });
+            }
+        }
+        return out;
+    } catch (e) {
+        console.warn('[captures] certificate photos unavailable:', e.message);
+        return [];
+    }
+}
+
 adminRouter.post('/', verifyAdminRole, async (req, res) => {
     try {
         const { listingId, radiusM, lat, lng, forceNew, requiredShots, propertyType, property_type, createdBy } =
@@ -165,11 +274,33 @@ publicRouter.get('/certificates/:id', async (req, res) => {
     try {
         const cert = await captures.getCertificate(req.params.id);
         if (!cert) return res.status(404).json({ error: 'Not found' });
+        const tier = String(cert.tier || '').toUpperCase();
+        const coverage = cert.coverage || {};
+        const isCapture = coverage.authenticated_capture === true || tier === 'L2';
+        const photos = isCapture ? await certificatePhotos(cert.listingId) : [];
+        const property = await captures.certificateProperty(cert.listingId);
         res.json({
             id: cert.id,
             verdict: publicCertVerdict(cert),
             badge: cert.badge,
+            tier: tier || null,
+            delivery_label: TIER_LABEL[tier] || (isCapture ? 'L2 Capture' : null),
+            trust_score: cert.trustScore != null ? Number(cert.trustScore) : null,
+            scope: TIER_SCOPE[tier] || (isCapture ? TIER_SCOPE.L2 : null),
+            coverage_sections: coverageSections(coverage),
+            capture_photos: photos,
+            property,
             findings: publicCertFindings(cert.findingsSummary),
+            limits: CERT_LIMITS,
+            lawyer_pack: { searches: LAWYER_PACK, intro: null },
+            l2: isCapture
+                ? null
+                : {
+                      recommended: true,
+                      label: 'L2 On-site adds a visit',
+                      reason: 'Nobody has stood at this property for this certificate.',
+                      quote: 'Ask for a quote. L2 On-site is a field visit, not a second public price. Title still needs a lawyer.',
+                  },
             issued_at: cert.issuedAt,
             issuer: 'Propabridge',
         });
