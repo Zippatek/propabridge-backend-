@@ -156,12 +156,16 @@ function customerSafeOrder(row, { includeReport = false } = {}) {
     return out;
 }
 
+function urlSlugify(text) {
+    if (!text) return '';
+    return String(text).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
+}
+
 function reportPageUrl(publicId, title = null) {
     if (!title) {
         return `${DASHBOARD_PUBLIC.replace(/\/$/, '')}/verify/report/${publicId}`;
     }
-    const { slugify } = require('../utils/normalizeVerificationEnums');
-    const slug = slugify(title);
+    const slug = urlSlugify(title);
     return `${DASHBOARD_PUBLIC.replace(/\/$/, '')}/verify/report/${slug ? slug + '-' : ''}${publicId}`;
 }
 
