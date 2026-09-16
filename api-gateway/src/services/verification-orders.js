@@ -1069,7 +1069,7 @@ async function lookupCatalogListing(listingUrl) {
     try {
         const { rows } = await pool.query(
             `SELECT p.property_id, p.title, p.location, p.city, p.neighbourhood, p.latitude, p.longitude,
-                    p.verification_status, lv.construction_status, lv.physical_construction_status
+                    p.verification_status, p.listing_type, p.price, lv.construction_status, lv.physical_construction_status
              FROM properties p
              LEFT JOIN listing_verifications lv ON lv.listing_id::text = p.property_id::text
              WHERE p.slug = $1
@@ -1609,8 +1609,17 @@ async function runChecks(row) {
         runCheck('listing', () => (listingUrl ? fetchPublicListing(listingUrl) : null), { timeoutMs: 14000 }),
         runCheck('catalog', () => lookupCatalogListing(listingUrl || row.listing_url), { timeoutMs: 8000 }),
     ]);
-    const listing = record('listing', listingEnv);
+    let listing = record('listing', listingEnv);
     checks.catalog = record('catalog', catalogEnv);
+    
+    if (checks.catalog) {
+        listing = listing || {};
+        if (checks.catalog.listing_type) listing.listing_type = checks.catalog.listing_type.toLowerCase();
+        if (checks.catalog.price && !listing.price_ngn) listing.price_ngn = Number(checks.catalog.price);
+        if (checks.catalog.title && !listing.title) listing.title = checks.catalog.title;
+        if (checks.catalog.neighbourhood && !listing.area) listing.area = checks.catalog.neighbourhood;
+    }
+
     if (listing) {
         checks.listing = {
             source: listing.source,
@@ -2203,6 +2212,7 @@ function assembleReport(row, ctx) {
         internal: checks.price,
         publicComps,
         area: claimedArea,
+        listingType: listing && listing.listing_type,
     });
     if (priceSection) sections.push(priceSection);
 
@@ -2630,7 +2640,7 @@ function plausibleNaira(n) {
  * set. Sample size and date are always stated. A price far under the band is a
  * red flag, not a bargain.
  */
-function buildPriceSection({ asking, internal, publicComps, area }) {
+function buildPriceSection({ asking, internal, publicComps, area, listingType }) {
     const op = (internal && internal.status === 'complete' && internal.opinion) || null;
     const internalN = op && Number(op.sample_size) ? Number(op.sample_size) : 0;
     const publicN = publicComps && publicComps.status === 'complete' ? Number(publicComps.count) || 0 : 0;
@@ -2693,8 +2703,9 @@ function buildPriceSection({ asking, internal, publicComps, area }) {
 
     if (ask) bits.push(`The advert asks ${naira(ask)}.`);
     if (band) {
+        const intentText = listingType === 'rent' ? 'rental ' : listingType === 'sale' ? 'sale ' : '';
         bits.push(
-            `Comparable ${area ? `${area} ` : ''}properties sit at ${band}${sampleN ? ` across ${sampleN} comparable${sampleN === 1 ? '' : 's'}` : ''}, based on ${basis}.`
+            `Comparable ${area ? `${area} ` : ''}${intentText}properties sit at ${band}${sampleN ? ` across ${sampleN} comparable${sampleN === 1 ? '' : 's'}` : ''}, based on ${basis}.`
         );
     }
 
