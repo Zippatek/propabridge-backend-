@@ -200,8 +200,8 @@ function photoText(result, photoCount, opts = {}) {
     };
     if (!result || result.status === 'no_photos') {
         return photoCount
-            ? 'Photos were supplied but could not be read.'
-            : 'The advert did not publish any photos we could pull. Upload photos on the report, or send them on WhatsApp, and we will check them against the site.';
+            ? 'Property media could not be read or processed.'
+            : 'No public photos were found on this listing. The seller has restricted or omitted property imagery.';
     }
     if (result.status === 'not_run') {
         return 'Photo analysis did not complete. Upload the listing photos on this report or send them on WhatsApp.';

@@ -1996,9 +1996,9 @@ function assembleReport(row, ctx) {
     const q1 = {};
     if (!locationOk) {
         q1.status = 'Could not verify';
-        q1.finding = 'We could not turn this into a map pin.';
+        q1.finding = 'The location provided is too vague to resolve to a verified map pin.';
         q1.recommendation =
-            'Send the estate name, the street, and a nearby landmark, or drop a pin — upload on this report or send it on WhatsApp.';
+            'Request the precise estate name, street, and a nearby landmark from the seller to lock the location.';
     } else if (cityBlock) {
         q1.status = 'Could not verify';
         q1.finding = sanitizeCustomerText(cityBlock.message);
@@ -2043,8 +2043,8 @@ function assembleReport(row, ctx) {
         q2.finding = photoLine;
         q2.recommendation =
             photoSource === 'upload'
-                ? 'Upload photos of the gate, the building, and the street — not an ID or a screenshot — and we will add this section.'
-                : 'Upload photos of the gate, the building, and the street on this report, or send them on WhatsApp, and we will add this section at no extra cost.';
+                ? 'Upload property photos (gate, building exterior, and street) to unlock this section.'
+                : 'Upload photos of the gate, the building, and the street on this report to unlock this analysis module.';
     } else if (photos.contradicts_claim) {
         q2.status = 'Evidence found';
         q2.finding = photoLine;
