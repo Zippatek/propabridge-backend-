@@ -250,6 +250,52 @@ async function getLocationIntelligence(lat, lng, addressFallback) {
     };
 }
 
+function geocodePrecision(hit) {
+    const types = Array.isArray(hit && hit.types) ? hit.types : [];
+    if (types.some((t) => ['street_address', 'premise', 'subpremise'].includes(t))) return 'address';
+    if (types.some((t) => ['route', 'intersection'].includes(t))) return 'street';
+    if (types.some((t) => ['neighborhood', 'sublocality', 'sublocality_level_1', 'sublocality_level_2'].includes(t))) {
+        return 'district';
+    }
+    if (types.some((t) => ['locality', 'administrative_area_level_2', 'postal_town'].includes(t))) return 'city';
+    return 'unknown';
+}
+
+/**
+ * Find Place is better than Geocode for "4-bed terrace Durumi American International School".
+ * Geocode often returns a district centroid; this tries to match the named building.
+ */
+async function findPlaceFromText(query) {
+    const key = resolveMapsKey();
+    const q = String(query || '').replace(/\s+/g, ' ').trim();
+    if (!key || q.length < 8) return null;
+    try {
+        const url =
+            `https://maps.googleapis.com/maps/api/place/findplacefromtext/json` +
+            `?input=${encodeURIComponent(q)}` +
+            `&inputtype=textquery` +
+            `&fields=geometry,formatted_address,name,types` +
+            `&locationbias=rectangle:4,2.5|14,15` +
+            `&key=${key}`;
+        const response = await axios.get(url, { timeout: 8000 });
+        const cand = (response.data && response.data.candidates && response.data.candidates[0]) || null;
+        const loc = cand && cand.geometry && cand.geometry.location;
+        if (!loc) return null;
+        return {
+            lat: loc.lat,
+            lng: loc.lng,
+            formatted: cand.formatted_address || q,
+            types: cand.types || [],
+            name: cand.name || null,
+            source: 'places',
+            usable: true,
+        };
+    } catch (err) {
+        console.warn('[Maps API] Find Place skipped:', err.message);
+        return null;
+    }
+}
+
 module.exports = {
     getLocationIntelligence,
     getDistanceFromLatLonInKm,
@@ -258,4 +304,6 @@ module.exports = {
     geocodeQueryFallbacks,
     isUsablePlaceGeocode,
     distinctiveQueryTokens,
+    geocodePrecision,
+    findPlaceFromText,
 };

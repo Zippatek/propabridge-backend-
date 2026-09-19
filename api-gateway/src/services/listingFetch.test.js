@@ -128,6 +128,13 @@ const { parseListingUrl, mergeListingFacts, hostLabel } = require('./listingFetc
     assert.strictEqual(pickPrice('₦ 320,000,000'), 320000000);
     assert.strictEqual(pickPrice('For Rent: 2 Bedroom Flat - ₦3,000,000 per annum', { sale: false }), 3000000);
     assert.strictEqual(pickPrice('renting for ₦14,000,000/year', { sale: false }), 14000000);
+    assert.strictEqual(
+        pickPrice(
+            '4-Bedroom Terrace Duplex + Study — Durumi, Abuja. For Rent. Asking ₦15,000,000/year. Physically inspected.',
+            { sale: false }
+        ),
+        15000000
+    );
     assert.strictEqual(pickPrice('rent-n3m service charge n150,000', { sale: false }), 3000000);
     assert.strictEqual(pickPrice('₦3', { sale: false }), null);
     assert.strictEqual(pickPrice('₦14', { sale: false }), null);
@@ -234,6 +241,40 @@ const { parseListingUrl, mergeListingFacts, hostLabel } = require('./listingFetc
     assert.ok(/elite/i.test(jiji.address), jiji.address);
     assert.ok(jiji.images.some((u) => /204353125_MTIwMC/.test(u)), jiji.images);
     assert.ok(!jiji.images.some((u) => /204353125_MzAw/.test(u)), jiji.images);
+}
+
+{
+    const { extractFromHtml, extractListingPin, inferIntentFromText, pickPrice } = require('./listingFetch');
+    assert.strictEqual(
+        inferIntentFromText('4-Bedroom Terrace Duplex — Durumi, Abuja. ₦15,000,000/year. For Rent.'),
+        'rent'
+    );
+    assert.strictEqual(pickPrice('₦15,000,000/year', { sale: false }), 15000000);
+
+    const mapsQ = extractListingPin(
+        '<a href="https://www.google.com/maps?q=9.012345,7.456789">Pin</a>'
+    );
+    assert.strictEqual(mapsQ.lat, 9.012345);
+    assert.strictEqual(mapsQ.lng, 7.456789);
+
+    const embed = extractListingPin(
+        '<iframe src="https://www.google.com/maps/embed?pb=!1m14!2d7.491234!3d9.017890!2m3"></iframe>'
+    );
+    assert.strictEqual(embed.lat, 9.01789);
+    assert.strictEqual(embed.lng, 7.491234);
+
+    const jsonld = extractFromHtml(
+        '<script type="application/ld+json">{"@type":"Residence","geo":{"@type":"GeoCoordinates","latitude":9.0412,"longitude":7.4911},"name":"House"}</script>',
+        'https://nigeriapropertycentre.com/for-rent/x'
+    );
+    assert.strictEqual(jsonld.lat, 9.0412);
+    assert.strictEqual(jsonld.lng, 7.4911);
+
+    const dataAttr = extractListingPin('<div data-lat="9.0501" data-lng="7.4899"></div>');
+    assert.strictEqual(dataAttr.lat, 9.0501);
+
+    const noPin = extractListingPin('<p>Durumi, Abuja. No map.</p>');
+    assert.strictEqual(noPin.lat, null);
 }
 
 console.log('listingFetch.test.js ok');

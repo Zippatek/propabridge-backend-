@@ -306,4 +306,35 @@ function baseCtx(overrides) {
     assert.ok(threw);
 }
 
+// Durumi: our own ₦15,000,000/year rental must read as rent, per year, on a
+// new report — not as a bare figure a reader can mistake for a sale price.
+{
+    const {
+        askingLabel,
+        pricePeriod,
+        transactionKind,
+        cataloguePinPrecision,
+    } = require('./verification-orders');
+
+    assert.strictEqual(transactionKind({ listing_type: 'rent' }), 'rent');
+    assert.strictEqual(pricePeriod({ pricing_unit: 'per_year' }), 'year');
+    assert.strictEqual(pricePeriod({ pricing_unit: 'total', price_label: '₦15,000,000/year' }), 'year');
+    assert.strictEqual(pricePeriod({ pricing_unit: 'total' }), null);
+
+    assert.strictEqual(
+        askingLabel({ listing_type: 'rent', price_ngn: 15000000, price_period: 'year' }),
+        '₦15,000,000/year'
+    );
+    // An unlabelled rental still gets a period rather than a naked amount.
+    assert.strictEqual(askingLabel({ listing_type: 'rent', price_ngn: 15000000 }), '₦15,000,000/year');
+    assert.strictEqual(askingLabel({ listing_type: 'rent', price_ngn: 900000, price_period: 'month' }), '₦900,000/month');
+    assert.strictEqual(askingLabel({ listing_type: 'sale', price_ngn: 95000000 }), '₦95,000,000');
+    assert.strictEqual(askingLabel({}), null);
+
+    assert.strictEqual(cataloguePinPrecision({ pin_source: 'capture_gps' }), 'rooftop');
+    assert.strictEqual(cataloguePinPrecision({ pin_source: 'manual' }), 'street');
+    assert.strictEqual(cataloguePinPrecision({ pin_source: 'geocode' }), 'district');
+    assert.strictEqual(cataloguePinPrecision({}), 'block');
+}
+
 console.log('verification-orders.test.js ok');

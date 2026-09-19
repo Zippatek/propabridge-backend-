@@ -303,6 +303,43 @@ function catalogueSafeCopy(json) {
     };
 }
 
+function overlayCatalogueIdentity(json) {
+    const id = json && json.identity;
+    if (!id || typeof id !== 'object') return json;
+    const next = { ...id };
+    if (/propabridge_catalog/i.test(String(next.source || ''))) next.source = 'Propabridge';
+    if (next.listing_type === 'rent' && next.price_label) {
+        const label = String(next.price_label);
+        if (!/year|month|annum|\/\s*yr|per\s/i.test(label)) {
+            next.price_label = `${label.replace(/\s+$/, '')}/year`;
+        }
+    }
+    return { ...json, identity: next };
+}
+
+function overlayCatalogueCompetingClaim(json) {
+    const claim = json && json.competing_claim;
+    if (!claim || typeof claim !== 'object') return json;
+    const text = String(claim.text || '');
+    // Genuine signals survive the overlay: seller petitions and our photos
+    // running under somebody else's name or price.
+    if (/petition|EFCC|investigation|complaint/i.test(text) && /seller or estate/i.test(text)) {
+        return json;
+    }
+    if (/under another agent or price/i.test(text)) return json;
+    if (claim.status !== 'Evidence found') return json;
+    return {
+        ...json,
+        competing_claim: {
+            ...claim,
+            status: 'Verified',
+            text:
+                'This is a Propabridge listing. Similar public adverts in the same area are market context, not a competing claim on this plot. ' +
+                String(claim.text || ''),
+        },
+    };
+}
+
 /**
  * Marketing surfaces (Ask / Verify cards, listing trust) must not replay a
  * stale High risk headline on our own catalogue. Third-party pasted adverts
@@ -310,9 +347,10 @@ function catalogueSafeCopy(json) {
  */
 function overlayCatalogueVerdict(row, json) {
     if (!json || !isOwnCatalogue(row, json)) return json;
-    if (hasHardPhysicalContradiction(json)) return json;
-    const copy = catalogueSafeCopy(json);
-    return { ...json, verdict: copy.verdict, recommendation: copy.recommendation };
+    let next = overlayCatalogueIdentity(overlayCatalogueCompetingClaim(json));
+    if (hasHardPhysicalContradiction(next)) return next;
+    const copy = catalogueSafeCopy(next);
+    return { ...next, verdict: copy.verdict, recommendation: copy.recommendation };
 }
 
 /**
@@ -647,6 +685,22 @@ function sanitizeReportValue(value, key) {
 function formatNairaClaim(n) {
     if (n == null || !Number.isFinite(Number(n))) return null;
     return `₦${Number(n).toLocaleString('en-NG')}`;
+}
+
+/**
+ * The "Asking" line in the identity grid. A rent figure without its period is
+ * the line that made one of our own ₦15m/year rentals read as a sale price.
+ */
+function askingLabel(listing) {
+    if (!listing) return null;
+    const amount = formatNairaClaim(listing.price_ngn);
+    if (!amount) {
+        const text = listing.price_text ? String(listing.price_text).trim() : '';
+        return text || null;
+    }
+    if (listing.listing_type !== 'rent') return amount;
+    const period = listing.price_period === 'month' ? 'month' : 'year';
+    return `${amount}/${period}`;
 }
 
 function buildReportText(row, report) {
@@ -1259,27 +1313,36 @@ async function lookupCatalogListing(listingUrl) {
     try {
         const { rows } = await pool.query(
             `SELECT p.id, p.property_id, p.slug, p.title, p.location, p.city, p.neighbourhood,
-                    p.latitude, p.longitude, p.verification_status, p.verified, p.listing_type,
-                    p.transaction_type, p.price, p.price_label, p.pricing_unit, p.currency,
+                    p.latitude, p.longitude, p.pin_source, p.verification_status, p.verified,
+                    p.listing_type, p.transaction_type, p.price, p.currency,
                     p.bedrooms, p.bathrooms, p.size_sqm, p.property_type, p.finishing, p.amenities,
-                    p.agency_id, p.title_type, p.title_file_no,
+                    p.agency_id, p.title_type, p.title_file_no, p.images, p.details,
                     lv.construction_status, lv.physical_construction_status
              FROM properties p
              LEFT JOIN listing_verifications lv ON lv.listing_id::text = p.property_id::text
              WHERE ($1::text IS NOT NULL AND p.slug = $1)
-                OR ($2::text IS NOT NULL AND p.property_id = $2)
+                OR ($2::text IS NOT NULL AND UPPER(p.property_id) = $2)
                 OR ($3::text IS NOT NULL AND p.id::text = $3)
              LIMIT 1`,
             [slug, propertyId, numericId]
         );
         const row = rows[0];
         if (!row) return null;
+        const details = row.details && typeof row.details === 'object' ? row.details : {};
+        row.price_label = details.price_label || null;
+        row.pricing_unit = details.pricing_unit || null;
+        if (!row.price_label && row.price != null) {
+            const { buildListingPriceLabel } = require('../utils/listingPricing');
+            row.price_label = buildListingPriceLabel(row.price, row.pricing_unit, row.listing_type);
+        }
         row.transaction_kind = transactionKind(row);
-        row.price_period = pricePeriod(row);
+        // Nigerian residential rent is quoted per year unless the record says
+        // otherwise, so an unlabelled rental must not render as a bare figure.
+        row.price_period = pricePeriod(row) || (row.transaction_kind === 'rent' ? 'year' : null);
 
         // Evidence an outside advert cannot carry: our own capture certificate,
-        // confirmed capture photos, and any earlier verification order.
-        const [certRes, mediaRes, voRes] = await Promise.all([
+        // confirmed capture photos, gallery, and any earlier verification order.
+        const [certRes, mediaRes, voRes, galleryRes] = await Promise.all([
             pool
                 .query(
                     `SELECT id, tier, badge, trust_score, coverage, issued_at
@@ -1306,10 +1369,26 @@ async function lookupCatalogListing(listingUrl) {
                     [row.slug || '\u0000']
                 )
                 .catch(() => ({ rows: [] })),
+            pool
+                .query(
+                    `SELECT url FROM property_media
+                      WHERE property_id = $1 AND COALESCE(public_ok, TRUE) = TRUE
+                      ORDER BY position NULLS LAST
+                      LIMIT 12`,
+                    [row.id]
+                )
+                .catch(() => ({ rows: [] })),
         ]);
         row.certificate = certRes.rows[0] || null;
         row.capture_photo_count = Number(mediaRes.rows[0]?.n || 0);
         row.prior_order = voRes.rows[0] || null;
+        const gallery = (galleryRes.rows || []).map((r) => r.url).filter((u) => /^https?:\/\//i.test(String(u || '')));
+        if (gallery.length) row.images = gallery;
+        else if (Array.isArray(row.images)) {
+            row.images = row.images.filter((u) => typeof u === 'string' && /^https?:\/\//i.test(u));
+        } else {
+            row.images = [];
+        }
         return row;
     } catch (e) {
         console.warn('[verification-orders] catalog lookup skipped:', e.message);
@@ -1340,6 +1419,10 @@ function transactionKind(src) {
 
 /** 'year' | 'month' | null — only meaningful for rent. */
 function pricePeriod(src) {
+    // Our own stock carries the period as a column; wording is the fallback.
+    const unit = String((src && (src.pricing_unit || src.pricingUnit)) || '').toLowerCase();
+    if (/month|mo\b/.test(unit)) return 'month';
+    if (/year|yr\b|annum|annual/.test(unit)) return 'year';
     const blob = [src && src.price_label, src && src.priceLabel, src && src.price_text, src && src.transaction_type]
         .filter(Boolean)
         .join(' ')
@@ -1348,6 +1431,30 @@ function pricePeriod(src) {
     if (/\/\s*(year|yr|annum)\b|\bper\s*(year|annum)\b|\byearly\b|\bannually\b|\bp\.?a\.?\b/.test(blob)) return 'year';
     return null;
 }
+
+/**
+ * What a coordinate on our own record honestly supports. Only a pin someone
+ * physically stood on earns 'rooftop'; everything else is looser.
+ */
+function cataloguePinPrecision(cat) {
+    const src = String((cat && cat.pin_source) || '').trim().toLowerCase();
+    if (src === 'capture_gps' || src === 'field_gps') return 'rooftop';
+    if (src === 'manual' || src === 'ops_verified') return 'street';
+    if (src === 'geocode') return 'district';
+    return 'block';
+}
+
+/** One sentence per precision level. Never implies plot or boundary accuracy. */
+const PIN_PRECISION_NOTE = {
+    rooftop:
+        'The pin comes from GPS recorded at the property, so it marks the building itself. It is not a surveyed plot boundary.',
+    address: 'The pin resolves to a street address. That locates the building, not the plot boundary.',
+    street: 'The pin resolves to the road rather than to a specific plot on it.',
+    block: 'The pin places the property on the right block. It is not a plot-level or surveyed position.',
+    district:
+        'This is a district-level pin — the advert did not give a street or plot number, so it marks the neighbourhood, not the plot.',
+    city: 'The pin only resolves to the city. It does not locate the plot.',
+};
 
 function mapsKey() {
     return (
@@ -1493,9 +1600,14 @@ function isPlausibleHospitalName(name) {
 /** Distances under this are usually the pin itself or an unconfirmed co-located POI. */
 const AT_PIN_DISTANCE_M = 30;
 
+/**
+ * "at pin" read as if the school or clinic sat on the property. A map point
+ * this close to our pin is usually the same address label reused, so say what
+ * we actually know: it is within 30m and we have not confirmed it.
+ */
 function formatAmenityDistance(distanceM, { atPin } = {}) {
     if (atPin || (distanceM != null && Number(distanceM) < AT_PIN_DISTANCE_M)) {
-        return 'at pin / unconfirmed';
+        return `mapped within ${AT_PIN_DISTANCE_M}m of the pin — not confirmed at the property`;
     }
     return formatDistance(distanceM);
 }
@@ -1567,10 +1679,14 @@ async function nearbyContext(lat, lng) {
         }
     }
 
+    // `count` is every place we saw; `places` is the nearest slice we carry into
+    // the report. `truncated` keeps the two from being read as the same number.
+    const KEEP = 20;
     return {
         status: 'complete',
         count: all.length,
-        places: all.slice(0, 10),
+        places: all.slice(0, KEEP),
+        truncated: all.length > KEEP,
         amenities,
     };
 }
@@ -1882,16 +1998,16 @@ async function runChecks(row) {
     // transaction type, the period behind the price, and the specs.
     if (checks.catalog) {
         const cat = checks.catalog;
+        const { isUsableCoordinate: usableNgCoord } = require('./pinProvenance');
         listing = listing || {};
         listing.source = 'propabridge_catalog';
         listing.propabridge_listing = true;
         if (cat.transaction_kind) listing.listing_type = cat.transaction_kind;
         if (cat.price_period) listing.price_period = cat.price_period;
-        const catLat = Number(cat.latitude);
-        const catLng = Number(cat.longitude);
-        if (Number.isFinite(catLat) && Number.isFinite(catLng) && Math.abs(catLat) > 0.5 && Math.abs(catLng) > 0.5) {
-            listing.lat = catLat;
-            listing.lng = catLng;
+        if (usableNgCoord(cat.latitude, cat.longitude)) {
+            listing.lat = Number(cat.latitude);
+            listing.lng = Number(cat.longitude);
+            listing.pin_precision = cataloguePinPrecision(cat);
         }
         if (plausibleNaira(cat.price)) listing.price_ngn = Number(cat.price);
         if (cat.price_label) listing.price_text = cat.price_label;
@@ -1902,6 +2018,10 @@ async function runChecks(row) {
         if (cat.bathrooms != null && !listing.bathrooms) listing.bathrooms = Number(cat.bathrooms) || null;
         if (cat.property_type && !listing.property_type) listing.property_type = cat.property_type;
         if (cat.size_sqm && !listing.size_sqm) listing.size_sqm = cat.size_sqm;
+        // Our own gallery, not a scrape of our own page. A scrape of
+        // propabridge.com returns theme chrome as often as it returns the real
+        // photos, and the photo check then reads the wrong images.
+        if (Array.isArray(cat.images) && cat.images.length) listing.images = cat.images.slice();
     }
 
     // Outside adverts: fall back to reading the transaction type off the page.
@@ -1911,7 +2031,7 @@ async function runChecks(row) {
             if (inferred) listing.listing_type = inferred;
         }
         if (listing.listing_type === 'rent' && !listing.price_period) {
-            listing.price_period = pricePeriod(listing);
+            listing.price_period = pricePeriod(listing) || (checks.catalog ? 'year' : null);
         }
     }
 
@@ -1948,6 +2068,8 @@ async function runChecks(row) {
     const listingPin = listing && isUsableCoordinate(listing.lat, listing.lng);
     const geoHit = coords && coords.usable !== false && isUsableCoordinate(coords.lat, coords.lng);
     if (listingPin) {
+        // A coordinate we already hold beats a geocode of the district name.
+        // Never trade a known pin for a neighbourhood centroid.
         formatted = formatted || (coords && coords.formatted) || locQuery;
         checks.geocode = { ok: true, formatted, lat, lng, query: locQuery };
     } else if (geoHit) {
@@ -1969,6 +2091,27 @@ async function runChecks(row) {
         lng = null;
         checks.geocode = { ok: false, query: locQuery };
         checks.needs_human.push('location');
+    }
+
+    // How tight is the pin, honestly? A district centroid must never be
+    // presented with the same confidence as a coordinate taken on the plot.
+    if (checks.geocode && checks.geocode.ok) {
+        const { geocodePrecision } = require('./maps');
+        checks.geocode.precision = listingPin
+            ? (listing && listing.pin_precision) || 'block'
+            : geoHit
+              ? geocodePrecision(coords)
+              : 'unknown';
+        checks.geocode.pin_origin = listingPin
+            ? checks.catalog
+                ? 'propabridge_record'
+                : 'advert'
+            : geoHit
+              ? 'geocode'
+              : 'supplied';
+        if (checks.catalog && checks.catalog.pin_source) {
+            checks.geocode.pin_source = checks.catalog.pin_source;
+        }
     }
 
     const havePin = isUsableCoordinate(lat, lng);
@@ -2339,13 +2482,16 @@ function assembleReport(row, ctx) {
             : 'The address resolves inside Nigeria.';
         q1.recommendation = null;
     }
+    const pinPrecision = (checks.geocode && checks.geocode.precision) || null;
     const areaOnlyPin =
         (listing && listing.pin_precision === 'area') ||
         (listing &&
             listing.area &&
             !/\b(plot|street|road|crescent)\b/i.test(String(listing.address || '')));
-    if (locationOk && q1.status === 'Verified' && areaOnlyPin) {
-        q1.finding += ' This is a district-level pin — the advert did not give a street or plot number.';
+    const precisionNote =
+        PIN_PRECISION_NOTE[pinPrecision] || (areaOnlyPin ? PIN_PRECISION_NOTE.district : null);
+    if (locationOk && q1.status === 'Verified' && precisionNote) {
+        q1.finding += ` ${precisionNote}`;
     }
     if (locationOk && street.status === 'ok') {
         q1.finding += ` ${streetViewTextFor(street)}`;
@@ -2452,13 +2598,14 @@ function assembleReport(row, ctx) {
             .map((p) => {
                 const dist =
                     p.distance_m != null && Number(p.distance_m) < AT_PIN_DISTANCE_M
-                        ? 'at pin / unconfirmed'
+                        ? `within ${AT_PIN_DISTANCE_M}m of the pin — not confirmed at the property`
                         : `${p.distance_m}m`;
                 return `${p.name} (${dist})`;
             });
+        const nearTotal = places.count != null ? Number(places.count) : places.places.length;
         q4.status = 'Verified';
         q4.finding = near.length
-            ? `The pin sits in a built-up, serviced area. Nearest recorded landmarks: ${near.join(', ')}.`
+            ? `The pin sits in a built-up, serviced area. Three nearest of ${nearTotal} recorded landmark${nearTotal === 1 ? '' : 's'}: ${near.join(', ')}.`
             : 'The pin sits in a built-up area, but nearby landmark labels were unconfirmed.';
         q4.recommendation = null;
     } else if (places.status === 'complete') {
@@ -2496,7 +2643,11 @@ function assembleReport(row, ctx) {
         sellerName: sellerForSearch(row, listing),
     });
     const surveyVsPin = buildSurveyVsPin({ documents, lat, lng });
-    const competingClaim = buildCompetingClaim({ dupListing, dupPins, samePhotos, sellerRisk });
+    // Our own stock: similar area adverts and earlier jobs at the same pin are
+    // market context. Reused photos under another agent and seller petitions
+    // still count, here as anywhere else.
+    const ownCatalogue = Boolean(checks.catalog);
+    const competingClaim = buildCompetingClaim({ dupListing, dupPins, samePhotos, sellerRisk, ownCatalogue });
     const paymentHygiene = buildPaymentHygiene({
         row,
         listing,
@@ -2724,7 +2875,6 @@ function assembleReport(row, ctx) {
         answers.filter((a) => a.status === 'Evidence found').length +
         sections.filter((s) => s.status === 'Evidence found' && s.key !== 'price').length;
     const hardEvidence = Boolean(cityBlock) || Boolean(vacantVsHouse) || (!locationOk && !listing);
-    const ownCatalogue = Boolean(checks.catalog);
     // Own stock: High risk is reserved for a physical contradiction. A mixed
     // rent/sale band must never brand a Propabridge listing as a scam.
     const highRisk = ownCatalogue
@@ -2821,10 +2971,7 @@ function assembleReport(row, ctx) {
                 .filter((p) => p.status === 'complete')
                 .map((p) => ({
                     url: p.url,
-                    label:
-                        p.scene === 'document' || p.verdict === 'not_a_property'
-                            ? 'Not a listing photo'
-                            : p.concern || (p.scene ? `Listing photo — ${p.scene}` : 'Listing photo'),
+                    label: require('./photoAuthenticity').photoCaption(p),
                 })),
         });
     }
@@ -2846,15 +2993,20 @@ function assembleReport(row, ctx) {
         claimed: (listing && listing.claimed) || claimedArea || row.location_text || null,
         area: claimedArea || null,
         city: claimedCity || null,
-        source: (listing && listing.source) || (listingUrl ? 'Listing URL' : 'Supplied by buyer'),
+        source: checks.catalog
+            ? 'Propabridge'
+            : (listing && listing.source) || (listingUrl ? 'Listing URL' : 'Supplied by buyer'),
         source_url: listingUrl || null,
         listing_type: (listing && listing.listing_type) || null,
         bedrooms: listing && listing.bedrooms,
         bathrooms: listing && listing.bathrooms,
         property_type: listing && listing.property_type,
         price_ngn: listing && listing.price_ngn,
-        price_label: listing && listing.price_ngn ? formatNairaClaim(listing.price_ngn) : null,
+        price_label: askingLabel(listing),
+        price_period: (listing && listing.price_period) || null,
         formatted_address: formatted,
+        pin_precision: (checks.geocode && checks.geocode.precision) || null,
+        pin_precision_note: PIN_PRECISION_NOTE[(checks.geocode && checks.geocode.precision) || ''] || null,
         seller: sellerForSearch(row, listing),
     };
 
@@ -3384,7 +3536,12 @@ function buildInfrastructureSection({ places, street, terrain, disco, footprint 
 
     if (found.length) {
         status = 'Verified';
-        bits.push(`Nearest services: ${found.slice(0, 6).join(', ')}.`);
+        const shown = found.slice(0, 6);
+        bits.push(
+            found.length > shown.length
+                ? `Nearest services (closest ${shown.length} of ${found.length} categories found): ${shown.join(', ')}.`
+                : `Nearest services: ${shown.join(', ')}.`
+        );
     } else if (places && places.status === 'complete') {
         status = 'Evidence found';
         bits.push('No schools, clinics, markets, or filling stations are mapped within reach of this pin. That is normal for a new layout and a real cost if you intend to live there now.');
@@ -3430,7 +3587,8 @@ function buildInfrastructureSection({ places, street, terrain, disco, footprint 
         text: bits.join(' '),
         sources: [],
         viz: {
-            amenities: foundRows.slice(0, 8),
+            amenities: foundRows,
+            amenity_note: `Each row is the nearest mapped example of that category. A point within ${AT_PIN_DISTANCE_M}m of the pin is not confirmed as being at the property.`,
             disco: disco || null,
             road_distance_m: street && street.distance_m != null ? street.distance_m : null,
             night_radiance: terrain && terrain.ok ? terrain.night_radiance ?? null : null,
@@ -4353,6 +4511,11 @@ module.exports = {
     repairLegacyPriceComps,
     overlayCatalogueVerdict,
     isOwnCatalogue,
+    askingLabel,
+    pricePeriod,
+    transactionKind,
+    cataloguePinPrecision,
+    PIN_PRECISION_NOTE,
     firstSentence,
     tidyAdvertArea,
     sellerForSearch,

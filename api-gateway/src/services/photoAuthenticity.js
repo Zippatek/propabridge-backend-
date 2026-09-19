@@ -220,11 +220,29 @@ function photoText(result, photoCount, opts = {}) {
     return `${noun} checked. They look like ordinary photographs of a real property, consistent with the advert.`;
 }
 
+/**
+ * Caption for one photo in the evidence strip.
+ *
+ * `concern` is written by vision for every photo, including the ones it passed,
+ * so printing it unconditionally put "the photo does not provide enough detail
+ * to confirm the specific features" under a finding that said the photos look
+ * like ordinary photographs. Only a photo we actually flagged gets its concern.
+ */
+function photoCaption(p) {
+    if (!p) return 'Listing photo';
+    if (p.scene === 'document' || p.verdict === 'not_a_property') return 'Not a listing photo';
+    const flagged = CAUTION_VERDICTS.has(p.verdict) || p.matches_claim === false;
+    if (flagged && p.concern) return String(p.concern);
+    return p.scene ? `Listing photo — ${p.scene}` : 'Listing photo';
+}
+
 module.exports = {
     MAX_PHOTOS,
     MAX_CANDIDATES,
+    CAUTION_VERDICTS,
     analyzeListingPhotos,
     analyzeOnePhoto,
     photoText,
+    photoCaption,
     isPdfBuffer,
 };

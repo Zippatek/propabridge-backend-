@@ -271,26 +271,58 @@ function pickPrice(text, { sale = true } = {}) {
     const max = 50_000_000_000;
     const plausible = hits.filter((h) => h.value >= min && h.value <= max);
     if (!plausible.length) return null;
-    const annual = plausible.find((h) => /per annum|per year|\/year|outright/i.test(h.ctx));
+    const annual = plausible.find((h) => /per annum|per year|\/\s*year|\/yr|p\.?\s*a\.?/i.test(h.ctx));
     if (annual) return annual.value;
+    const monthly = plausible.find((h) => /per month|\/\s*month|\/mo\b/i.test(h.ctx));
+    if (monthly) return monthly.value;
+    const outright = plausible.find((h) => /outright|sale price|for sale/i.test(h.ctx));
+    if (outright && sale) return outright.value;
     return plausible[0].value;
 }
 
+function usablePageCoord(lat, lng) {
+    const a = Number(lat);
+    const b = Number(lng);
+    if (!Number.isFinite(a) || !Number.isFinite(b)) return null;
+    if (a === 0 && b === 0) return null;
+    if (Math.abs(a) > 90 || Math.abs(b) > 180) return null;
+    return { lat: a, lng: b };
+}
+
+/**
+ * Pull a plot pin from third-party listing HTML when present: JSON-LD geo,
+ * Google Maps links/embeds, marker fields, data-lat attributes, WhatsApp/maps q=.
+ * Does not geocode a district name — only coordinates that were already on the page.
+ */
 function extractListingPin(html) {
     const blob = String(html || '');
-    const quoted = blob.match(
-        /marker_lat(?:&quot;|")\s*:\s*(?:&quot;|")(-?\d+\.\d+)(?:&quot;|")[\s\S]{0,160}?marker_lng(?:&quot;|")\s*:\s*(?:&quot;|")(-?\d+\.\d+)/i
-    );
-    if (quoted) {
-        const lat = Number(quoted[1]);
-        const lng = Number(quoted[2]);
-        if (Number.isFinite(lat) && Number.isFinite(lng)) return { lat, lng };
+    const take = (lat, lng) => usablePageCoord(lat, lng);
+
+    const patterns = [
+        /marker_lat(?:&quot;|")\s*:\s*(?:&quot;|")(-?\d+\.\d+)(?:&quot;|")[\s\S]{0,180}?marker_lng(?:&quot;|")\s*:\s*(?:&quot;|")(-?\d+\.\d+)/i,
+        /["']latitude["']\s*[:=]\s*["']?(-?\d+\.\d+)["']?[\s\S]{0,120}["']longitude["']\s*[:=]\s*["']?(-?\d+\.\d+)/i,
+        /["']lat["']\s*:\s*["']?(-?\d+\.\d+)["']?[\s\S]{0,80}["']lng["']\s*:\s*["']?(-?\d+\.\d+)/i,
+        /data-lat=["'](-?\d+\.\d+)["'][^>]*data-l(?:ng|on)=["'](-?\d+\.\d+)["']/i,
+        /data-latitude=["'](-?\d+\.\d+)["'][^>]*data-longitude=["'](-?\d+\.\d+)["']/i,
+        /google\.com\/maps\/@(-?\d+\.\d+),(-?\d+\.\d+)/i,
+        /google\.com\/maps\?q=(-?\d+\.\d+)\s*,\s*(-?\d+\.\d+)/i,
+        /maps\.google\.com\/(?:maps\?)?(?:.*[?&])?(?:q|ll|query)=(-?\d+\.\d+)\s*,\s*(-?\d+\.\d+)/i,
+        /maps\.app\.goo\.gl[^"'<\s]*[?&]q=(-?\d+\.\d+)\s*,\s*(-?\d+\.\d+)/i,
+        /[?&](?:q|query|ll|center)=(-?\d+\.\d+)%2C(-?\d+\.\d+)/i,
+        /q=loc:(-?\d+\.\d+)\s*,\s*(-?\d+\.\d+)/i,
+        /api\.whatsapp\.com\/send[^"'<\s]*[?&]text=[^"'<\s]*(-?\d+\.\d+)%2C(-?\d+\.\d+)/i,
+    ];
+    for (const re of patterns) {
+        const m = blob.match(re);
+        if (!m) continue;
+        const pin = take(m[1], m[2]);
+        if (pin) return pin;
     }
-    const maps = blob.match(/google\.com\/maps\/@(-?\d+\.\d+),(-?\d+\.\d+)/i);
-    if (maps) {
-        const lat = Number(maps[1]);
-        const lng = Number(maps[2]);
-        if (Number.isFinite(lat) && Number.isFinite(lng)) return { lat, lng };
+    // Google embed: !2d<lng>!3d<lat>
+    const embed = blob.match(/!2d(-?\d+\.\d+)!3d(-?\d+\.\d+)/);
+    if (embed) {
+        const pin = take(embed[2], embed[1]);
+        if (pin) return pin;
     }
     return { lat: null, lng: null };
 }
@@ -494,16 +526,21 @@ function extractPropertyAddress(html, baseUrl) {
 
 function inferIntentFromText(text) {
     const blob = String(text || '');
-    const rent = /\b(for\s+rent|to let|short[- ]?let|per annum|per year|\/year)\b/i.test(blob);
-    const sale = /\b(for\s+sale|available for sale|plots? for sale|outright|land-and-plots-for-sale)\b/i.test(
+    const shortlet = /\bshort[- ]?let\b/i.test(blob);
+    const land = /\b(for sale|plots? for sale|land-and-plots-for-sale)\b/i.test(blob) && /\b(land|plot)\b/i.test(blob);
+    const rent = /\b(for\s+rent|to let|to rent|short[- ]?let|per annum|per year|per month|\/\s*year|\/yr|\/\s*month)\b/i.test(
         blob
     );
+    const sale = /\b(for\s+sale|available for sale|plots? for sale|outright|land-and-plots-for-sale|sale price)\b/i.test(
+        blob
+    );
+    if (shortlet && !sale) return 'rent';
     if (rent && !sale) return 'rent';
-    if (sale && !rent) return 'sale';
+    if (sale && !rent) return land ? 'sale' : 'sale';
     if (rent && sale) {
-        const head = blob.slice(0, 280);
-        if (/\bfor\s+rent\b/i.test(head)) return 'rent';
-        if (/\bfor\s+sale\b/i.test(head)) return 'sale';
+        const head = blob.slice(0, 320);
+        if (/\bfor\s+rent\b|\bto let\b|\bper annum\b|\/\s*year/i.test(head)) return 'rent';
+        if (/\bfor\s+sale\b|\boutright\b/i.test(head)) return 'sale';
         return 'rent';
     }
     return null;
@@ -755,4 +792,5 @@ module.exports = {
     parseNairaAmounts,
     pickPrice,
     extractListingPin,
+    inferIntentFromText,
 };

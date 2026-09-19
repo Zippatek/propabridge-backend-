@@ -137,15 +137,48 @@ const {
 }
 
 {
-    const similarOnly = buildCompetingClaim({
-        dupListing: { status: 'complete', count: 2, listings: [] },
-        dupPins: { status: 'complete', count: 0 },
+    const own = buildCompetingClaim({
+        dupListing: { status: 'complete', count: 6, listings: [] },
+        dupPins: { status: 'complete', count: 2 },
         samePhotos: { status: 'complete', count: 0, matches: [] },
         sellerRisk: { seller: { sources: [] }, estate: { sources: [] } },
+        ownCatalogue: true,
     });
-    assert.ok(/similar properties/i.test(similarOnly.text));
-    assert.ok(/not proof it is the same plot/i.test(similarOnly.text));
-    assert.notStrictEqual(similarOnly.status, 'Evidence found');
+    assert.notStrictEqual(own.status, 'Evidence found');
+    assert.ok(/market context/i.test(own.text));
+    assert.ok(/not a competing claim/i.test(own.text));
+}
+
+// Own stock is not a blanket amnesty: our photos running under someone else's
+// name or price is still a competing-advert signal.
+{
+    const ownWithStolenPhotos = buildCompetingClaim({
+        dupListing: { status: 'complete', count: 6, listings: [] },
+        dupPins: { status: 'complete', count: 2 },
+        samePhotos: {
+            status: 'complete',
+            count: 1,
+            matches: [{ agency_name: 'Sunrise Homes', price: '₦22,000,000' }],
+        },
+        sellerRisk: { seller: { sources: [] }, estate: { sources: [] } },
+        ownCatalogue: true,
+    });
+    assert.strictEqual(ownWithStolenPhotos.status, 'Evidence found');
+    assert.ok(/under another agent or price/i.test(ownWithStolenPhotos.text));
+    assert.ok(/Sunrise Homes/.test(ownWithStolenPhotos.text));
+}
+
+// Our own duplicate record carries no other agent or price — a note, not a finding.
+{
+    const ownDuplicateRecord = buildCompetingClaim({
+        dupListing: { status: 'complete', count: 6, listings: [] },
+        dupPins: { status: 'complete', count: 2 },
+        samePhotos: { status: 'complete', count: 1, matches: [{}] },
+        sellerRisk: { seller: { sources: [] }, estate: { sources: [] } },
+        ownCatalogue: true,
+    });
+    assert.notStrictEqual(ownDuplicateRecord.status, 'Evidence found');
+    assert.ok(/duplicate-listing note/i.test(ownDuplicateRecord.text));
 }
 
 {

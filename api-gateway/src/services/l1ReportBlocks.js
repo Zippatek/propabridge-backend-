@@ -448,7 +448,7 @@ function doubleSaleNewsHits(sellerRisk) {
  * First-class competing-claim / double-sale answer.
  * Hits are a reason to slow down. They are not proof of a second sale.
  */
-function buildCompetingClaim({ dupListing, dupPins, samePhotos, sellerRisk }) {
+function buildCompetingClaim({ dupListing, dupPins, samePhotos, sellerRisk, ownCatalogue = false }) {
     const lookedAt = [
         'other public adverts of the same beds/type/area (PropertyPro, NPC, Jiji)',
         'other Propabridge jobs within 60m of this pin',
@@ -461,9 +461,15 @@ function buildCompetingClaim({ dupListing, dupPins, samePhotos, sellerRisk }) {
 
     const dupCount = dupListing && dupListing.status === 'complete' ? Number(dupListing.count) || 0 : 0;
     if (dupListing && dupListing.status === 'complete' && dupCount > 0) {
-        bits.push(
-            `We found ${dupCount} other public advert${dupCount === 1 ? '' : 's'} for similar properties in this area. That is not proof it is the same plot — compare the prices and the named contact.`
-        );
+        if (ownCatalogue) {
+            bits.push(
+                `There are ${dupCount} similar public advert${dupCount === 1 ? '' : 's'} in this area. On a Propabridge listing that is market context, not evidence of a double sale on this plot.`
+            );
+        } else {
+            bits.push(
+                `We found ${dupCount} other public advert${dupCount === 1 ? '' : 's'} for similar properties in this area. That is not proof it is the same plot — compare the prices and the named contact.`
+            );
+        }
         sources.push(...(dupListing.listings || []));
     } else if (dupListing && dupListing.status === 'complete') {
         bits.push('We did not find another public advert of this same beds/type/area in the portals we searched.');
@@ -473,24 +479,40 @@ function buildCompetingClaim({ dupListing, dupPins, samePhotos, sellerRisk }) {
 
     const pinCount = dupPins && dupPins.status === 'complete' ? Number(dupPins.count) || 0 : 0;
     if (dupPins && dupPins.status === 'complete' && pinCount > 0) {
-        concern = true;
-        bits.push(
-            `We have already run a check on ${pinCount} other job${pinCount === 1 ? '' : 's'} at this same spot. That is not evidence of a double sale, but it is a reason to have your lawyer search the title carefully.`
-        );
+        if (ownCatalogue) {
+            bits.push(
+                `We have already run ${pinCount} other check${pinCount === 1 ? '' : 's'} at this same pin, typically earlier jobs on this same listing. That is not a competing claim.`
+            );
+        } else {
+            concern = true;
+            bits.push(
+                `We have already run a check on ${pinCount} other job${pinCount === 1 ? '' : 's'} at this same spot. That is not evidence of a double sale, but it is a reason to have your lawyer search the title carefully.`
+            );
+        }
     } else if (dupPins && dupPins.status === 'complete') {
         bits.push('No other Propabridge check sits within 60m of this pin.');
     }
 
     const photoCount = samePhotos && samePhotos.status === 'complete' ? Number(samePhotos.count) || 0 : 0;
     if (samePhotos && samePhotos.status === 'complete' && photoCount > 0) {
-        concern = true;
-        const sample = (samePhotos.matches || [])[0];
-        const extra = sample && (sample.agency_name || sample.price)
-            ? ` One match is listed${sample.agency_name ? ` by ${sample.agency_name}` : ''}${sample.price ? ` at ${sample.price}` : ''}.`
-            : '';
-        bits.push(
-            `The same listing photos appear on ${photoCount} other advert${photoCount === 1 ? '' : 's'} in our records, under another agent or price.${extra} That is a competing-advert signal, not proof of a second sale.`
-        );
+        const matches = samePhotos.matches || [];
+        const sample = matches[0];
+        // Someone else advertising our photos at their own price is a real
+        // signal. Our own photos appearing on our own duplicate record is not.
+        const underAnotherParty = matches.some((m) => m && (m.agency_name || m.price));
+        if (ownCatalogue && !underAnotherParty) {
+            bits.push(
+                `The listing photos also appear on ${photoCount} other advert${photoCount === 1 ? '' : 's'} in our records. On our own stock that is a duplicate-listing note, not a double-sale finding.`
+            );
+        } else {
+            concern = true;
+            const extra = sample && (sample.agency_name || sample.price)
+                ? ` One match is listed${sample.agency_name ? ` by ${sample.agency_name}` : ''}${sample.price ? ` at ${sample.price}` : ''}.`
+                : '';
+            bits.push(
+                `The same listing photos appear on ${photoCount} other advert${photoCount === 1 ? '' : 's'} in our records, under another agent or price.${extra} That is a competing-advert signal, not proof of a second sale.`
+            );
+        }
     } else if (samePhotos && samePhotos.status === 'complete') {
         bits.push('These listing photos did not match another advert in our records.');
     }
