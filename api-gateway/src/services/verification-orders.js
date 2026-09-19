@@ -703,6 +703,16 @@ function askingLabel(listing) {
     return `${amount}/${period}`;
 }
 
+/** A catalogue price with its period stated exactly once. */
+function priceWithPeriod(catalog) {
+    const label = String((catalog && catalog.price_label) || '').trim();
+    const base = label || formatNairaClaim(catalog && catalog.price) || 'the recorded price';
+    if (/year|month|annum|\/\s*(yr|mo)\b/i.test(base)) return base;
+    if (catalog && catalog.price_period === 'month') return `${base} per month`;
+    if (catalog && catalog.price_period === 'year') return `${base} per year`;
+    return base;
+}
+
 function buildReportText(row, report) {
     const id = report.identity || {};
     const answers = report.answers && report.answers.length ? report.answers : null;
@@ -1336,6 +1346,10 @@ async function lookupCatalogListing(listingUrl) {
         const details = row.details && typeof row.details === 'object' ? row.details : {};
         row.price_label = details.price_label || null;
         row.pricing_unit = details.pricing_unit || null;
+        // Older rows carry the PB-… reference in details rather than the column.
+        if (!row.property_id && details.external_property_id) {
+            row.property_id = String(details.external_property_id);
+        }
         if (!row.price_label && row.price != null) {
             const { buildListingPriceLabel } = require('../utils/listingPricing');
             row.price_label = buildListingPriceLabel(row.price, row.pricing_unit, row.listing_type);
@@ -2021,7 +2035,8 @@ async function runChecks(row) {
         if (plausibleNaira(cat.price)) listing.price_ngn = Number(cat.price);
         if (cat.price_label) listing.price_text = cat.price_label;
         if (cat.title) listing.title = cat.title;
-        if (cat.neighbourhood) listing.area = cat.neighbourhood;
+        if (cat.neighbourhood || cat.area) listing.area = cat.neighbourhood || cat.area;
+        if (cat.address && !listing.address) listing.address = cat.address;
         if (cat.city && !listing.city) listing.city = cat.city;
         if (cat.bedrooms != null && !listing.bedrooms) listing.bedrooms = Number(cat.bedrooms) || null;
         if (cat.bathrooms != null && !listing.bathrooms) listing.bathrooms = Number(cat.bathrooms) || null;
@@ -2575,14 +2590,18 @@ function assembleReport(row, ctx) {
             : 'The address resolves inside Nigeria.';
         q1.recommendation = null;
     }
-    const pinPrecision = (checks.geocode && checks.geocode.precision) || null;
+    // The landmark resolver already states tightness in metres when it runs.
+    // Only fall back to a geocode-derived note when it did not, so the report
+    // never carries two different answers to "how tight is this pin".
+    const pinPrecision = precisionTier ? null : (checks.geocode && checks.geocode.precision) || null;
     const areaOnlyPin =
         (listing && listing.pin_precision === 'area') ||
         (listing &&
             listing.area &&
             !/\b(plot|street|road|crescent)\b/i.test(String(listing.address || '')));
-    const precisionNote =
-        PIN_PRECISION_NOTE[pinPrecision] || (areaOnlyPin ? PIN_PRECISION_NOTE.district : null);
+    const precisionNote = precisionTier
+        ? null
+        : PIN_PRECISION_NOTE[pinPrecision] || (areaOnlyPin ? PIN_PRECISION_NOTE.district : null);
     if (locationOk && q1.status === 'Verified' && precisionNote) {
         q1.finding += ` ${precisionNote}`;
     }
@@ -3121,8 +3140,8 @@ function assembleReport(row, ctx) {
         price_label: askingLabel(listing),
         price_period: (listing && listing.price_period) || null,
         formatted_address: formatted,
-        pin_precision: (checks.geocode && checks.geocode.precision) || null,
-        pin_precision_note: PIN_PRECISION_NOTE[(checks.geocode && checks.geocode.precision) || ''] || null,
+        pin_precision: pinPrecision,
+        pin_precision_note: precisionNote,
         // How tight the pin is, as distinct from where it came from. This is
         // what the report copy is gated on.
         pin_precision_tier: checks.pin_precision_tier ? checks.pin_precision_tier.tier : null,
@@ -3276,7 +3295,9 @@ function buildSourceSection({ catalog, listing, listingUrl }) {
     const kind = catalog.transaction_kind;
     if (kind === 'rent') {
         bits.push(
-            `Our record holds this as a rental at ${catalog.price_label || naira(catalog.price)}${catalog.price_period === 'month' ? ' per month' : catalog.price_period === 'year' ? ' per year' : ''}, so it is compared against rental evidence only.`
+            // price_label usually already carries the period ("₦15,000,000/year");
+            // only spell it out when the label does not say it.
+            `Our record holds this as a rental at ${priceWithPeriod(catalog)}, so it is compared against rental evidence only.`
         );
     } else if (kind === 'sale') {
         bits.push(`Our record holds this as a sale at ${catalog.price_label || naira(catalog.price)}.`);
