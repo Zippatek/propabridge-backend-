@@ -1,13 +1,9 @@
 const axios = require('axios');
 const { pool } = require('../config/database');
-const crypto = require('crypto');
+const paystack = require('./paystack');
 
 function resolvePaystackSecret() {
-  const secret = process.env.PAYSTACK_SECRET_KEY;
-  if (secret && !secret.includes('mock') && !secret.includes('sk_test_mock')) {
-    return secret;
-  }
-  // Never invent a mock secret — callers must fail loud when payments are attempted.
+  if (paystack.isConfigured()) return paystack.secretKey();
   throw new Error('PAYSTACK_SECRET_KEY is not configured for payments');
 }
 
@@ -29,8 +25,7 @@ class PaymentService {
           metadata,
           callback_url:
             metadata.callback_url ||
-            process.env.PAYSTACK_CALLBACK_URL ||
-            `${process.env.DASHBOARD_PUBLIC_URL || process.env.NEXTAUTH_URL || 'https://app.propabridge.com'}/dashboard/plots`
+            paystack.plotsCallbackUrl()
         },
         {
           headers: {
@@ -154,17 +149,7 @@ class PaymentService {
    * Verify Paystack webhook signature.
    */
   static verifyWebhookSignature(signature, rawBody) {
-    if (!signature || !rawBody) return false;
-    let secret;
-    try {
-      secret = resolvePaystackSecret();
-    } catch {
-      return false;
-    }
-    const hash = crypto.createHmac('sha512', secret)
-                       .update(rawBody)
-                       .digest('hex');
-    return hash === signature;
+    return paystack.verifyWebhookSignature(rawBody, signature);
   }
 }
 

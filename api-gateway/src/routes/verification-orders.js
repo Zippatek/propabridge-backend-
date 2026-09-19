@@ -23,9 +23,10 @@
  */
 
 const express = require('express');
-const crypto = require('crypto');
 const multer = require('multer');
 const svc = require('../services/verification-orders');
+const { verifyWebhookSignature } = require('../services/paystack');
+const { applyChargeSuccess } = require('../services/paystack-dispatch');
 const { verifyFirebaseToken } = require('../middleware/auth');
 
 const publicRouter = express.Router();
@@ -34,7 +35,6 @@ const adminRouter = express.Router();
 const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
 const ADK_SECRET =
     process.env.ADK_INTERNAL_SECRET || process.env.CRON_SECRET || 'propa_cron_secret_v1';
-const PAYSTACK_SECRET = process.env.PAYSTACK_SECRET_KEY || '';
 
 function requireAdmin(req, res, next) {
     if (req.headers['x-admin-token'] === ADMIN_TOKEN) return next();
@@ -71,9 +71,7 @@ function verifyPaystackSignature(req) {
     const raw = Buffer.isBuffer(req.rawBody)
         ? req.rawBody
         : Buffer.from(JSON.stringify(req.body || {}));
-    if (!PAYSTACK_SECRET || !signature) return false;
-    const expected = crypto.createHmac('sha512', PAYSTACK_SECRET).update(raw).digest('hex');
-    return signature === expected;
+    return verifyWebhookSignature(raw, signature);
 }
 
 publicRouter.post('/', async (req, res) => {
@@ -154,8 +152,7 @@ publicRouter.post('/webhooks/paystack', async (req, res) => {
         res.sendStatus(200);
         const event = req.body || {};
         if (event.event !== 'charge.success') return;
-        const reference = event.data && event.data.reference;
-        await svc.applyPaidByReference(reference, event.data);
+        await applyChargeSuccess(event.data);
     } catch (err) {
         console.error('[verification-orders] paystack webhook:', err.message);
         if (!res.headersSent) res.sendStatus(200);
@@ -166,7 +163,10 @@ publicRouter.post('/:publicId/pay', async (req, res) => {
     try {
         const row = await svc.getByPublicId(req.params.publicId);
         if (!row) return res.status(404).json({ error: 'Job not found' });
-        const updated = await svc.initializePayment(row, { email: req.body && req.body.email });
+        const updated = await svc.initializePayment(row, {
+            email: req.body && req.body.email,
+            product: req.body && req.body.product === 'l2' ? 'l2' : 'l1',
+        });
         res.json({
             ok: true,
             order: svc.customerSafeOrder(updated),

@@ -21,7 +21,17 @@
 
 const { pool } = require('../config/database');
 
-/** One row per (capture, shot url) for completed captures. */
+/**
+ * One row per (capture, shot url) for finished captures.
+ *
+ * `status = 'complete'` is the normal marker, but some sessions carry a
+ * completed_at and a full set of shots while their status was never advanced —
+ * Nieltrac Brook (PB-ABJ-58628) is one: completed_at 2026-09-15, eight shots,
+ * a certificate issued off it, status still 'pending'. Those are included only
+ * when Propabridge actually issued an authenticated-capture certificate for the
+ * listing, which is an explicit human/system acceptance of the capture rather
+ * than a guess about a half-finished session.
+ */
 const SHOTS = `
     SELECT ac.id         AS capture_id,
            ac.listing_id AS listing_id,
@@ -30,8 +40,18 @@ const SHOTS = `
       CROSS JOIN LATERAL jsonb_array_elements(
           CASE jsonb_typeof(ac.shots) WHEN 'array' THEN ac.shots ELSE '[]'::jsonb END
       ) AS shot
-     WHERE ac.status = 'complete'
-       AND shot->>'url' ~* '^https?://'
+     WHERE shot->>'url' ~* '^https?://'
+       AND (
+           ac.status = 'complete'
+           OR (
+               ac.completed_at IS NOT NULL
+               AND EXISTS (
+                   SELECT 1 FROM verification_os_certificates c
+                    WHERE c.listing_id = ac.listing_id
+                      AND c.coverage->>'authenticated_capture' = 'true'
+               )
+           )
+       )
 `;
 
 /** Shot URLs that resolve to exactly one property. */
@@ -121,7 +141,7 @@ async function backfillCaptureMedia() {
                        WHERE (s.listing_id ~ '^[0-9]+$' AND p.id::text = s.listing_id)
                           OR (s.listing_id !~ '^[0-9]+$' AND p.property_id = s.listing_id)
                   )) AS unresolved_shots,
-                (SELECT COUNT(*) FROM authenticated_captures WHERE status = 'complete')
+                (SELECT COUNT(DISTINCT capture_id) FROM (${SHOTS}) s2)
                     AS completed_captures
         `);
         const s = statRows[0] || {};

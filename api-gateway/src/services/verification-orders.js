@@ -2,7 +2,7 @@
  * Paid Property Verification — one product, two delivery levels.
  * Not affiliate 5%, not ESV commission.
  *
- * L1 Remote (this week's public SKU): ₦50,000 Nigeria / US$75 diaspora.
+ * L1 Remote (live public SKU): ₦50,000 Nigeria / US$40 diaspora.
  *   Satellite, Maps, Street View, listing scrape, Nova vision, document
  *   consistency, comps, disaster/infra/fraud search.
  * L2 On-site (upsell, custom quote — no public price this week):
@@ -14,20 +14,19 @@
  */
 
 const crypto = require('crypto');
-const https = require('https');
 const { pool } = require('../config/database');
 const { geocode } = require('./maps');
 const { fetchPublicListing } = require('./listingFetch');
 const { evaluateLocationLadder, nearestAreaToPin } = require('./locationConsistency');
+const paystack = require('./paystack');
 
 const PRICE_NGN = 50000;
-const PRICE_USD = 75;
+const PRICE_USD = 40;
 const DASHBOARD_PUBLIC =
     process.env.DASHBOARD_PUBLIC_URL ||
     process.env.NEXTAUTH_URL ||
     'https://app.propabridge.com';
 const WEB_PUBLIC = process.env.WEB_PUBLIC_URL || 'https://propabridge.com';
-const PAYSTACK_SECRET = process.env.PAYSTACK_SECRET_KEY || '';
 
 const STATUSES = [
     'intake',
@@ -48,7 +47,7 @@ const EVIDENCE_STATUSES = [
 ];
 
 function paystackConfigured() {
-    return Boolean(PAYSTACK_SECRET && !PAYSTACK_SECRET.includes('mock'));
+    return paystack.isConfigured();
 }
 
 function publicIdFromUuid(id) {
@@ -59,26 +58,36 @@ function publicIdFromUuid(id) {
 function paymentBlock(row) {
     const extra = (process.env.VERIFICATION_USD_INSTRUCTIONS || '').trim();
     return {
-        bank: 'GTBank',
-        account_name: 'Propabridge',
-        account_number: '3004158365',
+        method: 'card',
         amount_ngn: PRICE_NGN,
         amount_usd: PRICE_USD,
         narration: row.public_id,
+        checkout_url: row.authorization_url || null,
         note: extra || null,
+        // Ops-only fallback — customer UI must not present this as the pay path.
+        bank: 'GTBank',
+        account_name: 'Propabridge',
+        account_number: '3004158365',
     };
 }
 
 function bankTransferInstructions(currency) {
     const extra = (process.env.VERIFICATION_USD_INSTRUCTIONS || '').trim();
     return [
-        'GTBank 3004158365',
-        'Nigeria ₦50,000 · Diaspora US$75',
+        'Pay with card on the report',
+        'Nigeria ₦50,000 · Diaspora US$40',
         extra && currency === 'USD' ? extra : null,
-        'Narration = your job ID.',
+        'Bank transfer only if our team sends it — narration = your job ID.',
     ]
         .filter(Boolean)
         .join(' · ');
+}
+
+function feeLabel(row) {
+    if (row && (row.buyer_type === 'diaspora' || row.currency === 'USD')) {
+        return `US$${PRICE_USD}`;
+    }
+    return '₦50,000';
 }
 
 function isComplexRequest(text) {
@@ -95,7 +104,7 @@ function quoteForBuyerType(buyerType, notesBlob) {
             currency: buyerType === 'diaspora' ? 'USD' : 'NGN',
             amount: null,
             quote_notes:
-                'Complex / development check — we will send a custom quote. Standard remote check is ₦50,000 in Nigeria or US$75 from abroad.',
+                'Complex / development check — we will send a custom quote. Standard remote check is ₦50,000 in Nigeria or US$40 from abroad.',
         };
     }
     if (buyerType === 'diaspora') {
@@ -104,7 +113,7 @@ function quoteForBuyerType(buyerType, notesBlob) {
             currency: 'USD',
             amount: PRICE_USD,
             quote_notes:
-                'Diaspora test price: US$75 for an L1 Remote check. Not title insurance and not an on-site visit. Title still needs a lawyer.',
+                'Diaspora price: US$40 for an L1 Remote check. Not title insurance and not an on-site visit. Title still needs a lawyer.',
         };
     }
     return {
@@ -112,7 +121,7 @@ function quoteForBuyerType(buyerType, notesBlob) {
         currency: 'NGN',
         amount: PRICE_NGN,
         quote_notes:
-            'Nigeria test price: ₦50,000 for an L1 Remote check. Not title insurance and not an on-site visit. Title still needs a lawyer.',
+            'Nigeria price: ₦50,000 for an L1 Remote check. Not title insurance and not an on-site visit. Title still needs a lawyer.',
     };
 }
 
@@ -216,6 +225,25 @@ function normalizeCompetingClaim(claim) {
 }
 
 /**
+ * A yearly rent measured against sale asks (or the reverse) produces an
+ * 8–20× “below market” ratio that is not a finding. Detect that even when a
+ * stored report already stamped type_match: true.
+ */
+function bandLooksCrossIntent(json, price) {
+    const viz = (price && price.viz && typeof price.viz === 'object') ? price.viz : {};
+    const listingType =
+        (json.identity && json.identity.listing_type) || viz.listing_type || null;
+    const ask = Number(viz.ask);
+    const mid = Number(viz.mid);
+    const ratioOk = Number.isFinite(ask) && ask > 0 && Number.isFinite(mid) && mid > 0;
+    const ratio = ratioOk ? Math.max(mid / ask, ask / mid) : 0;
+    if (listingType === 'rent' && ratioOk && mid >= ask * 6) return true;
+    if (listingType === 'sale' && ratioOk && ask >= mid * 6 && mid < 4e7) return true;
+    if (ratio >= 6 && /below the middle of the/.test(price && price.text ? price.text : '')) return true;
+    return false;
+}
+
+/**
  * Reports stored before comparables were split by transaction type can hold a
  * band built from sale adverts measured against a yearly rent, and the
  * "95% below the middle of the band" scam sentence that follows from it. Those
@@ -230,22 +258,23 @@ function repairLegacyPriceComps(json) {
     if (idx < 0) return json;
     const price = sections[idx];
     const viz = price.viz && typeof price.viz === 'object' ? price.viz : {};
-    // Reports written after the fix carry an explicit type_match flag.
-    if (typeof viz.type_match === 'boolean') return json;
-    if (!/below the middle of the band/.test(price.text || '')) return json;
+    const crossIntent = bandLooksCrossIntent(json, price);
+    // Reports written after the first fix carry type_match. That flag was
+    // also stamped true on some mixed rent/sale bands, so a boolean is not
+    // enough to trust the stored comparison.
+    if (typeof viz.type_match === 'boolean' && viz.type_match === true && !crossIntent) return json;
+    if (!crossIntent && !/below the middle of the band/.test(price.text || '')) return json;
 
     const cleaned = String(price.text)
         .replace(
-            /That puts the asking price roughly \d+% below the middle of the band\.\s*A price this far under the market is a common feature of advance-fee and impersonation scams\.\s*Confirm ownership before you send anything\.\s*/,
+            /That puts the asking price roughly \d+% below the middle of the(?: rental)? band\.\s*A price this far under the market is a common feature of advance-fee and impersonation scams\.\s*Confirm ownership before you send anything\.\s*/,
             ''
         )
         .replace(
             /Comparable[\s\S]*?properties sit at [^.]*?\.\s*/,
-            'The comparables behind this report were gathered before we separated rental adverts from sale adverts, so they may not be like-for-like. We have withdrawn the price band rather than show a comparison we cannot stand behind, and we are not treating the price as a finding either way. '
+            'The comparables behind this report mixed rental figures with sale figures, so they are not like-for-like. We have withdrawn the price band rather than show a comparison we cannot stand behind, and we are not treating the price as a finding either way. '
         );
 
-    // Blank the band out of the chart payload too — the Place grid was
-    // rendering a sale band against a yearly rent.
     const repaired = {
         ...price,
         status: 'Could not verify',
@@ -590,7 +619,9 @@ function buildReportText(row, report) {
         'Full report:',
         reportPageUrl(row.public_id, row.estate_name || row.location_text),
         '',
-        `GTBank *${pay.account_number}* · ₦50,000 Nigeria / US$75 diaspora · narration ${pay.narration}`,
+        pay.checkout_url
+            ? `Pay with card: ${pay.checkout_url}`
+            : `Pay with card from the full report. Job ${pay.narration}`,
         L1_FOOTER,
     ]
         .filter((x) => x != null && String(x).trim() !== '')
@@ -611,7 +642,12 @@ function missingSlots(row) {
 }
 
 function paymentHowTo(row) {
-    return `GTBank 3004158365 · Nigeria ₦50,000 · Diaspora US$75 · narration ${row.public_id}`;
+    const fee = feeLabel(row);
+    const url = row.authorization_url;
+    const card = url
+        ? `Pay ${fee} with card: ${url}`
+        : `Open the report and tap Pay with card to pay ${fee}: ${reportPageUrl(row.public_id)}`;
+    return `${card} · Job ${row.public_id}`;
 }
 
 async function getByPublicId(publicId) {
@@ -960,51 +996,16 @@ async function applyQuote(row) {
     return rows[0] || { ...row, ...q, status: nextStatus };
 }
 
-function paystackRequest(path, method, payload) {
-    return new Promise((resolve, reject) => {
-        const data = payload ? JSON.stringify(payload) : null;
-        const req = https.request(
-            {
-                hostname: 'api.paystack.co',
-                path,
-                method,
-                headers: {
-                    Authorization: `Bearer ${PAYSTACK_SECRET}`,
-                    'Content-Type': 'application/json',
-                    ...(data ? { 'Content-Length': Buffer.byteLength(data) } : {}),
-                },
-            },
-            (res) => {
-                let buf = '';
-                res.on('data', (c) => {
-                    buf += c;
-                });
-                res.on('end', () => {
-                    try {
-                        resolve(JSON.parse(buf || '{}'));
-                    } catch {
-                        resolve({ status: false, message: buf });
-                    }
-                });
-            }
-        );
-        req.on('error', reject);
-        if (data) req.write(data);
-        req.end();
-    });
-}
-
-function paystackAmountMinor(amount, currency) {
-    const n = Number(amount);
-    if (!Number.isFinite(n) || n <= 0) return null;
-    return Math.round(n * 100);
-}
-
-async function initializePayment(row, { email } = {}) {
-    if (row.quote_type === 'custom' || row.amount == null) {
+async function initializePayment(row, { email, product } = {}) {
+    const isL2 = product === 'l2';
+    const l1Settled = ['paid', 'in_progress', 'report_ready', 'delivered'].includes(row.status);
+    if (isL2 && !l1Settled) {
+        return initializePayment(row, { email, product: 'l1' });
+    }
+    if (!isL2 && (row.quote_type === 'custom' || row.amount == null)) {
         return row;
     }
-    if (['paid', 'in_progress', 'report_ready', 'delivered'].includes(row.status)) {
+    if (!isL2 && l1Settled) {
         return row;
     }
     const payEmail =
@@ -1013,42 +1014,43 @@ async function initializePayment(row, { email } = {}) {
         (row.contact_phone
             ? `${String(row.contact_phone).replace(/\D/g, '')}@payments.propabridge.com`
             : `verify-${row.public_id.toLowerCase()}@payments.propabridge.com`);
-    const reference = row.paystack_reference || `vo_${row.public_id.replace(/-/g, '')}_${Date.now()}`;
-    const callback = `${DASHBOARD_PUBLIC.replace(/\/$/, '')}/verify/report/${row.public_id}`;
+    const checks = row.checks_json && typeof row.checks_json === 'object' ? row.checks_json : {};
+    const reference = isL2
+        ? checks.l2_paystack_reference || `vo_l2_${row.public_id.replace(/-/g, '')}_${Date.now()}`
+        : row.paystack_reference || `vo_${row.public_id.replace(/-/g, '')}_${Date.now()}`;
+    const callback = paystack.verifyReportCallbackUrl(row.public_id);
 
     let authorizationUrl = null;
-    let currency = row.currency || 'NGN';
-    let amount = Number(row.amount);
+    let currency = isL2 ? 'NGN' : row.currency || 'NGN';
+    let amount = isL2 ? PRICE_NGN : Number(row.amount);
 
     if (paystackConfigured()) {
         const tryInit = async (cur, amt) => {
-            const minor = paystackAmountMinor(amt, cur);
-            const init = await paystackRequest('/transaction/initialize', 'POST', {
-                email: payEmail,
-                amount: minor,
-                reference,
-                currency: cur,
-                callback_url: callback,
-                metadata: {
-                    product: 'property_verification',
-                    public_id: row.public_id,
-                    order_id: row.id,
-                    buyer_type: row.buyer_type,
+            try {
+                return await paystack.initializeTransaction({
+                    email: payEmail,
+                    amount: amt,
+                    reference,
+                    currency: cur,
                     callback_url: callback,
-                },
-            });
-            return init;
+                    metadata: {
+                        product: isL2 ? 'l2_onsite' : 'property_verification',
+                        public_id: row.public_id,
+                        order_id: row.id,
+                        buyer_type: row.buyer_type,
+                        callback_url: callback,
+                    },
+                });
+            } catch (err) {
+                return { status: false, message: err.message };
+            }
         };
 
         let init = await tryInit(currency, amount);
         if (!init?.status && currency === 'USD') {
             // Nigerian Paystack accounts are often NGN-only. Keep the USD quote on the
-            // order; collect ₦50,000 via Paystack and note reconciliation for ops.
+            // order; collect ₦50,000 via Paystack if USD initialize is rejected.
             init = await tryInit('NGN', PRICE_NGN);
-            if (init?.status) {
-                currency = 'NGN';
-                amount = PRICE_NGN;
-            }
         }
         if (init?.status && init.data?.authorization_url) {
             authorizationUrl = init.data.authorization_url;
@@ -1057,18 +1059,34 @@ async function initializePayment(row, { email } = {}) {
         }
     }
 
+    if (isL2) {
+        const nextChecks = {
+            ...checks,
+            l2_paystack_reference: reference,
+            l2_authorization_url: authorizationUrl || checks.l2_authorization_url || null,
+        };
+        const { rows } = await pool.query(
+            `UPDATE verification_orders SET
+                authorization_url = COALESCE($2, authorization_url),
+                checks_json = $3::jsonb,
+                updated_at = NOW()
+             WHERE id = $1
+             RETURNING *`,
+            [row.id, authorizationUrl, JSON.stringify(nextChecks)]
+        );
+        return rows[0];
+    }
+
     const { rows } = await pool.query(
         `UPDATE verification_orders SET
             paystack_reference = $2,
             authorization_url = COALESCE($3, authorization_url),
             payment_provider = 'paystack',
             payment_status = CASE WHEN $3 IS NOT NULL THEN 'initialized' ELSE payment_status END,
-            currency = $4,
-            amount = $5,
             updated_at = NOW()
          WHERE id = $1
          RETURNING *`,
-        [row.id, reference, authorizationUrl, currency, amount]
+        [row.id, reference, authorizationUrl]
     );
     return rows[0];
 }
@@ -1095,12 +1113,39 @@ async function markPaid(row, { by = 'admin', note = null, provider = 'manual' } 
 
 async function applyPaidByReference(reference, webhookData) {
     if (!reference) return null;
+    const meta = (webhookData && webhookData.metadata) || {};
+    const isL2 =
+        meta.product === 'l2_onsite' || String(reference).includes('vo_l2_');
     const { rows } = await pool.query(
-        `SELECT * FROM verification_orders WHERE paystack_reference = $1 LIMIT 1`,
-        [reference]
+        `SELECT * FROM verification_orders
+          WHERE paystack_reference = $1
+             OR checks_json->>'l2_paystack_reference' = $1
+             OR public_id = $2
+          ORDER BY CASE
+            WHEN paystack_reference = $1 THEN 0
+            WHEN checks_json->>'l2_paystack_reference' = $1 THEN 1
+            ELSE 2
+          END
+          LIMIT 1`,
+        [reference, meta.public_id || null]
     );
     if (!rows[0]) return null;
     const row = rows[0];
+    if (isL2) {
+        const { rows: updated } = await pool.query(
+            `UPDATE verification_orders SET
+                checks_json = checks_json || jsonb_build_object('l2_paystack_charge', $2::jsonb, 'l2_paid_at', $3::text),
+                updated_at = NOW()
+             WHERE id = $1
+             RETURNING *`,
+            [
+                row.id,
+                JSON.stringify({ reference, paid_at: webhookData?.paid_at || new Date().toISOString() }),
+                webhookData?.paid_at || new Date().toISOString(),
+            ]
+        );
+        return updated[0];
+    }
     if (row.payment_status === 'success' || row.payment_status === 'marked_paid') return row;
     const { rows: updated } = await pool.query(
         `UPDATE verification_orders SET
@@ -1771,6 +1816,12 @@ async function runChecks(row) {
         listing.propabridge_listing = true;
         if (cat.transaction_kind) listing.listing_type = cat.transaction_kind;
         if (cat.price_period) listing.price_period = cat.price_period;
+        const catLat = Number(cat.latitude);
+        const catLng = Number(cat.longitude);
+        if (Number.isFinite(catLat) && Number.isFinite(catLng) && Math.abs(catLat) > 0.5 && Math.abs(catLng) > 0.5) {
+            listing.lat = catLat;
+            listing.lng = catLng;
+        }
         if (plausibleNaira(cat.price)) listing.price_ngn = Number(cat.price);
         if (cat.price_label) listing.price_text = cat.price_label;
         if (cat.title) listing.title = cat.title;
@@ -2967,6 +3018,39 @@ function buildPriceSection({ asking, internal, publicComps, area, listingType, p
     if (!plausibleNaira(high)) high = null;
     if (!plausibleNaira(mid)) mid = null;
 
+    // Refuse a band that cannot be the same unit as the ask (rent ₦15m/yr
+    // vs sale ₦200m–₦350m). Never emit the 95%-below scam sentence from that.
+    if (ask && mid) {
+        const ratio = Math.max(Number(mid) / Number(ask), Number(ask) / Number(mid));
+        const rentVsSaleScale =
+            (listingType === 'rent' && Number(mid) >= Number(ask) * 6) ||
+            (listingType === 'sale' && Number(ask) >= Number(mid) * 6 && Number(mid) < 4e7) ||
+            (!listingType && ratio >= 8);
+        if (rentVsSaleScale) {
+            const kindWord = listingType === 'rent' ? 'rental' : listingType === 'sale' ? 'sale' : 'like-for-like';
+            return {
+                key: 'price',
+                label: 'Price against the area',
+                status: 'Could not verify',
+                text: `The advert asks ${naira(ask)}${unit}. The figures we pulled for this area sit on a different scale (around ${naira(mid)}), which usually means sale prices were mixed with rent, or the other way around. We did not build a ${kindWord} band, and we are not treating the asking price as a finding either way.`,
+                sources: [],
+                viz: {
+                    ask,
+                    low: null,
+                    high: null,
+                    mid: null,
+                    sample_n: 0,
+                    band: null,
+                    thin: false,
+                    comps: [],
+                    type_match: false,
+                    listing_type: listingType || null,
+                    price_period: pricePeriod || null,
+                },
+            };
+        }
+    }
+
     if (!ask && !mid) {
         return {
             key: 'price',
@@ -3088,7 +3172,7 @@ function buildPriceSection({ asking, internal, publicComps, area, listingType, p
             comps: comps.slice(0, 10),
             // True only when every comparable behind the band is the same
             // transaction type as the subject. The verdict gate reads this.
-            type_match: true,
+            type_match: Boolean(listingType),
             listing_type: listingType || null,
             price_period: pricePeriod || null,
         },
@@ -4036,7 +4120,7 @@ async function sprintMetrics() {
 
 function intakePrompt(missing, row) {
     const feeHint =
-        'Nigeria test price ₦50,000. Diaspora test price US$75. Complex / development checks are quoted. L1 Remote is an independent check of the advert. It is not title insurance and not an on-site visit. Title still needs a lawyer.';
+        'Nigeria ₦50,000. Diaspora US$40. Pay with card on the report. Complex / development checks are quoted. L1 Remote is an independent check of the advert. It is not title insurance and not an on-site visit. Title still needs a lawyer.';
     if (!missing.length) {
         return {
             kind: 'quoted',
@@ -4052,7 +4136,7 @@ function intakePrompt(missing, row) {
             'Send the listing link and/or photos of the property (gate, street, building, any documents you already have).',
         seller: 'Who is selling or showing it? Name, phone, and agency if any. (Optional — type skip if you do not have it.)',
         buyer_type:
-            'Are you buying from *inside Nigeria* or from *abroad* (diaspora)? This sets the fee: ₦50,000 vs US$75.',
+            'Are you buying from *inside Nigeria* or from *abroad* (diaspora)? This sets the fee: ₦50,000 vs US$40.',
     };
     const first = missing[0];
     const intro =
@@ -4109,6 +4193,7 @@ module.exports = {
     normalizePhone,
     assembleReport,
     buildPriceSection,
+    repairLegacyPriceComps,
     firstSentence,
     tidyAdvertArea,
     sellerForSearch,

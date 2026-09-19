@@ -127,7 +127,12 @@ async function certificatePhotos(listingId) {
     if (!listingId) return [];
     try {
         const sessions = await captures.listForListing(listingId);
-        const complete = (sessions || []).filter((s) => s.status === 'complete');
+        // Only ever called for a certificate that already records an
+        // authenticated capture, so a session that finished but never had its
+        // status advanced still counts. Sessions that never finished do not.
+        const complete = (sessions || []).filter(
+            (s) => s.status === 'complete' || (s.completedAt && (s.shots || []).length > 0)
+        );
         const out = [];
         for (const s of complete) {
             for (const shot of s.shots || []) {

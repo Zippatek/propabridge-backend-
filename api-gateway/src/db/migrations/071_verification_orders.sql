@@ -1,6 +1,6 @@
 -- ── 071. Paid Property Verification commercial orders ────────────────────────
 -- Third SKU (not affiliate 5%, not ESV firm commission).
--- Pilot: ₦50,000 Nigeria / US$75 diaspora / custom quote for complex checks.
+-- Live: ₦50,000 Nigeria / US$40 diaspora / custom quote for complex checks.
 -- Additive and idempotent.
 
 CREATE TABLE IF NOT EXISTS verification_orders (

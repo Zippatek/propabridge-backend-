@@ -273,7 +273,7 @@ app.get('/api-status', async (req, res) => {
     paystack: (() => {
       const key = process.env.PAYSTACK_SECRET_KEY || '';
       if (key && !key.includes('mock')) return 'configured';
-      return 'missing — PAYSTACK_SECRET_KEY required for plot payments';
+      return 'missing — PAYSTACK_SECRET_KEY required for Verify and plot payments';
     })(),
     calendar: (() => {
       const hasRefresh = Boolean(process.env.GOOGLE_CALENDAR_REFRESH_TOKEN);

@@ -4,7 +4,7 @@
 'use strict';
 
 const assert = require('assert');
-const { assembleReport, buildPriceSection } = require('./verification-orders');
+const { assembleReport, buildPriceSection, paymentHowTo } = require('./verification-orders');
 
 function baseRow() {
     return {
@@ -173,6 +173,78 @@ function baseCtx(overrides) {
     assert.ok(!/sit at ₦51\.(?:\s|$)/.test(served.summary));
     assert.ok(!/about 25\.(?:\s|$)/.test(served.summary));
     assert.strictEqual(served.competing_claim.status, 'Could not verify');
+}
+
+{
+    const { buildPriceSection, customerReport } = require('./verification-orders');
+    const mixed = buildPriceSection({
+        asking: 15000000,
+        listingType: 'rent',
+        pricePeriod: 'year',
+        internal: {
+            status: 'complete',
+            opinion: {
+                sample_size: 5,
+                suggested_low_ngn: 200000000,
+                suggested_median_ngn: 275000000,
+                suggested_high_ngn: 350000000,
+            },
+        },
+        publicComps: { status: 'not_run' },
+        area: 'Durumi',
+    });
+    assert.strictEqual(mixed.status, 'Could not verify');
+    assert.strictEqual(mixed.viz.type_match, false);
+    assert.ok(!/95%/.test(mixed.text));
+    assert.ok(!/advance-fee/.test(mixed.text));
+    assert.ok(/per year/.test(mixed.text));
+
+    const served = customerReport({
+        public_id: 'VO-0F47814A',
+        report_json: {
+            verdict: 'High risk',
+            recommendation: 'Critical discrepancies detected.',
+            identity: { listing_type: 'rent', price_label: '₦15,000,000 / year' },
+            answers: [],
+            sections: [
+                {
+                    key: 'price',
+                    status: 'Evidence found',
+                    text:
+                        'The advert asks ₦15.0m per year. Comparable Durumi sale properties sit at ₦200m – ₦350m across 5 comparables, based on our own verified listings in this city. That puts the asking price roughly 95% below the middle of the band. A price this far under the market is a common feature of advance-fee and impersonation scams. Confirm ownership before you send anything.',
+                    viz: {
+                        ask: 15000000,
+                        low: 200000000,
+                        high: 350000000,
+                        mid: 275000000,
+                        type_match: true,
+                        listing_type: 'rent',
+                    },
+                },
+            ],
+        },
+    });
+    assert.notStrictEqual(served.verdict, 'High risk');
+    const price = (served.sections || []).find((s) => s.key === 'price');
+    assert.ok(price);
+    assert.strictEqual(price.status, 'Could not verify');
+    assert.ok(!/95% below/.test(price.text));
+    assert.ok(!/advance-fee/.test(price.text));
+}
+
+{
+    const withLink = paymentHowTo({
+        public_id: 'VO-E88C9481',
+        currency: 'NGN',
+        authorization_url: 'https://checkout.paystack.com/abc',
+    });
+    assert.ok(/Pay ₦50,000 with card: https:\/\/checkout.paystack.com\/abc/.test(withLink));
+    assert.ok(!/^GTBank/.test(withLink));
+    const withoutLink = paymentHowTo({ public_id: 'VO-E88C9481', currency: 'USD' });
+    assert.ok(/Pay with card/.test(withoutLink));
+    assert.ok(/US\$40/.test(withoutLink));
+    assert.ok(!/bank transfer on request/.test(withoutLink));
+    assert.ok(!/GTBank/.test(withoutLink));
 }
 
 console.log('verification-orders.test.js ok');

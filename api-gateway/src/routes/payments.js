@@ -3,6 +3,7 @@ const router = express.Router();
 const PaymentService = require('../services/payment.service');
 const { pool } = require('../config/database');
 const { proxyRoute } = require('../middleware/route-contracts');
+const { applyChargeSuccess } = require('../services/paystack-dispatch');
 
 const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
 
@@ -100,12 +101,10 @@ router.post('/webhook', express.raw({ type: 'application/json' }), async (req, r
 
   const event = req.body;
   if (event.event === 'charge.success') {
-    const reference = event.data && event.data.reference;
     try {
-      const vo = require('../services/verification-orders');
-      await vo.applyPaidByReference(reference, event.data);
+      await applyChargeSuccess(event.data);
     } catch (e) {
-      console.error('[payments webhook] verification order apply failed:', e.message);
+      console.error('[payments webhook] apply failed:', e.message);
     }
   } else if (event.event === 'assign.success') {
     console.log('✅ Virtual account assigned:', event.data.account_number);
