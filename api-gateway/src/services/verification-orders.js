@@ -2042,10 +2042,15 @@ async function runChecks(row) {
         if (cat.bathrooms != null && !listing.bathrooms) listing.bathrooms = Number(cat.bathrooms) || null;
         if (cat.property_type && !listing.property_type) listing.property_type = cat.property_type;
         if (cat.size_sqm && !listing.size_sqm) listing.size_sqm = cat.size_sqm;
-        // Our own gallery, not a scrape of our own page. A scrape of
-        // propabridge.com returns theme chrome as often as it returns the real
-        // photos, and the photo check then reads the wrong images.
-        if (Array.isArray(cat.images) && cat.images.length) listing.images = cat.images.slice();
+        // Our own gallery first: a scrape of propabridge.com returns theme
+        // chrome as often as it returns the real photos. The scraped set stays
+        // on as fallback candidates, because a property_media row can point at
+        // a CDN object that no longer exists and that must not blank the
+        // photo check entirely.
+        if (Array.isArray(cat.images) && cat.images.length) {
+            const scraped = Array.isArray(listing.images) ? listing.images : [];
+            listing.images = [...cat.images, ...scraped.filter((u) => !cat.images.includes(u))];
+        }
     }
 
     // Outside adverts: fall back to reading the transaction type off the page.
@@ -2219,6 +2224,7 @@ async function runChecks(row) {
         samePhotosEnv,
         lensEnv,
         placesSearchEnv,
+        photoProvenanceEnv,
     ] = await Promise.all([
         runCheck('street_view', () => {
             if (!havePin) return { status: 'not_run', note: 'no map pin', images: [] };
@@ -2329,6 +2335,22 @@ async function runChecks(row) {
             const { placesSearch } = require('./webSearch');
             return placesSearch(query, { budget: searchBudget });
         }, { timeoutMs: 15000 }),
+        // Perceptual hash against our own records plus a reverse image search.
+        // Runs at every precision tier: whether the pictures belong to this
+        // property has nothing to do with whether we placed the pin.
+        runCheck('photo_provenance', () => {
+            const { analyzeAdvertPhotoProvenance } = require('./advertPhotoProvenance');
+            return analyzeAdvertPhotoProvenance({
+                db: pool,
+                photoUrls,
+                // Our own stock matching our own records is a duplicate-listing
+                // note. Never stamp a pasted third-party advert as safe
+                // because our catalogue is.
+                ownCatalogue: Boolean(checks.catalog),
+                budget: searchBudget,
+                listingId: row.listing_id || row.property_id || null,
+            });
+        }, { timeoutMs: 25000 }),
     ]);
 
     const street = record('street_view', streetEnv) || { status: 'not_run', images: [] };
@@ -2370,6 +2392,13 @@ async function runChecks(row) {
     checks.agency = agency;
     const samePhotos = record('same_photos', samePhotosEnv) || { status: 'not_run', count: 0, matches: [] };
     checks.same_photos = samePhotos;
+    checks.photo_provenance = record('photo_provenance', photoProvenanceEnv) || {
+        status: 'Could not verify',
+        independent_of_pin: true,
+        text: 'The advert photo check did not complete for this order.',
+        rows: [],
+        web_hits: [],
+    };
     const lensSearch = record('lens_search', lensEnv) || { status: 'not_run' };
     checks.lens_search = lensSearch;
     const placesSearch = record('places_search', placesSearchEnv) || { status: 'not_run' };
@@ -2452,6 +2481,39 @@ async function runChecks(row) {
         checks.pin_precision_tier = null;
     }
 
+    // NIPOST AVS. Off by default and it calls nothing: there is no partner
+    // agreement, so there is no address-verification claim to make. Ops can
+    // see the integration state; buyers see nothing until it returns data.
+    try {
+        const nipost = require('./nipostAvs');
+        checks.nipost_avs_internal = nipost.integrationState();
+        if (nipost.shouldAttempt()) {
+            const result = await nipost.lookup({
+                address: formatted || row.address,
+                state: row.state,
+                lga: row.lga,
+            });
+            checks.nipost_avs_internal = { ...checks.nipost_avs_internal, result };
+            const note = nipost.customerFacingNote(result);
+            // Null means print nothing at all, not print an empty section.
+            if (note) checks.nipost_avs_note = note;
+        }
+    } catch (e) {
+        console.warn('[verification-orders] NIPOST AVS state unavailable:', e.message);
+    }
+
+    // What the geo path actually cost this order. Ops-facing: it is how we
+    // know a ₦50,000 job stayed inside its API budget.
+    try {
+        const { plannedSequence, configured: geoConfigured } = require('./perOrderGeoPath');
+        checks.geo_api_path_internal = {
+            maps_key_present: geoConfigured(),
+            planned: plannedSequence(),
+        };
+    } catch {
+        /* ops metadata only */
+    }
+
     if (row.lat !== lat || row.lng !== lng) {
         await pool
             .query(`UPDATE verification_orders SET lat = $2, lng = $3, updated_at = NOW() WHERE id = $1`, [
@@ -2496,6 +2558,7 @@ async function runChecks(row) {
         publicComps,
         agency,
         samePhotos,
+        photoProvenance: checks.photo_provenance,
     });
 }
 
@@ -2524,6 +2587,7 @@ function assembleReport(row, ctx) {
         publicComps = { status: 'not_run' },
         agency = { status: 'not_run' },
         samePhotos = { status: 'not_run', count: 0, matches: [] },
+        photoProvenance = { status: 'Could not verify', independent_of_pin: true, text: null, rows: [], web_hits: [] },
     } = ctx;
 
     // One gate for every location-dependent claim in this report. The tier
@@ -2874,6 +2938,19 @@ function assembleReport(row, ctx) {
                       ? 'Photo analysis did not complete'
                       : null,
         },
+        {
+            // Deliberately listed regardless of precision tier. A stolen photo
+            // set is worth knowing about even when we could not place the pin.
+            key: 'photo_provenance',
+            label: 'Do these photos appear anywhere else?',
+            state:
+                photoProvenance.status === 'Evidence found'
+                    ? 'attention'
+                    : photoProvenance.status === 'Verified'
+                      ? 'pass'
+                      : 'not_run',
+            note: photoProvenance.status === 'Could not verify' ? 'Photo comparison did not complete' : null,
+        },
         { key: 'surroundings', label: 'Access and surroundings', state: places.status === 'complete' ? (places.places.length ? 'pass' : 'attention') : 'not_run' },
         { key: 'price', label: 'Asking price against area comparables', state: sectionState(sections, 'price') },
         { key: 'environment', label: 'Flood, erosion and demolition exposure', state: sectionState(sections, 'environment') },
@@ -3091,6 +3168,16 @@ function assembleReport(row, ctx) {
             status: 'withheld',
             text: `We did not place this property precisely enough to describe what is standing on it. ${(checks.landmark && checks.landmark.wording) || ''}`.trim(),
             images: [],
+        });
+    }
+    if (photoProvenance && photoProvenance.text) {
+        evidence.push({
+            kind: 'photo_provenance',
+            label: photoProvenance.label || 'Do these photos appear anywhere else?',
+            status: photoProvenance.status === 'Could not verify' ? 'not_run' : 'ok',
+            text: sanitizeCustomerText(photoProvenance.text),
+            images: [],
+            sources: photoProvenance.sources || [],
         });
     }
     if (photos.status === 'complete' && photos.photos.length && !photos.not_property_media) {

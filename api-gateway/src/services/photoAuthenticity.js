@@ -15,7 +15,9 @@
 'use strict';
 
 const MAX_PHOTOS = 3;
-const MAX_CANDIDATES = 8;
+// Candidates, not analyses. A dead CDN object costs one 404 and no vision
+// call, so the budget has to allow for a stale gallery ahead of good photos.
+const MAX_CANDIDATES = 12;
 
 function isPdfBuffer(buf) {
     return Boolean(buf && buf.length >= 4 && buf.subarray(0, 4).toString('ascii') === '%PDF');
