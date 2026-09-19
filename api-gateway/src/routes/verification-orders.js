@@ -7,11 +7,14 @@
  *   POST /verification-orders/:publicId/pay
  *   POST /verification-orders/:publicId/media
  *   POST /verification-orders/:publicId/request-l2
+ *   POST /verification-orders/:publicId/feedback
+ *   GET  /verification-orders/:publicId/feedback
  *   POST /verification-orders/webhooks/paystack
  *
  * Admin / ADK:
  *   GET    /admin/verification-orders
  *   GET    /admin/verification-orders/sprint
+ *   GET    /admin/verification-orders/feedback
  *   PUT    /admin/verification-sprint
  *   GET    /admin/verification-orders/:id
  *   PATCH  /admin/verification-orders/:id
@@ -24,6 +27,7 @@
 
 const express = require('express');
 const multer = require('multer');
+const rateLimit = require('express-rate-limit');
 const svc = require('../services/verification-orders');
 const { verifyWebhookSignature } = require('../services/paystack');
 const { applyChargeSuccess } = require('../services/paystack-dispatch');
@@ -52,6 +56,16 @@ function requireCustomerOrAdk(req, res, next) {
     if (tok === ADMIN_TOKEN || tok === ADK_SECRET) return next();
     return verifyFirebaseToken(req, res, next);
 }
+
+const feedbackLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 20,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Too many feedback submissions. Try again later.' },
+    validate: { xForwardedForHeader: false, trustProxy: false, keyGeneratorIpFallback: false },
+    keyGenerator: (req) => req.ip || 'anonymous',
+});
 
 const mediaUpload = multer({
     storage: multer.memoryStorage(),
@@ -108,9 +122,20 @@ publicRouter.get('/mine', requireCustomerOrAdk, async (req, res) => {
         const email = (req.user && req.user.email) || req.query.email;
         const phone = (req.user && req.user.phone) || req.query.phone;
         const rows = await svc.listOrdersForContact({ email, phone, limit: 50 });
+        const orders = [];
+        for (const row of rows) {
+            const order = svc.customerSafeOrder(row, { includeReport: true });
+            try {
+                const fb = await svc.getL1Feedback(row.public_id);
+                if (fb) order.l1_feedback = { ...svc.l1FeedbackPublicSummary(fb), comment: fb.comment || null };
+            } catch (fbErr) {
+                console.warn('[verification-orders] l1 feedback mine:', fbErr.message);
+            }
+            orders.push(order);
+        }
         res.json({
             ok: true,
-            orders: rows.map((row) => svc.customerSafeOrder(row, { includeReport: true })),
+            orders,
         });
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -135,9 +160,16 @@ publicRouter.get('/public/:publicId', async (req, res) => {
         const includeReport = ['report_ready', 'delivered', 'needs_human', 'in_progress', 'paid'].includes(
             row.status
         );
+        const order = svc.customerSafeOrder(row, { includeReport });
+        try {
+            const fb = await svc.getL1Feedback(row.public_id);
+            if (fb) order.l1_feedback = svc.l1FeedbackPublicSummary(fb);
+        } catch (fbErr) {
+            console.warn('[verification-orders] l1 feedback attach:', fbErr.message);
+        }
         res.json({
             ok: true,
-            order: svc.customerSafeOrder(row, { includeReport }),
+            order,
         });
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -216,6 +248,37 @@ publicRouter.post('/:publicId/media', requireCustomerOrAdk, maybeMultipartFiles,
     }
 });
 
+publicRouter.post('/:publicId/feedback', feedbackLimiter, async (req, res) => {
+    try {
+        const row = await svc.saveL1Feedback(req.params.publicId, req.body || {});
+        res.status(201).json({
+            ok: true,
+            feedback: svc.l1FeedbackPublicSummary(row),
+        });
+    } catch (err) {
+        if (err && err.status) {
+            return res.status(err.status).json({ error: err.message });
+        }
+        console.error('[verification-orders] feedback save:', err.message);
+        res.status(500).json({ error: 'Could not save feedback' });
+    }
+});
+
+publicRouter.get('/:publicId/feedback', async (req, res) => {
+    try {
+        const existing = await svc.getByPublicId(req.params.publicId);
+        if (!existing) return res.status(404).json({ error: 'Job not found' });
+        const fb = await svc.getL1Feedback(existing.public_id);
+        res.json({
+            ok: true,
+            submitted: Boolean(fb),
+            feedback: svc.l1FeedbackPublicSummary(fb),
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
 publicRouter.post('/:publicId/request-l2', requireCustomerOrAdk, async (req, res) => {
     try {
         const existing = await svc.getByPublicId(req.params.publicId);
@@ -262,6 +325,15 @@ adminRouter.get('/sprint', requireAdkOrAdmin, async (_req, res) => {
     try {
         const metrics = await svc.sprintMetrics();
         res.json({ ok: true, ...metrics });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+adminRouter.get('/feedback', requireAdkOrAdmin, async (req, res) => {
+    try {
+        const rows = await svc.listL1Feedback({ limit: req.query.limit });
+        res.json({ ok: true, count: rows.length, feedback: rows });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }

@@ -4,7 +4,7 @@
 'use strict';
 
 const assert = require('assert');
-const { assembleReport, buildPriceSection, paymentHowTo } = require('./verification-orders');
+const { assembleReport, buildPriceSection, paymentHowTo, normalizeL1FeedbackInput } = require('./verification-orders');
 
 function baseRow() {
     return {
@@ -288,6 +288,22 @@ function baseCtx(overrides) {
     assert.ok(/US\$40/.test(withoutLink));
     assert.ok(!/bank transfer on request/.test(withoutLink));
     assert.ok(!/GTBank/.test(withoutLink));
+}
+
+{
+    const yes = normalizeL1FeedbackInput({ helpful: true });
+    assert.strictEqual(yes.helpful, true);
+    assert.strictEqual(yes.comment, null);
+    const no = normalizeL1FeedbackInput({ helpful: false, comment: '  Missing street view  ' });
+    assert.strictEqual(no.helpful, false);
+    assert.strictEqual(no.comment, 'Missing street view');
+    let threw = false;
+    try {
+        normalizeL1FeedbackInput({});
+    } catch (err) {
+        threw = err.status === 400;
+    }
+    assert.ok(threw);
 }
 
 console.log('verification-orders.test.js ok');

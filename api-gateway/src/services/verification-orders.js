@@ -4199,6 +4199,82 @@ async function sprintMetrics() {
     };
 }
 
+function normalizeL1FeedbackInput(body = {}) {
+    if (body.helpful !== true && body.helpful !== false) {
+        const err = new Error('Say whether the report was helpful.');
+        err.status = 400;
+        throw err;
+    }
+    const comment = body.comment != null ? String(body.comment).trim().slice(0, 2000) : '';
+    const userEmail =
+        body.user_email && String(body.user_email).trim().includes('@')
+            ? String(body.user_email).trim().slice(0, 255)
+            : null;
+    const userId = body.user_id ? String(body.user_id).trim().slice(0, 64) : null;
+    return {
+        helpful: Boolean(body.helpful),
+        comment: comment || null,
+        userEmail,
+        userId,
+    };
+}
+
+async function saveL1Feedback(publicId, body = {}) {
+    const id = String(publicId || '').trim().toUpperCase();
+    const row = await getByPublicId(id);
+    if (!row) {
+        const err = new Error('Job not found');
+        err.status = 404;
+        throw err;
+    }
+    const input = normalizeL1FeedbackInput(body);
+    const { rows } = await pool.query(
+        `INSERT INTO verification_order_feedback (public_id, helpful, comment, user_email, user_id)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (public_id) DO UPDATE SET
+            helpful = EXCLUDED.helpful,
+            comment = COALESCE(EXCLUDED.comment, verification_order_feedback.comment),
+            user_email = COALESCE(EXCLUDED.user_email, verification_order_feedback.user_email),
+            user_id = COALESCE(EXCLUDED.user_id, verification_order_feedback.user_id),
+            updated_at = NOW()
+         RETURNING id, public_id, helpful, comment, user_email, user_id, created_at, updated_at`,
+        [row.public_id, input.helpful, input.comment, input.userEmail, input.userId]
+    );
+    return rows[0];
+}
+
+async function getL1Feedback(publicId) {
+    const id = String(publicId || '').trim().toUpperCase();
+    if (!id) return null;
+    const { rows } = await pool.query(
+        `SELECT id, public_id, helpful, comment, user_email, user_id, created_at, updated_at
+         FROM verification_order_feedback WHERE public_id = $1 LIMIT 1`,
+        [id]
+    );
+    return rows[0] || null;
+}
+
+async function listL1Feedback({ limit = 200 } = {}) {
+    const { rows } = await pool.query(
+        `SELECT f.id, f.public_id, f.helpful, f.comment, f.user_email, f.user_id,
+                f.created_at, f.updated_at, o.location_text, o.status AS order_status
+         FROM verification_order_feedback f
+         LEFT JOIN verification_orders o ON o.public_id = f.public_id
+         ORDER BY COALESCE(f.updated_at, f.created_at) DESC
+         LIMIT $1`,
+        [Math.min(Number(limit) || 200, 500)]
+    );
+    return rows;
+}
+
+function l1FeedbackPublicSummary(fb) {
+    if (!fb) return null;
+    return {
+        helpful: Boolean(fb.helpful),
+        submitted_at: fb.updated_at || fb.created_at || null,
+    };
+}
+
 function intakePrompt(missing, row) {
     const feeHint =
         'Nigeria ₦50,000. Diaspora was US$75 — now US$40 for the same L1 Remote check. Pay with card on the report. Complex / development checks are quoted. L1 Remote is an independent check of the advert. It is not title insurance and not an on-site visit. Title still needs a lawyer.';
@@ -4283,4 +4359,9 @@ module.exports = {
     readableVerifyUrl,
     sanitizeCustomerText,
     L1_FOOTER,
+    normalizeL1FeedbackInput,
+    saveL1Feedback,
+    getL1Feedback,
+    listL1Feedback,
+    l1FeedbackPublicSummary,
 };
