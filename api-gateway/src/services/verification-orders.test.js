@@ -201,10 +201,16 @@ function baseCtx(overrides) {
 
     const served = customerReport({
         public_id: 'VO-0F47814A',
+        listing_url: 'https://propabridge.com/properties-details/4-bedroom-terrace-duplex-durumi-abuja',
         report_json: {
             verdict: 'High risk',
             recommendation: 'Critical discrepancies detected.',
-            identity: { listing_type: 'rent', price_label: '₦15,000,000 / year' },
+            identity: {
+                listing_type: 'rent',
+                price_label: '₦15,000,000 / year',
+                source: 'propabridge_catalog',
+                source_url: 'https://propabridge.com/properties-details/4-bedroom-terrace-duplex-durumi-abuja',
+            },
             answers: [],
             sections: [
                 {
@@ -221,15 +227,52 @@ function baseCtx(overrides) {
                         listing_type: 'rent',
                     },
                 },
+                {
+                    key: 'environment',
+                    status: 'Evidence found',
+                    text: 'Demolition or building-approval enforcement has been reported in this area.',
+                },
+                {
+                    key: 'source',
+                    status: 'Verified',
+                    text: 'This advert is a Propabridge listing.',
+                    viz: { source: 'Propabridge', property_id: 'PB-ABJ-0099', capture_photos: 3 },
+                },
             ],
         },
     });
     assert.notStrictEqual(served.verdict, 'High risk');
+    assert.strictEqual(served.verdict, 'Clear');
+    assert.ok(/Capture-verified by Propabridge/i.test(served.recommendation));
+    assert.ok(!/Critical discrepancies/i.test(served.recommendation));
     const price = (served.sections || []).find((s) => s.key === 'price');
     assert.ok(price);
     assert.strictEqual(price.status, 'Could not verify');
     assert.ok(!/95% below/.test(price.text));
     assert.ok(!/advance-fee/.test(price.text));
+}
+
+{
+    const { customerReport } = require('./verification-orders');
+    const thirdParty = customerReport({
+        public_id: 'VO-THIRDPARTY',
+        listing_url: 'https://jiji.ng/abuja/houses-apartments-for-sale/scam-listing',
+        report_json: {
+            verdict: 'High risk',
+            recommendation: 'Critical discrepancies detected between the seller’s claims and the physical/digital reality. A formal legal review is required before proceeding.',
+            identity: { source: 'Listing URL', source_url: 'https://jiji.ng/abuja/houses-apartments-for-sale/scam-listing' },
+            answers: [
+                {
+                    key: 'matches',
+                    status: 'Evidence found',
+                    finding: 'The photos do not match the pin — they contradict the advertised building.',
+                },
+            ],
+            sections: [],
+        },
+    });
+    assert.strictEqual(thirdParty.verdict, 'High risk');
+    assert.ok(/Critical discrepancies/i.test(thirdParty.recommendation));
 }
 
 {

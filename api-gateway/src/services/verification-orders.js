@@ -244,12 +244,84 @@ function bandLooksCrossIntent(json, price) {
 }
 
 /**
+ * Physical contradictions that can still justify High risk after a bad price
+ * band is withdrawn. Flood notes, mixed comps, and "demolition reported in the
+ * catchment" are not in this list.
+ */
+function hasHardPhysicalContradiction(json) {
+    const answers = Array.isArray(json && json.answers) ? json.answers : [];
+    for (const a of answers) {
+        if (!a || a.status !== 'Evidence found') continue;
+        const blob = `${a.key || ''} ${a.finding || ''} ${a.recommendation || ''}`;
+        if (a.key === 'exists' && /wrong city|different city|does not match the (claimed )?city|not in the city/i.test(blob)) {
+            return true;
+        }
+        if (a.key === 'matches' && /do not match|contradict|not the advertised|does not depict|stock photo/i.test(blob)) {
+            return true;
+        }
+        if (a.key === 'development' && /no structure|vacant|bare land|does not match the claim/i.test(blob)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function isOwnCatalogue(row, json) {
+    const urls = [
+        row && row.listing_url,
+        json && json.identity && json.identity.source_url,
+        row && row.location_text,
+    ]
+        .filter(Boolean)
+        .map(String);
+    if (urls.some((u) => /propabridge\.com\/properties-details\//i.test(u))) return true;
+    const src = json && json.identity && json.identity.source;
+    if (src && /propabridge_catalog|^Propabridge$/i.test(String(src))) return true;
+    const sourceSec = Array.isArray(json && json.sections)
+        ? json.sections.find((s) => s && s.key === 'source')
+        : null;
+    if (sourceSec && sourceSec.viz && (sourceSec.viz.source === 'Propabridge' || sourceSec.viz.property_id)) {
+        return true;
+    }
+    return false;
+}
+
+function catalogueSafeCopy(json) {
+    const sourceSec = Array.isArray(json.sections) ? json.sections.find((s) => s && s.key === 'source') : null;
+    const capture = Number((sourceSec && sourceSec.viz && sourceSec.viz.capture_photos) || 0);
+    if (capture > 0) {
+        return {
+            verdict: 'Clear',
+            recommendation:
+                'Capture-verified by Propabridge. Authenticated on-site photos are on file. This is a Propabridge listing — not title insurance. A lawyer still confirms ownership before you pay.',
+        };
+    }
+    return {
+        verdict: 'Clear',
+        recommendation:
+            'Verified by Propabridge. Price, rent versus sale, and location were read from our listing record. This is not title insurance. A lawyer still confirms ownership before you pay.',
+    };
+}
+
+/**
+ * Marketing surfaces (Ask / Verify cards, listing trust) must not replay a
+ * stale High risk headline on our own catalogue. Third-party pasted adverts
+ * are left alone.
+ */
+function overlayCatalogueVerdict(row, json) {
+    if (!json || !isOwnCatalogue(row, json)) return json;
+    if (hasHardPhysicalContradiction(json)) return json;
+    const copy = catalogueSafeCopy(json);
+    return { ...json, verdict: copy.verdict, recommendation: copy.recommendation };
+}
+
+/**
  * Reports stored before comparables were split by transaction type can hold a
  * band built from sale adverts measured against a yearly rent, and the
  * "95% below the middle of the band" scam sentence that follows from it. Those
  * rows are not regenerated, so the misleading sentence is removed on read and
- * the band is marked unverified. A verdict that rests on nothing but that
- * sentence is stepped down to Caution — genuine findings are left alone.
+ * the band is marked unverified. A verdict that rests on that sentence is
+ * stepped down — leftover environment notes are not High risk on their own.
  */
 function repairLegacyPriceComps(json) {
     const sections = Array.isArray(json.sections) ? json.sections : null;
@@ -285,22 +357,21 @@ function repairLegacyPriceComps(json) {
     const nextSections = sections.slice();
     nextSections[idx] = repaired;
 
-    const otherAttention = nextSections.some((s) => s && s.key !== 'price' && s.status === 'Evidence found');
-    const answerAttention = (json.answers || []).some((a) => a && a.status === 'Evidence found');
+    const nextJson = { ...json, sections: nextSections };
     let verdict = json.verdict;
     let recommendation = json.recommendation;
-    if (verdict === 'High risk' && !otherAttention && !answerAttention) {
+    if (verdict === 'High risk' && !hasHardPhysicalContradiction(nextJson)) {
         verdict = 'Caution';
         recommendation =
             'The only item that pushed this report to high risk was a price comparison we can no longer stand behind: it measured this advert against comparables of a different transaction type. Open questions remain — resolve them with the seller, and have a lawyer confirm title before paying.';
     }
 
-    return { ...json, sections: nextSections, verdict, recommendation };
+    return { ...nextJson, verdict, recommendation };
 }
 
 function customerReport(row) {
     const rawJson = row.report_json && typeof row.report_json === 'object' ? row.report_json : {};
-    const json = repairLegacyPriceComps(rawJson);
+    const json = overlayCatalogueVerdict(row, repairLegacyPriceComps(rawJson));
     const pay = json.payment && typeof json.payment === 'object' ? json.payment : paymentBlock(row);
     const report = {
         job_id: row.public_id,
@@ -2653,26 +2724,36 @@ function assembleReport(row, ctx) {
         answers.filter((a) => a.status === 'Evidence found').length +
         sections.filter((s) => s.status === 'Evidence found' && s.key !== 'price').length;
     const hardEvidence = Boolean(cityBlock) || Boolean(vacantVsHouse) || (!locationOk && !listing);
-    const highRisk = hardEvidence || (priceFarUnder && nonPriceAttention > 0);
+    const ownCatalogue = Boolean(checks.catalog);
+    // Own stock: High risk is reserved for a physical contradiction. A mixed
+    // rent/sale band must never brand a Propabridge listing as a scam.
+    const highRisk = ownCatalogue
+        ? hardEvidence
+        : hardEvidence || (priceFarUnder && nonPriceAttention > 0);
     const sectionAttention = sections.filter((s) => s.status === 'Evidence found').length;
     const attention = answers.filter((a) => a.status === 'Evidence found').length + sectionAttention;
     const unverified = answers.filter((a) => a.status === 'Could not verify').length;
 
-    // Being our own listing is evidence, not an exemption: it is reported in the
-    // Source section and it removes the "we could not read the advert" class of
-    // doubt, but it never overwrites a real finding.
+    // Being our own listing is provenance, not a title search. It still never
+    // overwrites a real physical finding.
     let verdict;
     if (highRisk) verdict = 'High risk';
+    else if (ownCatalogue && !hardEvidence) verdict = 'Clear';
     else if (attention > 0 || unverified > 1) verdict = 'Caution';
     else if (unverified === 1) verdict = 'Caution';
     else verdict = 'Clear';
 
+    const catalogueCopy = ownCatalogue && verdict === 'Clear' ? catalogueSafeCopy({
+        sections: sourceSection ? [sourceSection] : [],
+    }) : null;
     const recommendation =
         verdict === 'High risk'
             ? 'Critical discrepancies detected between the seller’s claims and the physical/digital reality. A formal legal review is required before proceeding.'
-            : verdict === 'Caution'
-              ? 'Open questions detected. Resolve with the seller or request an L2 On-site inspection before paying.'
-              : 'Physical and digital records align with the advert. Proceed with standard legal title verification before closing.';
+            : catalogueCopy
+              ? catalogueCopy.recommendation
+              : verdict === 'Caution'
+                ? 'Open questions detected. Resolve with the seller or request an L2 On-site inspection before paying.'
+                : 'Physical and digital records align with the advert. Proceed with standard legal title verification before closing.';
 
     // Executive summary: the two or three lines a buyer forwards to family.
     const headlineItems = [
@@ -4194,6 +4275,8 @@ module.exports = {
     assembleReport,
     buildPriceSection,
     repairLegacyPriceComps,
+    overlayCatalogueVerdict,
+    isOwnCatalogue,
     firstSentence,
     tidyAdvertArea,
     sellerForSearch,
