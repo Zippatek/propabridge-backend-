@@ -36,8 +36,51 @@ const ROOFTOP_PROVENANCE = ['capture_gps', 'field_gps', 'ops_verified', 'manual'
 
 /** Nearest pano beyond this is not "facing the property". */
 const STREET_VIEW_FACING_M = 40;
-/** Beyond this, street imagery is not evidence of this property at all. */
+/** Beyond this, street imagery is not evidence of THIS property (plot grain). */
 const STREET_VIEW_EVIDENCE_M = 150;
+/** Neighbourhood street photos around an area pin — not a plot facing shot. */
+const STREET_VIEW_NEIGHBOURHOOD_M = 1200;
+
+/** Neighbourhood / zone Places types that can lift a district pin to block. */
+const NEIGHBOURHOOD_PLACE_TYPES = new Set([
+    'neighborhood',
+    'neighbourhood',
+    'sublocality',
+    'sublocality_level_1',
+    'sublocality_level_2',
+    'colloquial_area',
+]);
+
+/**
+ * Plot claims need a street/rooftop pin. Area claims are honest at district
+ * and block: they describe the named place, never this house.
+ */
+const AREA_CLAIMS = [
+    'describe_district',
+    'price_plausibility',
+    'non_location_checks',
+    'area_satellite_context',
+    'area_building_outlines',
+    'amenity_distances_from_area',
+    'neighbourhood_street_imagery',
+    'flood_press_area',
+    'distances_from_landmark',
+];
+const PLOT_CLAIMS = [
+    'name_building',
+    'footprint_area',
+    'roof_and_structure',
+    'frontage',
+    'amenity_distances_from_pin',
+    'street_view_facing',
+    'satellite_structure_description',
+    'gate_and_street_description',
+    'specific_structure',
+    'unit_within_compound',
+    'unit_within_terrace',
+    'facing_the_property',
+    'roof_count',
+];
 
 const TIER_META = {
     rooftop: {
@@ -78,6 +121,14 @@ const TIER_META = {
             'name_anchoring_landmark',
             'candidate_count',
             'distances_from_landmark',
+            'amenity_distances_from_area',
+            'area_satellite_context',
+            'area_building_outlines',
+            'neighbourhood_street_imagery',
+            'flood_press_area',
+            'price_plausibility',
+            'non_location_checks',
+            'describe_district',
         ],
         must_not: [
             'specific_structure',
@@ -89,6 +140,8 @@ const TIER_META = {
             'unit_within_compound',
             'unit_within_terrace',
             'name_building',
+            'facing_the_property',
+            'roof_count',
         ],
     },
     district: {
@@ -98,6 +151,12 @@ const TIER_META = {
             'describe_district',
             'price_plausibility',
             'non_location_checks',
+            'amenity_distances_from_area',
+            'distances_from_landmark',
+            'area_satellite_context',
+            'area_building_outlines',
+            'neighbourhood_street_imagery',
+            'flood_press_area',
         ],
         must_not: [
             'satellite_structure_description',
@@ -109,7 +168,6 @@ const TIER_META = {
             'amenity_distances_from_pin',
             'specific_structure',
             'name_building',
-            'distances_from_landmark',
         ],
     },
     unresolved: {
@@ -189,6 +247,7 @@ function derivePinPrecisionTier(input = {}) {
         relationCapTier = null,
         districtKnown = false,
         regionRadiusM = null,
+        neighbourhoodPoi = false,
         decisiveCandidate = false,
     } = input;
 
@@ -225,16 +284,22 @@ function derivePinPrecisionTier(input = {}) {
         }
     }
 
-    // ── Block. A landmark resolved and the region is block-sized. ───────────
+    // ── Block. A landmark / neighbourhood POI resolved. Empty building stores
+    // (GRID3/Overture not loaded) must not trap us at district: the named
+    // place is still tighter than the district centroid.
     if (tier === 'unresolved' && landmarkResolved) {
-        const setOk = candidateCount == null || (candidateCount >= 2 && candidateCount <= 20);
-        const sizeOk = regionRadiusM == null || Number(regionRadiusM) <= 400;
+        const buildingsUnknown = candidateCount == null || Number(candidateCount) === 0;
+        const setOk = buildingsUnknown || (Number(candidateCount) >= 1 && Number(candidateCount) <= 40);
+        const sizeLimit = neighbourhoodPoi ? 2000 : 800;
+        const sizeOk = regionRadiusM == null || Number(regionRadiusM) <= sizeLimit;
         if (setOk && sizeOk) {
             tier = 'block';
             reasons.push(
-                candidateCount != null
-                    ? `landmark resolved and the described area narrows to ${candidateCount} candidate buildings`
-                    : 'landmark resolved and the described area intersects a single settlement block',
+                neighbourhoodPoi
+                    ? 'named neighbourhood or zone resolved inside the district; we still cannot say which plot'
+                    : buildingsUnknown
+                      ? 'landmark resolved; independent building outlines were empty, so we stay at the landmark not the roof'
+                      : `landmark resolved and the described area narrows to ${candidateCount} candidate buildings`,
             );
         }
     }
@@ -284,11 +349,35 @@ function derivePinPrecisionTier(input = {}) {
     };
 }
 
+function isNeighbourhoodPlace(place) {
+    if (!place) return false;
+    const types = []
+        .concat(place.types || [])
+        .concat(place.primary_type || place.primaryType || [])
+        .map((t) => String(t || '').toLowerCase());
+    if (types.some((t) => NEIGHBOURHOOD_PLACE_TYPES.has(t))) return true;
+    const name = String(place.display_name || place.displayName || place.name || '');
+    return /\b(zone|quarter|layout|extension)\b/i.test(name) && !/\bcadastral\b/i.test(name);
+}
+
+/** plot = this house; area = the named district / landmark; none = unplaced. */
+function claimGrain(tierResult) {
+    const t = (tierResult && tierResult.tier) || (typeof tierResult === 'string' ? tierResult : null);
+    if (t === 'rooftop' || t === 'street') return 'plot';
+    if (t === 'block' || t === 'district') return 'area';
+    return 'none';
+}
+
 /** Is a given claim permitted at this tier? The report layer asks this. */
 function mayClaim(tierResult, claimKey) {
     if (!tierResult) return false;
     if ((tierResult.must_not || []).includes(claimKey)) return false;
-    return (tierResult.may || []).includes(claimKey);
+    if ((tierResult.may || []).includes(claimKey)) return true;
+    const grain = claimGrain(tierResult);
+    if (grain === 'area' && AREA_CLAIMS.includes(claimKey) && !PLOT_CLAIMS.includes(claimKey)) {
+        return true;
+    }
+    return false;
 }
 
 /**
@@ -298,27 +387,35 @@ function mayClaim(tierResult, claimKey) {
  * misleading thing the old report printed, so the distance decides the words
  * and beyond 150 m the frame is not shown at all.
  */
-function streetViewCaption(distanceM, tierResult) {
+function streetViewCaption(distanceM, tierResult, originName) {
     const d = Number(distanceM);
     if (!Number.isFinite(d)) {
         return { show: false, caption: null, reason: 'no_distance' };
     }
-    if (d > STREET_VIEW_EVIDENCE_M) {
+    const grain = claimGrain(tierResult);
+    const origin = originName ? String(originName).trim() : null;
+    const canFace =
+        grain === 'plot' &&
+        d <= STREET_VIEW_FACING_M &&
+        mayClaim(tierResult, 'street_view_facing');
+    if (canFace) {
+        return { show: true, caption: 'Facing the property', reason: 'pano_at_pin' };
+    }
+    const areaLimit = grain === 'plot' ? STREET_VIEW_EVIDENCE_M : STREET_VIEW_NEIGHBOURHOOD_M;
+    if (d > areaLimit) {
         return {
             show: false,
             caption: null,
             reason: 'pano_too_far_to_be_evidence',
-            note: `The nearest street imagery is about ${Math.round(d)}m away, which is too far to show you anything about this property.`,
+            note: `The nearest street imagery is about ${Math.round(d)}m away, which is too far to show you anything about this ${grain === 'plot' ? 'property' : 'area'}.`,
         };
     }
-    if (d > STREET_VIEW_FACING_M || !mayClaim(tierResult, 'street_view_facing')) {
-        return {
-            show: true,
-            caption: `Nearest street imagery in the area, ${Math.round(d)}m from our pin`,
-            reason: d > STREET_VIEW_FACING_M ? 'pano_beyond_facing_distance' : 'tier_forbids_facing',
-        };
-    }
-    return { show: true, caption: 'Facing the property', reason: 'pano_at_pin' };
+    const from = origin ? `${origin} pin` : 'area pin';
+    return {
+        show: true,
+        caption: `Neighbourhood street imagery, about ${Math.round(d)}m from the ${from} — not facing this property`,
+        reason: grain === 'plot' ? 'pano_beyond_facing_distance' : 'neighbourhood_street_imagery',
+    };
 }
 
 /**
@@ -330,11 +427,22 @@ function amenityDistancePolicy(tierResult, landmarkName) {
     if (mayClaim(tierResult, 'amenity_distances_from_pin')) {
         return { mode: 'from_pin', note: null };
     }
-    if (landmarkName && mayClaim(tierResult, 'distances_from_landmark')) {
+    const origin = landmarkName ? String(landmarkName).trim() : '';
+    const areaOk =
+        origin &&
+        (mayClaim(tierResult, 'distances_from_landmark') ||
+            mayClaim(tierResult, 'amenity_distances_from_area'));
+    if (areaOk) {
         return {
-            mode: 'from_landmark',
-            landmark: landmarkName,
-            note: `Distances below are measured from ${landmarkName}, the landmark this advert is anchored to — not from the property, which we have not placed precisely.`,
+            mode: 'from_area',
+            landmark: origin,
+            note: `Distances below are measured from the ${origin} centroid — not from this property’s gate. We have not placed the plot.`,
+        };
+    }
+    if (claimGrain(tierResult) === 'none') {
+        return {
+            mode: 'suppressed',
+            note: 'We have not placed this property on a map, so we are not printing distances to a school or hospital.',
         };
     }
     return {
@@ -382,12 +490,18 @@ module.exports = {
     ROOFTOP_PROVENANCE,
     STREET_VIEW_FACING_M,
     STREET_VIEW_EVIDENCE_M,
+    STREET_VIEW_NEIGHBOURHOOD_M,
+    NEIGHBOURHOOD_PLACE_TYPES,
+    AREA_CLAIMS,
+    PLOT_CLAIMS,
     STANDING_FOOTER,
     tierIndex,
     weaker,
     isRooftopProvenance,
     derivePinPrecisionTier,
     mayClaim,
+    claimGrain,
+    isNeighbourhoodPlace,
     streetViewCaption,
     amenityDistancePolicy,
     locationWording,

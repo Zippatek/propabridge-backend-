@@ -41,6 +41,7 @@ const {
     streetViewCaption,
     unresolvedAsk,
     STANDING_FOOTER,
+    isNeighbourhoodPlace,
 } = require('./pinPrecisionTier');
 const roads = require('./roads');
 
@@ -148,7 +149,7 @@ async function resolveLandmarkPin(input = {}, opts = {}) {
             tier,
             wording: locationWording(tier, { districtName: district.name }),
             ask: unresolvedAsk(),
-            amenity_policy: amenityDistancePolicy(tier, null),
+            amenity_policy: amenityDistancePolicy(tier, district.name),
             stopped_at: 'no_landmark_resolved',
         });
     }
@@ -202,7 +203,13 @@ async function resolveLandmarkPin(input = {}, opts = {}) {
         usable.length > 1
             ? intersectRegions(usable, { districtPolygon: district.polygon })
             : usable.length === 1
-              ? clipToDistrict(usable[0], district.polygon)
+              ? (() => {
+                    const clipped = clipToDistrict(usable[0], district.polygon);
+                    if (clipped && clipped.empty && isNeighbourhoodPlace(landmarks.resolved[0])) {
+                        return usable[0];
+                    }
+                    return clipped;
+                })()
               : null;
 
     if (region && region.empty && usable.length > 1) {
@@ -319,6 +326,7 @@ async function resolveLandmarkPin(input = {}, opts = {}) {
         relationCapTier: region.cap_tier,
         districtKnown: true,
         regionRadiusM: region.radius_m,
+        neighbourhoodPoi: isNeighbourhoodPlace(anchorLandmark),
         decisiveCandidate: ranking.decisive,
     });
 
@@ -358,8 +366,8 @@ async function resolveLandmarkPin(input = {}, opts = {}) {
             radiusM: region.radius_m,
         }),
         refusal_sentence: ranking.decisive ? null : refusalSentence(ranking, anchorName),
-        amenity_policy: amenityDistancePolicy(tier, anchorName),
-        street_view_caption: streetViewCaption(svDistance, tier),
+        amenity_policy: amenityDistancePolicy(tier, anchorName || district.name),
+        street_view_caption: streetViewCaption(svDistance, tier, anchorName || district.name),
         ask: tier.tier === 'unresolved' || tier.tier === 'district' ? unresolvedAsk() : null,
         attributions: [...new Set(base.attributions)],
         stopped_at: null,

@@ -46,6 +46,11 @@ function shouldRunPinDependentImagery({ havePin, pinSource, geocodePrecision }) 
     return true;
 }
 
+/** Satellite, Street View, Nearby, footprints as AREA context — any usable pin. */
+function shouldRunAreaContextImagery({ havePin }) {
+    return Boolean(havePin);
+}
+
 function advertTextFromRows(property, verification) {
     return [
         verification && verification.address_line,
@@ -143,6 +148,7 @@ async function applyListingAccuracy(db, { listingId, verificationId } = {}) {
         geocode_precision: null,
         have_pin: false,
         run_pin_imagery: false,
+        run_area_imagery: false,
         catalogue_pin_precision: null,
         price_period: null,
         rent_year_patched: false,
@@ -176,6 +182,7 @@ async function applyListingAccuracy(db, { listingId, verificationId } = {}) {
             pinSource,
             geocodePrecision: out.geocode_precision,
         });
+        out.run_area_imagery = shouldRunAreaContextImagery({ havePin: out.have_pin });
 
         const geoBudget = createGeoBudget();
         const { resolveLandmarkPin } = require('./landmark');
@@ -203,8 +210,12 @@ async function applyListingAccuracy(db, { listingId, verificationId } = {}) {
             coverage_caveat: resolved.coverage_caveat,
             candidate_count: resolved.ranking ? resolved.ranking.count : null,
         };
+        const amenityOrigin =
+            (resolved.anchor_landmark && resolved.anchor_landmark.name) ||
+            (resolved.district && resolved.district.name) ||
+            null;
         out.amenity_policy = resolved.amenity_policy
-            || amenityDistancePolicy(resolved.tier, resolved.anchor_landmark && resolved.anchor_landmark.name);
+            || amenityDistancePolicy(resolved.tier, amenityOrigin);
 
         if (resolved.tier && resolved.tier.tier) {
             await stampPinPrecisionTier(db, property.id, resolved.tier).catch(() => {});
@@ -223,7 +234,7 @@ async function applyListingAccuracy(db, { listingId, verificationId } = {}) {
             out.pin_stamp_reason = stamped && stamped.reason;
         }
 
-        if (out.run_pin_imagery && out.have_pin && out.amenity_policy && out.amenity_policy.mode !== 'suppress') {
+        if (out.run_area_imagery && out.have_pin && out.amenity_policy && out.amenity_policy.mode !== 'suppressed') {
             const nearby = await nearbyCandidates(property.latitude, property.longitude, geoBudget, {
                 radiusM: 1500,
                 maxResults: 20,
@@ -237,7 +248,7 @@ async function applyListingAccuracy(db, { listingId, verificationId } = {}) {
         } else {
             out.amenities = {
                 status: 'not_run',
-                note: out.run_pin_imagery ? 'amenity_distances_gated' : 'pin_too_coarse',
+                note: out.run_area_imagery ? 'amenity_distances_gated' : 'pin_too_coarse',
                 mode: out.amenity_policy ? out.amenity_policy.mode : 'suppress',
             };
         }
@@ -311,6 +322,7 @@ function queueListingAccuracy(db, opts) {
 module.exports = {
     cataloguePinPrecision,
     shouldRunPinDependentImagery,
+    shouldRunAreaContextImagery,
     shouldBuyStreetImagery,
     ensureCatalogueRentYear,
     applyListingAccuracy,

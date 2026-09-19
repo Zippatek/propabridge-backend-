@@ -46,6 +46,10 @@ test('pin-dependent imagery still runs for capture GPS even if a district name w
         false,
     );
     assert.strictEqual(
+        require('./listingAccuracy').shouldRunAreaContextImagery({ havePin: true }),
+        true,
+    );
+    assert.strictEqual(
         shouldRunPinDependentImagery({
             havePin: false,
             pinSource: 'geocode',

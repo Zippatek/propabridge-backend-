@@ -54,7 +54,22 @@ const LANDMARK_STOP = new Set([
     'the', 'a', 'an', 'road', 'street', 'close', 'avenue', 'way', 'crescent',
     'estate', 'abuja', 'lagos', 'nigeria', 'fct', 'district', 'area', 'axis',
     'side', 'main', 'new', 'old', 'phase', 'zone', 'express', 'expressway',
+    'cadastral',
 ]);
+
+/** Named zones / quarters that are tighter than a district, even without "along". */
+const KNOWN_NEIGHBOURHOODS = [
+    'Diplomatic Zone',
+    'Three Arms Zone',
+    'Central Area',
+    'Wuse Zone 1',
+    'Wuse Zone 2',
+    'Wuse Zone 3',
+    'Wuse Zone 4',
+    'Wuse Zone 5',
+    'Wuse Zone 6',
+    'Wuse Zone 7',
+];
 
 const NIGERIAN_STATES = [
     'Abia', 'Adamawa', 'Akwa Ibom', 'Anambra', 'Bauchi', 'Bayelsa', 'Benue',
@@ -166,6 +181,51 @@ function extractLandmarks(text) {
         if (seen.has(key)) continue;
         seen.add(key);
         out.push({ name, relation, source: 'text' });
+        if (out.length >= 4) break;
+    }
+    return out;
+}
+
+/**
+ * Neighbourhood / zone names that sit inside a district (Diplomatic Zone
+ * Asokoro) with no relation word. These must still go to Places Text Search
+ * rather than being collapsed into a district geocode of Asokoro alone.
+ */
+function extractNeighbourhoodLandmarks(text, districtName) {
+    const blob = clean(text);
+    if (!blob) return [];
+    const out = [];
+    const seen = new Set();
+    const push = (name) => {
+        const n = titleish(name);
+        if (!isUsableLandmarkName(n)) return;
+        if (districtName && n.toLowerCase() === String(districtName).toLowerCase()) return;
+        if (/^cadastral\b/i.test(n)) return;
+        const key = n.toLowerCase();
+        if (seen.has(key)) return;
+        seen.add(key);
+        out.push({ name: n, relation: null, source: 'text', kind: 'neighbourhood' });
+    };
+    const sorted = [...KNOWN_NEIGHBOURHOODS].sort((a, b) => b.length - a.length);
+    for (const n of sorted) {
+        if (new RegExp(`\\b${n.replace(/\s+/g, '\\s+')}\\b`, 'i').test(blob)) push(n);
+    }
+    const zoneRe = /\b((?:[A-Z][A-Za-z]+(?:\s+|$)){1,3}Zone)\b/g;
+    let m;
+    while ((m = zoneRe.exec(blob)) !== null) {
+        if (!/^cadastral\b/i.test(m[1])) push(m[1]);
+    }
+    return out.slice(0, 3);
+}
+
+function mergeLandmarkLists(primary, extra) {
+    const out = [...(primary || [])];
+    const seen = new Set(out.map((l) => String(l.name || '').toLowerCase()));
+    for (const l of extra || []) {
+        const key = String(l.name || '').toLowerCase();
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        out.push(l);
         if (out.length >= 4) break;
     }
     return out;
@@ -314,7 +374,13 @@ function extractDeterministic(text) {
         lga: null, // LGA is almost never written in an advert; abstain rather than infer.
         district: extractDistrict(blob),
         street: extractStreet(blob),
-        landmarks: extractLandmarks(blob),
+        landmarks: (() => {
+            const district = extractDistrict(blob);
+            return mergeLandmarkLists(
+                extractLandmarks(blob),
+                extractNeighbourhoodLandmarks(blob, district),
+            );
+        })(),
         estate_name: extractEstate(blob),
         plot_ref: extractPlotRef(blob),
         cadastral_zone: extractCadastralZone(blob),
@@ -467,11 +533,13 @@ module.exports = {
     EMPTY,
     RELATION_WORDS,
     KNOWN_DISTRICTS,
+    KNOWN_NEIGHBOURHOODS,
     NIGERIAN_STATES,
     SYSTEM_PROMPT,
     clean,
     isUsableLandmarkName,
     extractLandmarks,
+    extractNeighbourhoodLandmarks,
     extractState,
     extractDistrict,
     extractEstate,

@@ -278,9 +278,10 @@ test('block tier forbids every structural claim but allows the count', () => {
     assert.strictEqual(tier.mayClaim(t, 'satellite_structure_description'), false);
     assert.strictEqual(tier.mayClaim(t, 'footprint_area'), false);
     assert.strictEqual(tier.mayClaim(t, 'amenity_distances_from_pin'), false);
+    assert.strictEqual(tier.mayClaim(t, 'amenity_distances_from_area'), true);
 });
 
-test('district tier forbids satellite structure and amenity distances', () => {
+test('district tier forbids satellite structure and amenity distances from the pin, but allows area claims', () => {
     const t = tier.derivePinPrecisionTier({
         geocodePrecision: 'district',
         pinSource: 'geocode',
@@ -295,6 +296,10 @@ test('district tier forbids satellite structure and amenity distances', () => {
         assert.strictEqual(tier.mayClaim(t, claim), false, `${claim} must be refused at district`);
     }
     assert.strictEqual(tier.mayClaim(t, 'price_plausibility'), true);
+    assert.strictEqual(tier.mayClaim(t, 'amenity_distances_from_area'), true);
+    assert.strictEqual(tier.mayClaim(t, 'area_satellite_context'), true);
+    assert.strictEqual(tier.mayClaim(t, 'flood_press_area'), true);
+    assert.strictEqual(tier.claimGrain(t), 'area');
 });
 
 test('nothing resolved is unresolved, and we ask for a pin', () => {
@@ -340,28 +345,40 @@ test('a pano beyond 40 m is not "Facing the property"', () => {
     assert.strictEqual(near.caption, 'Facing the property');
     const mid = tier.streetViewCaption(90, t);
     assert.strictEqual(mid.show, true);
-    assert.ok(/nearest street imagery in the area, 90m from our pin/i.test(mid.caption));
+    assert.ok(/neighbourhood street imagery/i.test(mid.caption));
+    assert.ok(/90m/i.test(mid.caption));
     assert.ok(!/facing the property/i.test(mid.caption));
 });
 
-test('a pano beyond 150 m is not shown as evidence at all', () => {
-    const t = tier.derivePinPrecisionTier({ pinSource: 'geocode', districtKnown: true });
-    const far = tier.streetViewCaption(320, t);
-    assert.strictEqual(far.show, false);
-    assert.strictEqual(far.reason, 'pano_too_far_to_be_evidence');
+test('a pano beyond 150 m is not shown as plot evidence, but district still shows neighbourhood street imagery', () => {
+    const plot = tier.derivePinPrecisionTier({
+        geocodePrecision: 'address', pinSource: 'capture_gps', insideFootprint: true, districtKnown: true,
+    });
+    const farPlot = tier.streetViewCaption(320, plot);
+    assert.strictEqual(farPlot.show, false);
+    assert.strictEqual(farPlot.reason, 'pano_too_far_to_be_evidence');
+
+    const district = tier.derivePinPrecisionTier({ pinSource: 'geocode', districtKnown: true });
+    const area = tier.streetViewCaption(320, district, 'Asokoro');
+    assert.strictEqual(area.show, true);
+    assert.ok(/neighbourhood street imagery/i.test(area.caption));
+    assert.ok(/asokoro/i.test(area.caption));
+    assert.ok(!/facing the property/i.test(area.caption));
 });
 
-test('below street tier, amenity distances move to the landmark or vanish', () => {
+test('below street tier, amenity distances move to the area origin', () => {
     const block = tier.derivePinPrecisionTier({
         pinSource: 'geocode', landmarkResolved: true, candidateCount: 8,
         districtKnown: true, relationCapTier: 'block', regionRadiusM: 150,
     });
     const withLandmark = tier.amenityDistancePolicy(block, 'Durumi Market');
-    assert.strictEqual(withLandmark.mode, 'from_landmark');
+    assert.strictEqual(withLandmark.mode, 'from_area');
     assert.ok(withLandmark.note.includes('Durumi Market'));
+    assert.ok(!/this property is \d+m/i.test(withLandmark.note));
 
     const district = tier.derivePinPrecisionTier({ pinSource: 'geocode', districtKnown: true });
-    assert.strictEqual(tier.amenityDistancePolicy(district, 'Durumi Market').mode, 'suppressed');
+    assert.strictEqual(tier.amenityDistancePolicy(district, 'Asokoro').mode, 'from_area');
+    assert.ok(/asokoro/i.test(tier.amenityDistancePolicy(district, 'Asokoro').note));
 
     const street = tier.derivePinPrecisionTier({
         geocodePrecision: 'street', pinSource: 'ops_verified', candidateCount: 1,
@@ -636,6 +653,29 @@ test('the Durumi query extracts district, state and the along-landmark', () => {
     assert.strictEqual(e.landmarks[0].relation, 'along');
 });
 
+test('Diplomatic Zone Asokoro extracts Asokoro plus a Diplomatic Zone neighbourhood token', () => {
+    const e = extraction.extractDeterministic(
+        'VO-C00CED89 PropertyPro Diplomatic Zone Asokoro Abuja',
+    );
+    assert.strictEqual(e.district, 'Asokoro');
+    assert.ok(e.landmarks.some((l) => /diplomatic zone/i.test(l.name)), JSON.stringify(e.landmarks));
+});
+
+test('Diplomatic Zone neighbourhood POI can reach block without GRID3 buildings', () => {
+    const t = tier.derivePinPrecisionTier({
+        geocodePrecision: 'district',
+        pinSource: 'geocode',
+        landmarkResolved: true,
+        neighbourhoodPoi: true,
+        candidateCount: 0,
+        districtKnown: true,
+        regionRadiusM: 400,
+    });
+    assert.strictEqual(t.tier, 'block');
+    assert.strictEqual(tier.mayClaim(t, 'satellite_structure_description'), false);
+    assert.strictEqual(tier.mayClaim(t, 'amenity_distances_from_area'), true);
+});
+
 test('extraction abstains per field instead of guessing', () => {
     const e = extraction.extractDeterministic('Nice house for sale');
     assert.strictEqual(e.district, null);
@@ -720,6 +760,45 @@ test('we never claim AGIS, a title registry API, or title insurance', () => {
     const forbidden = /\b(AGIS|title registry api|land registry api|title insurance)\b/i;
     assert.ok(!forbidden.test(tier.STANDING_FOOTER));
     assert.ok(/we do not check land registries/i.test(tier.STANDING_FOOTER));
+});
+
+test('Diplomatic Zone is Text-Searched with a district locationRestriction', async () => {
+    const { resolveLandmark } = require('./landmark/landmarkResolver');
+    const calls = [];
+    const district = {
+        name: 'Asokoro',
+        state: 'FCT',
+        centre: { lat: 9.043, lng: 7.515 },
+        radius_m: 3000,
+    };
+    const hit = await resolveLandmark(
+        { name: 'Diplomatic Zone', relation: null },
+        district,
+        {
+            allowUnrestricted: false,
+            textSearch: async (query, restriction) => {
+                calls.push({ query, restriction });
+                return {
+                    places: [
+                        {
+                            id: 'places/diplomatic-zone',
+                            displayName: { text: 'Diplomatic Zone' },
+                            formattedAddress: 'Diplomatic Zone, Asokoro, Abuja',
+                            location: { latitude: 9.041, longitude: 7.52 },
+                            types: ['neighborhood', 'political'],
+                            primaryType: 'neighborhood',
+                        },
+                    ],
+                };
+            },
+        },
+    );
+    assert.strictEqual(calls.length, 1);
+    assert.ok(/diplomatic zone/i.test(calls[0].query), calls[0].query);
+    assert.ok(/asokoro/i.test(calls[0].query), calls[0].query);
+    assert.ok(calls[0].restriction && calls[0].restriction.rectangle, 'Places must be restricted to the district box');
+    assert.strictEqual(hit.resolved, true);
+    assert.ok(tier.isNeighbourhoodPlace(hit));
 });
 
 console.log(`landmark.test.js: ${passed} assertions groups passed`);

@@ -225,8 +225,14 @@ async function resolveLandmark(landmark, district, opts = {}) {
         return { ...base, reason: 'no_district_restriction' };
     }
 
-    // Name the district in the query too — it helps ranking inside the circle.
-    const query = district && district.name ? `${name}, ${district.name}` : name;
+    // Name the district (and Abuja for FCT) in the query so "Diplomatic Zone"
+    // is searched as a neighbourhood/POI inside that city, not a countrywide hit.
+    const queryBits = [name];
+    if (district && district.name && !new RegExp(`\\b${String(district.name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(name)) {
+        queryBits.push(district.name);
+    }
+    if (district && /^(fct|abuja)$/i.test(String(district.state || ''))) queryBits.push('Abuja');
+    const query = queryBits.join(', ');
     if (opts.budget && !opts.budget.spend('text_search', name)) {
         return { ...base, reason: 'budget_exhausted' };
     }
@@ -248,9 +254,13 @@ async function resolveLandmark(landmark, district, opts = {}) {
             rejected.push({ name: dn, reason: gate.reason, overlap: gate.overlap });
             continue;
         }
-        // Inside the district polygon if we have one. The circle restriction is
-        // only an approximation of the boundary.
-        if (district && district.polygon) {
+        const neighbourhoodish = (p.types || []).some((t) =>
+            /neighborhood|neighbourhood|sublocality|colloquial_area/i.test(String(t)),
+        ) || /\bzone\b/i.test(dn);
+        // Inside the district polygon if we have one. Neighbourhood/zone POIs
+        // (Diplomatic Zone) may sit on a GRID3 edge; the locationRestriction
+        // already kept the search inside Abuja / the district box.
+        if (district && district.polygon && !neighbourhoodish) {
             const { pointInPolygon } = require('./geo');
             if (!pointInPolygon(lat, lng, district.polygon)) {
                 rejected.push({ name: dn, reason: 'outside_district_polygon' });

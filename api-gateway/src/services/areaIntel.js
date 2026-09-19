@@ -197,12 +197,63 @@ async function sellerRiskNews({ seller, agency, estate, city, budget }) {
  * it evidences duplicate advertising, never a duplicate sale.
  */
 function looksLikeListingDetail(url) {
-    const u = String(url || '');
-    if (/showtype|\/property-for-rent\/house\/in\/|\/for-rent\/houses\/[^/]+\/[^/]+\/showtype/i.test(u)) {
-        return false;
+    return isIndividualListingUrl(url);
+}
+
+/**
+ * Public comps must be a single advert with an asking price — never a search
+ * results page ("524 available") whose snippet carries a price band.
+ */
+function isIndividualListingUrl(url) {
+    const raw = String(url || '').trim();
+    if (!raw) return false;
+    let path = raw;
+    let host = '';
+    try {
+        const u = new URL(raw);
+        host = u.hostname.replace(/^www\./i, '').toLowerCase();
+        path = u.pathname || '';
+    } catch {
+        path = raw.split('?')[0];
+        host = '';
     }
-    if (/\/for-rent\/houses\/?(\?|$)/i.test(u)) return false;
-    return true;
+    if (/showtype/i.test(raw)) return false;
+    if (/nigeriapropertycentre\.com|npc\.ng/i.test(host || raw)) {
+        return /\/\d{4,}(?:-[a-z0-9-]+)?\/?$/i.test(path);
+    }
+    if (/propertypro\.ng/i.test(host || raw)) {
+        return /\/property\/[a-z0-9-]+-[a-z0-9]{4,}\/?$/i.test(path);
+    }
+    if (/jiji\.ng/i.test(host || raw)) {
+        return /-\d{5,}(?:\.html)?$/i.test(path);
+    }
+    if (/\/property-for-rent\/house\/in\//i.test(path)) return false;
+    if (/\/for-rent\/houses\/?(\?|$)/i.test(path)) return false;
+    return /\/(property|listing)\//i.test(path);
+}
+
+function looksLikeSearchResultPage(title, snippet, url) {
+    const blob = `${title || ''} ${snippet || ''}`;
+    if (/\b\d{1,4}\s+available\b/i.test(blob)) return true;
+    if (/\b(search results|properties found|listings found|filter by)\b/i.test(blob)) return true;
+    return !isIndividualListingUrl(url);
+}
+
+/** One asking price on a listing page. Reject bands ("₦2.5m – ₦70.0m"). */
+function extractSingleAskingPrice(blob) {
+    const text = String(blob || '');
+    if (/\b\d{1,4}\s+available\b/i.test(text)) return null;
+    const hits = [];
+    const re = /(?:₦|NGN|N)\s*([\d]{1,3}(?:,\d{3})+|\d{5,}|\d+(?:\.\d+)?)\s*(m|million)?/gi;
+    let m;
+    while ((m = re.exec(text)) !== null) {
+        let n = Number(String(m[1]).replace(/,/g, ''));
+        if (m[2]) n *= 1e6;
+        if (Number.isFinite(n) && n >= 100000) hits.push(n);
+        if (hits.length > 2) break;
+    }
+    if (hits.length !== 1) return null;
+    return hits[0];
 }
 
 async function duplicateListingSearch({ listing, area, city, budget, sourceHost }) {
@@ -291,8 +342,14 @@ async function publicCompsSearch({ listing, area, city, budget }) {
 
     const prices = [];
     let discardedWrongType = 0;
+    let discardedSearchPages = 0;
     for (const r of res.results || []) {
+        const url = r.url || r.link;
         const blob = `${r.title} ${r.snippet}`;
+        if (looksLikeSearchResultPage(r.title, r.snippet, url)) {
+            discardedSearchPages += 1;
+            continue;
+        }
         const kind = resultKind(blob);
         // Unknown-type results are dropped too: an untyped naira figure is what
         // caused the rent-vs-sale mix-up in the first place.
@@ -300,12 +357,9 @@ async function publicCompsSearch({ listing, area, city, budget }) {
             discardedWrongType += 1;
             continue;
         }
-        const m = blob.match(/(?:₦|N|NGN)\s?([\d,]{5,})/i);
-        if (!m) continue;
-        const n = Number(m[1].replace(/,/g, ''));
-        if (Number.isFinite(n) && n >= 100000) {
-            prices.push({ price_ngn: n, transaction_type: kind, ...citation(r) });
-        }
+        const n = extractSingleAskingPrice(blob);
+        if (n == null) continue;
+        prices.push({ price_ngn: n, transaction_type: kind, ...citation(r) });
     }
     prices.sort((a, b) => a.price_ngn - b.price_ngn);
 
@@ -315,6 +369,7 @@ async function publicCompsSearch({ listing, area, city, budget }) {
         type_match: prices.length > 0,
         count: prices.length,
         discarded_wrong_type: discardedWrongType,
+        discarded_search_pages: discardedSearchPages,
         median_ngn: prices.length ? prices[Math.floor(prices.length / 2)].price_ngn : null,
         low_ngn: prices.length ? prices[0].price_ngn : null,
         high_ngn: prices.length ? prices[prices.length - 1].price_ngn : null,
@@ -335,5 +390,9 @@ module.exports = {
     sellerRiskNews,
     duplicateListingSearch,
     publicCompsSearch,
+    looksLikeListingDetail,
+    isIndividualListingUrl,
+    looksLikeSearchResultPage,
+    extractSingleAskingPrice,
     filterRelevant,
 };

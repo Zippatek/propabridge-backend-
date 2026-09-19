@@ -336,7 +336,7 @@ function baseCtx(overrides) {
     assert.strictEqual(cataloguePinPrecision({ pin_source: 'geocode' }), 'district');
     assert.strictEqual(cataloguePinPrecision({}), 'block');
 
-    const { shouldRunPinDependentImagery } = require('./verification-orders');
+    const { shouldRunPinDependentImagery, shouldRunAreaContextImagery } = require('./verification-orders');
     assert.strictEqual(
         shouldRunPinDependentImagery({ havePin: true, pinSource: 'capture_gps', geocodePrecision: 'district' }),
         true,
@@ -345,12 +345,118 @@ function baseCtx(overrides) {
     assert.strictEqual(
         shouldRunPinDependentImagery({ havePin: true, pinSource: 'geocode', geocodePrecision: 'district' }),
         false,
-        'a district centroid must not drive satellite or amenity-from-pin imagery',
+        'a district centroid must not drive plot-level satellite claims',
+    );
+    assert.strictEqual(
+        shouldRunAreaContextImagery({ havePin: true, pinSource: 'geocode', geocodePrecision: 'district' }),
+        true,
+        'district pins still run area Nearby, flood press, and satellite context',
     );
     assert.strictEqual(
         shouldRunPinDependentImagery({ havePin: false, pinSource: 'geocode', geocodePrecision: 'street' }),
         false,
     );
+}
+
+{
+    const pinTier = require('./landmark/pinPrecisionTier').derivePinPrecisionTier({
+        geocodePrecision: 'district',
+        pinSource: 'geocode',
+        districtKnown: true,
+    });
+    const { assembleReport, buildEnvironmentSection } = require('./verification-orders');
+    const { report } = assembleReport(baseRow(), baseCtx({
+        checks: {
+            geocode: { ok: true, query: 'Diplomatic Zone Asokoro', precision: 'district' },
+            pin_precision_tier: pinTier,
+            landmark: { district: 'Asokoro', anchor_name: 'Diplomatic Zone', wording: 'Asokoro district pin' },
+            price: { status: 'not_run' },
+        },
+        listing: {
+            area: 'Diplomatic Zone Asokoro',
+            listing_type: 'rent',
+            property_type: 'house',
+            price_ngn: 15000000,
+            price_period: 'year',
+        },
+        lat: 9.043,
+        lng: 7.515,
+        formatted: 'Asokoro, Abuja',
+        places: {
+            status: 'complete',
+            count: 3,
+            places: [
+                { name: 'Asokoro General Hospital', bucket: 'hospital', distance_m: 363 },
+                { name: 'Alozie Street Market', bucket: 'market', distance_m: 520 },
+            ],
+            amenities: {
+                hospital: { name: 'Asokoro General Hospital', distance_m: 363 },
+                market: { name: 'Alozie Street Market', distance_m: 520 },
+            },
+        },
+        areaRisk: {
+            status: 'complete',
+            flood: { count: 0, sources: [] },
+            demolition: { count: 0, sources: [] },
+        },
+        satellite: {
+            status: 'complete',
+            analysis: {
+                structure_present: true,
+                change_detected: false,
+                chip_urls: { t0: 'https://example.com/t0.jpg' },
+            },
+        },
+        footprint: { status: 'complete', building_count: 12 },
+        publicComps: {
+            status: 'complete',
+            intent: 'rent',
+            type_match: true,
+            count: 3,
+            low_ngn: 8000000,
+            median_ngn: 12000000,
+            high_ngn: 18000000,
+            samples: [
+                {
+                    title: '4 bedroom house for rent Asokoro',
+                    url: 'https://nigeriapropertycentre.com/for-rent/houses/abuja/asokoro/3666301-4-bedroom',
+                    price_ngn: 8000000,
+                },
+            ],
+        },
+    }));
+    const q3 = report.answers.find((a) => a.key === 'development');
+    const q4 = report.answers.find((a) => a.key === 'surroundings');
+    const nearby = (report.sections || []).find((s) => s.key === 'infrastructure');
+    const env = (report.sections || []).find((s) => s.key === 'environment');
+    assert.notStrictEqual(q3.status, 'Could not verify');
+    assert.ok(/diplomatic zone|asokoro/i.test(q3.finding));
+    assert.ok(!/structure at this pin/i.test(q3.finding));
+    assert.ok(/cannot say which is this advert/i.test(q3.finding));
+    assert.ok(/centroid/i.test(q4.finding), q4.finding);
+    assert.ok(!/this property is 363m/i.test(q4.finding));
+    assert.ok(nearby && nearby.status === 'Verified');
+    assert.ok(/centroid/i.test(nearby.text));
+    assert.ok(env && env.status === 'Verified');
+    assert.ok(/no press reporting of flooding/i.test(env.text));
+    assert.ok(!/\d+\.?\d*m above the lowest ground/i.test(env.text), env.text);
+    assert.strictEqual(env.viz.relief_m, null);
+    const satEv = (report.evidence || []).find((e) => e.kind === 'satellite');
+    assert.ok(satEv && satEv.status === 'ok');
+    assert.ok(/not this plot/i.test(satEv.text));
+}
+
+{
+    const { buildEnvironmentSection } = require('./verification-orders');
+    const env = buildEnvironmentSection({
+        terrain: { ok: true, height_above_local_low_m: 29.5, water_occurrence_pct_within_1km: 1 },
+        areaRisk: { status: 'complete', flood: { count: 0, sources: [] }, demolition: { count: 0, sources: [] } },
+        grain: 'area',
+        areaName: 'Asokoro',
+    });
+    assert.ok(/asokoro/i.test(env.text));
+    assert.ok(!/The plot sits about 29\.5m/i.test(env.text));
+    assert.ok(/no press reporting of flooding/i.test(env.text));
 }
 
 console.log('verification-orders.test.js ok');

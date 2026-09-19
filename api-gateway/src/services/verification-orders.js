@@ -1653,6 +1653,10 @@ function shouldRunPinDependentImagery(opts) {
     return require('./listingAccuracy').shouldRunPinDependentImagery(opts);
 }
 
+function shouldRunAreaContextImagery(opts) {
+    return require('./listingAccuracy').shouldRunAreaContextImagery(opts);
+}
+
 async function nearbyContext(lat, lng, budget) {
     const key = mapsKey();
     if (!key || lat == null || lng == null) return { status: 'not_run', note: 'no key or coordinates' };
@@ -2176,6 +2180,7 @@ async function runChecks(row) {
         pinSource: checks.geocode && checks.geocode.pin_source,
         geocodePrecision: checks.geocode && checks.geocode.precision,
     });
+    const runAreaImagery = shouldRunAreaContextImagery({ havePin });
 
     const uploadedPhotoUrls = [];
     for (const m of Array.isArray(row.media_urls) ? row.media_urls : []) {
@@ -2270,7 +2275,7 @@ async function runChecks(row) {
             'satellite',
             () => {
                 if (!havePin) return { status: 'not_run', note: 'no map pin' };
-                if (!runPinImagery) {
+                if (!runAreaImagery) {
                     return { status: 'not_run', note: 'gated_by_pin_tier', images: [] };
                 }
                 const { runSentinelAtCoords } = require('./verification');
@@ -2280,7 +2285,7 @@ async function runChecks(row) {
         ),
         runCheck('footprint', () => {
             if (!havePin) return { status: 'not_run', note: 'no map pin' };
-            if (!runPinImagery) return { status: 'not_run', note: 'gated_by_pin_tier' };
+            if (!runAreaImagery) return { status: 'not_run', note: 'gated_by_pin_tier' };
             return footprintAtPin(lat, lng);
         }, {
             timeoutMs: 18000,
@@ -2641,8 +2646,9 @@ function assembleReport(row, ctx) {
     // entitled to exist at that tier. With no tier resolved we fall back to
     // the old behaviour rather than silently blanking a working report.
     const precisionTier = checks.pin_precision_tier || null;
-    const { mayClaim: tierMayClaim } = require('./landmark/pinPrecisionTier');
+    const { mayClaim: tierMayClaim, claimGrain, streetViewCaption: captionStreetView } = require('./landmark/pinPrecisionTier');
     const tierAllows = (claimKey) => (precisionTier ? tierMayClaim(precisionTier, claimKey) : true);
+    const grain = precisionTier ? claimGrain(precisionTier) : 'plot';
 
     const locationOk = Boolean(checks.geocode && checks.geocode.ok);
     const claimedArea = tidyAdvertArea(
@@ -2653,6 +2659,11 @@ function assembleReport(row, ctx) {
     const claimedCity =
         row.city || inferNigerianCity(claimedArea || (listing && (listing.address || listing.area)));
     const isLandClaim = /land|plot/i.test(String((listing && listing.property_type) || ''));
+    const areaOrigin =
+        (checks.landmark && (checks.landmark.anchor_name || checks.landmark.district)) ||
+        claimedArea ||
+        claimedCity ||
+        'this area';
 
     let ladder = [];
     if (locationOk) {
@@ -2765,12 +2776,8 @@ function assembleReport(row, ctx) {
         q3.finding = 'We could not place this on a map, so we did not read satellite imagery for that estate.';
         q3.recommendation =
             'Send the estate name, the street, and a nearby landmark, or drop a pin — upload on this report or send it on WhatsApp.';
-    } else if (!tierAllows('satellite_structure_description')) {
-        q3.status = 'Could not verify';
-        q3.finding =
-            'The pin is not tight enough to describe a structure at this coordinate. Satellite scenes of the district are not evidence about this property.';
-        q3.recommendation = null;
-    } else if (satellite.status === 'complete' && analysis) {
+    } else if (tierAllows('satellite_structure_description')) {
+        if (satellite.status === 'complete' && analysis) {
         if (builtPresent === true && osmBuildings === 0) {
             // A coverage hole in OpenStreetMap is not a finding against the seller.
             q3.status = 'Verified';
@@ -2797,58 +2804,82 @@ function assembleReport(row, ctx) {
         if (analysis.change_detected) {
             q3.finding += ' The site has visibly changed over the comparison period — see the before and after images.';
         }
-    } else if (satellite.status === 'no_coverage') {
-        q3.status = 'Could not verify';
-        q3.finding = 'Cloud cover meant there were no clear satellite scenes for this pin.';
-        q3.recommendation = 'We can retry in the next clear-sky window.';
+        } else if (satellite.status === 'no_coverage') {
+            q3.status = 'Could not verify';
+            q3.finding = 'Cloud cover meant there were no clear satellite scenes for this pin.';
+            q3.recommendation = 'We can retry in the next clear-sky window.';
+        } else {
+            q3.status = 'Could not verify';
+            q3.finding = 'Satellite change analysis did not complete for this pin.';
+            q3.recommendation = null;
+        }
+        if (locationOk && tierAllows('footprint_area') && osmBuildings != null && osmBuildings > 0) {
+            q3.finding += ` Mapping data records ${osmBuildings} building outline${osmBuildings === 1 ? '' : 's'} within 90m.`;
+        }
+    } else if (tierAllows('area_satellite_context')) {
+        q3.status = 'Verified';
+        q3.recommendation = null;
+        if (satellite.status === 'complete') {
+            q3.finding = `Satellite scenes below are of the ${areaOrigin} area, not this plot. We are not describing a structure at this listing’s pin.`;
+            if (analysis && analysis.change_detected) {
+                q3.finding += ' The area has visibly changed over the comparison period.';
+            }
+        } else if (satellite.status === 'no_coverage') {
+            q3.finding = `No clear satellite scenes for the ${areaOrigin} area in this pass.`;
+        } else {
+            q3.finding = `We did not get a usable satellite scene for the ${areaOrigin} area.`;
+        }
+        if (osmBuildings != null && osmBuildings > 0) {
+            q3.finding += ` Open mapping shows buildings in ${areaOrigin}; we cannot say which is this advert.`;
+        } else if (footprint.status === 'complete') {
+            q3.finding += ` Independent building-outline coverage for ${areaOrigin} is empty in our store, so we are not counting roofs.`;
+        }
     } else {
         q3.status = 'Could not verify';
-        q3.finding = 'Satellite change analysis did not complete for this pin.';
+        q3.finding =
+            'The pin is not tight enough to describe a structure at this coordinate. Satellite scenes of the district are not evidence about this property.';
         q3.recommendation = null;
-    }
-    if (locationOk && tierAllows('footprint_area') && osmBuildings != null && osmBuildings > 0) {
-        q3.finding += ` Mapping data records ${osmBuildings} building outline${osmBuildings === 1 ? '' : 's'} within 90m.`;
     }
 
     // ── Q4 · Access and surroundings ────────────────────────────────────────
     const q4 = {};
+    const amenityPolicy = precisionTier
+        ? require('./landmark/pinPrecisionTier').amenityDistancePolicy(precisionTier, areaOrigin)
+        : { mode: 'from_pin', note: null };
+    const formatQ4Amenity = (p) => {
+        const dist =
+            grain === 'plot' && p.distance_m != null && Number(p.distance_m) < AT_PIN_DISTANCE_M
+                ? `within ${AT_PIN_DISTANCE_M}m of the pin — not confirmed at the property`
+                : `${p.distance_m}m from the ${areaOrigin} centroid`;
+        return `${p.name} (${dist})`;
+    };
     if (!locationOk) {
         q4.status = 'Could not verify';
         q4.finding = 'We could not place this on a map, so we did not check nearby amenities.';
-        q4.recommendation = null;
-    } else if (!tierAllows('amenity_distances_from_pin')) {
-        q4.status = 'Verified';
-        const policy = precisionTier
-            ? require('./landmark/pinPrecisionTier').amenityDistancePolicy(
-                  precisionTier,
-                  checks.landmark && checks.landmark.anchor_name,
-              )
-            : null;
-        q4.finding =
-            (policy && policy.note) ||
-            'We placed this at district or block precision, so amenity distances from the pin would describe the neighbourhood rather than the property.';
         q4.recommendation = null;
     } else if (places.status === 'complete' && places.places.length) {
         const near = places.places
             .filter((p) => p && p.name)
             .filter((p) => !(p.bucket === 'hospital' && !isPlausibleHospitalName(p.name)))
             .slice(0, 3)
-            .map((p) => {
-                const dist =
-                    p.distance_m != null && Number(p.distance_m) < AT_PIN_DISTANCE_M
-                        ? `within ${AT_PIN_DISTANCE_M}m of the pin — not confirmed at the property`
-                        : `${p.distance_m}m`;
-                return `${p.name} (${dist})`;
-            });
+            .map(formatQ4Amenity);
         const nearTotal = places.count != null ? Number(places.count) : places.places.length;
         q4.status = 'Verified';
         q4.finding = near.length
-            ? `The pin sits in a built-up, serviced area. Three nearest of ${nearTotal} recorded landmark${nearTotal === 1 ? '' : 's'}: ${near.join(', ')}.`
-            : 'The pin sits in a built-up area, but nearby landmark labels were unconfirmed.';
+            ? grain === 'plot'
+                ? `The pin sits in a built-up, serviced area. Three nearest of ${nearTotal} recorded landmark${nearTotal === 1 ? '' : 's'}: ${near.join(', ')}.`
+                : `From ${areaOrigin}, three nearest of ${nearTotal} recorded landmark${nearTotal === 1 ? '' : 's'}: ${near.join(', ')}. These are not distances from this property’s gate.`
+            : grain === 'plot'
+              ? 'The pin sits in a built-up area, but nearby landmark labels were unconfirmed.'
+              : `${areaOrigin} is a named place; nearby landmark labels were unconfirmed.`;
         q4.recommendation = null;
+        if (amenityPolicy.note && grain !== 'plot') q4.finding += ` ${amenityPolicy.note}`;
     } else if (places.status === 'complete') {
         q4.status = 'Evidence found';
-        q4.finding = 'No mapped landmarks, businesses, or services were found within 1.5km of the pin. This looks like an undeveloped or outlying location.';
+        q4.finding =
+            grain === 'plot'
+                ? 'No mapped landmarks, businesses, or services were found within 1.5km of the pin. This looks like an undeveloped or outlying location.'
+                : `No mapped landmarks, businesses, or services were found within 1.5km of the ${areaOrigin} centroid. That describes the neighbourhood pin, not a plot.`;
         q4.recommendation = 'Confirm road access, power, and water before you commit.';
     } else {
         q4.status = 'Could not verify';
@@ -2856,11 +2887,17 @@ function assembleReport(row, ctx) {
         q4.recommendation = null;
     }
     if (street.status === 'ok' && street.distance_m != null) {
-        q4.finding += street.distance_m > 200
-            ? ` The nearest road with street imagery is about ${street.distance_m}m away, so road access to the plot itself is unconfirmed.`
-            : ' A public road runs within sight of the pin.';
+        q4.finding +=
+            grain !== 'plot'
+                ? ` Neighbourhood street imagery is about ${street.distance_m}m from the ${areaOrigin} pin — not a camera at this property.`
+                : street.distance_m > 200
+                  ? ` The nearest road with street imagery is about ${street.distance_m}m away, so road access to the plot itself is unconfirmed.`
+                  : ' A public road runs within sight of the pin.';
     } else if (street.status === 'no_coverage') {
-        q4.finding += ' No street-level imagery at this pin, which can be a sign of limited access.';
+        q4.finding +=
+            grain !== 'plot'
+                ? ` No street-level imagery at the ${areaOrigin} pin.`
+                : ' No street-level imagery at this pin, which can be a sign of limited access.';
     }
 
     // ── Q5 · What still needs a lawyer ──────────────────────────────────────
@@ -2925,7 +2962,13 @@ function assembleReport(row, ctx) {
     if (priceSection) sections.push(priceSection);
 
     // Environment: terrain proxies plus what has actually been reported locally.
-    const envSection = buildEnvironmentSection({ terrain, areaRisk, isLandClaim });
+    const envSection = buildEnvironmentSection({
+        terrain,
+        areaRisk,
+        isLandClaim,
+        grain,
+        areaName: areaOrigin,
+    });
     sections.push(envSection);
 
     // Infrastructure: observed amenities plus honest area context.
@@ -2937,7 +2980,8 @@ function assembleReport(row, ctx) {
         disco: discoForLocation({ city: claimedCity, area: claimedArea, address: formatted }),
         footprint,
         tier: checks.pin_precision_tier || null,
-        anchorLandmark: (checks.landmark && checks.landmark.anchor_name) || null,
+        anchorLandmark: areaOrigin,
+        grain,
     });
     sections.push(infraSection);
 
@@ -3108,6 +3152,7 @@ function assembleReport(row, ctx) {
         Boolean(photos.suspect || photos.contradicts_claim) &&
         !photos.not_property_media;
     const vacantVsHouse =
+        grain === 'plot' &&
         satellite.status === 'complete' &&
         analysis &&
         analysis.structure_present === false &&
@@ -3180,21 +3225,18 @@ function assembleReport(row, ctx) {
         });
     }
     if (street.status === 'ok' && street.images.length && street.show_as_evidence !== false) {
-        // Captions already carry the real camera distance; at block tier and
-        // below we additionally strip any "facing the property" framing,
-        // because the pin is not the property.
-        const canFace = tierAllows('street_view_facing');
+        const svCap = captionStreetView(street.distance_m, precisionTier, areaOrigin);
+        const canFace = svCap.caption === 'Facing the property';
         evidence.push({
             kind: 'street',
-            label: 'Street level',
+            label: grain === 'plot' ? 'Street level' : 'Neighbourhood street imagery',
             status: 'ok',
-            text: streetViewTextFor(street),
+            text: canFace
+                ? streetViewTextFor(street)
+                : svCap.caption || streetViewTextFor(street),
             images: street.images.map((im) => ({
                 url: im.url,
-                label:
-                    !canFace && /facing the property/i.test(im.label || '')
-                        ? `Nearest street imagery in the area, ${street.distance_m}m from our pin`
-                        : im.label,
+                label: canFace ? im.label : svCap.caption || im.label,
             })),
         });
     } else {
@@ -3212,15 +3254,20 @@ function assembleReport(row, ctx) {
     // Satellite structure description is a claim about a specific building. At
     // block tier and below the pin is not that building, so the imagery would
     // be describing whatever happens to sit under a district centroid.
-    if ((chips.t0 || chips.t1) && tierAllows('satellite_structure_description')) {
+    if ((chips.t0 || chips.t1) && (tierAllows('satellite_structure_description') || tierAllows('area_satellite_context'))) {
         const timeline = [];
         if (chips.t0) timeline.push({ url: chips.t0, label: labelForChip(analysis, 't0') });
         if (chips.t1) timeline.push({ url: chips.t1, label: labelForChip(analysis, 't1') });
+        const areaSat = !tierAllows('satellite_structure_description');
         evidence.push({
             kind: 'satellite',
             label: 'Change over time',
             status: 'ok',
-            text: sanitizeCustomerText(satelliteText(satellite, isLandClaim)),
+            text: sanitizeCustomerText(
+                areaSat
+                    ? `Area context for ${areaOrigin} — not this plot. We cannot say which building is this advert.`
+                    : satelliteText(satellite, isLandClaim)
+            ),
             images: timeline,
         });
     } else if (chips.t0 || chips.t1) {
@@ -3717,13 +3764,15 @@ function buildPriceSection({ asking, internal, publicComps, area, listingType, p
  * Terrain values are proxies from open elevation and surface-water data. There is
  * no Nigerian flood-zone API, so we never state a zone determination.
  */
-function buildEnvironmentSection({ terrain, areaRisk, isLandClaim }) {
+function buildEnvironmentSection({ terrain, areaRisk, isLandClaim, grain, areaName }) {
     const bits = [];
     const sources = [];
     let status = 'Could not verify';
     let concern = false;
+    const plot = grain === 'plot';
+    const where = areaName || 'this area';
 
-    if (terrain && terrain.ok) {
+    if (terrain && terrain.ok && plot) {
         const relief = terrain.height_above_local_low_m;
         const waterNear = terrain.water_occurrence_pct_within_1km;
         const waterAt = terrain.water_occurrence_pct_at_plot;
@@ -3752,7 +3801,17 @@ function buildEnvironmentSection({ terrain, areaRisk, isLandClaim }) {
         if (slope != null && slope >= 12 && isLandClaim) {
             bits.push(`The ground slopes at about ${slope}°, which adds retaining and erosion cost on a plot like this.`);
         }
-    } else {
+    } else if (terrain && terrain.ok && grain === 'area') {
+        status = 'Verified';
+        bits.push(
+            `Terrain was read at the ${where} catchment pin, not this plot, so we are not printing an elevation in metres for the listing.`,
+        );
+        const waterNear = terrain.water_occurrence_pct_within_1km;
+        if (waterNear != null && waterNear >= 20) {
+            concern = true;
+            bits.push(`A watercourse or seasonal channel has been observed in the wider ${where} catchment — not confirmed on this plot.`);
+        }
+    } else if (!(areaRisk && areaRisk.status === 'complete')) {
         bits.push('Terrain and surface-water analysis did not complete for this pin.');
     }
 
@@ -3772,7 +3831,10 @@ function buildEnvironmentSection({ terrain, areaRisk, isLandClaim }) {
             sources.push(...(d.sources || []));
         }
         if (!f.count && !d.count) {
-            bits.push('We found no press reporting of flooding, erosion, or demolition for this area. That is not proof none has occurred — only that nothing was reported in the sources we searched.');
+            bits.push(
+                `We found no press reporting of flooding, erosion, or demolition for ${where}. That is not proof none has occurred — only that nothing was reported in the sources we searched.`,
+            );
+            if (status === 'Could not verify') status = 'Verified';
         }
     }
 
@@ -3787,29 +3849,30 @@ function buildEnvironmentSection({ terrain, areaRisk, isLandClaim }) {
         text: bits.join(' '),
         sources: dedupeSources(sources).slice(0, 4),
         viz: {
-            relief_m: terrain && terrain.ok ? terrain.height_above_local_low_m ?? null : null,
-            water_at_pct: terrain && terrain.ok ? terrain.water_occurrence_pct_at_plot ?? null : null,
+            relief_m: plot && terrain && terrain.ok ? terrain.height_above_local_low_m ?? null : null,
+            water_at_pct: plot && terrain && terrain.ok ? terrain.water_occurrence_pct_at_plot ?? null : null,
             water_near_pct: terrain && terrain.ok ? terrain.water_occurrence_pct_within_1km ?? null : null,
-            slope_deg: terrain && terrain.ok ? terrain.slope_deg ?? null : null,
+            slope_deg: plot && terrain && terrain.ok ? terrain.slope_deg ?? null : null,
             press_flood: Boolean(areaRisk && areaRisk.flood && areaRisk.flood.count > 0),
             press_demolition: Boolean(areaRisk && areaRisk.demolition && areaRisk.demolition.count > 0),
             terrain_ok: Boolean(terrain && terrain.ok),
+            grain: grain || null,
+            area_name: where,
         },
     };
 }
 
 /** Roads, amenities and utility context that we can actually observe or attribute. */
-function buildInfrastructureSection({ places, street, terrain, disco, footprint, tier, anchorLandmark }) {
+function buildInfrastructureSection({ places, street, terrain, disco, footprint, tier, anchorLandmark, grain }) {
     const bits = [];
     let status = 'Could not verify';
 
-    // Below street tier the pin is not the property, so a distance measured
-    // from it is not a distance to anything the buyer is buying. Re-express
-    // from the anchoring landmark where we have one, and suppress otherwise.
     const { amenityDistancePolicy, mayClaim: tierMayClaimHere } = require('./landmark/pinPrecisionTier');
     const policy = tier
         ? amenityDistancePolicy(tier, anchorLandmark)
         : { mode: 'from_pin', note: null };
+    const areaMode = policy.mode === 'from_area' || policy.mode === 'from_landmark';
+    const origin = policy.landmark || anchorLandmark || 'the area pin';
 
     const am = policy.mode === 'suppressed' ? {} : (places && places.amenities) || {};
     const labels = {
@@ -3828,7 +3891,7 @@ function buildInfrastructureSection({ places, street, terrain, disco, footprint,
         .sort((a, b) => a[1].distance_m - b[1].distance_m)
         .map(([k, v]) => {
             const distance_m = Number(v.distance_m);
-            const at_pin = Number.isFinite(distance_m) && distance_m < AT_PIN_DISTANCE_M;
+            const at_pin = !areaMode && Number.isFinite(distance_m) && distance_m < AT_PIN_DISTANCE_M;
             return {
                 label: labels[k],
                 name: v.name || null,
@@ -3838,6 +3901,9 @@ function buildInfrastructureSection({ places, street, terrain, disco, footprint,
         });
     const found = foundRows.map((row) => {
         const nameBit = row.name ? ` (${row.name})` : '';
+        if (areaMode) {
+            return `${row.label}${nameBit} ${formatDistance(row.distance_m)} from the ${origin} centroid`;
+        }
         return `${row.label}${nameBit} ${formatAmenityDistance(row.distance_m, { atPin: row.at_pin })}`;
     });
 
@@ -3846,8 +3912,8 @@ function buildInfrastructureSection({ places, street, terrain, disco, footprint,
         const shown = found.slice(0, 6);
         bits.push(
             found.length > shown.length
-                ? `Nearest services (closest ${shown.length} of ${found.length} categories found): ${shown.join(', ')}.`
-                : `Nearest services: ${shown.join(', ')}.`
+                ? `Nearest services from ${areaMode ? `the ${origin} centroid` : 'the pin'} (closest ${shown.length} of ${found.length} categories found): ${shown.join(', ')}.`
+                : `Nearest services${areaMode ? ` from the ${origin} centroid` : ''}: ${shown.join(', ')}.`
         );
     } else if (policy.mode === 'suppressed') {
         bits.push(policy.note);
@@ -3855,13 +3921,15 @@ function buildInfrastructureSection({ places, street, terrain, disco, footprint,
         status = 'Evidence found';
         bits.push('No schools, clinics, markets, or filling stations are mapped within reach of this pin. That is normal for a new layout and a real cost if you intend to live there now.');
     }
-    if (policy.mode === 'from_landmark' && found.length) bits.push(policy.note);
+    if ((policy.mode === 'from_landmark' || policy.mode === 'from_area') && found.length) bits.push(policy.note);
 
     if (street && street.status === 'ok' && street.distance_m != null) {
         bits.push(
-            street.distance_m <= 60
-                ? 'A public road runs at the pin, and the street imagery below shows its surface.'
-                : `The nearest road we could photograph is about ${street.distance_m}m from the pin, so the final access to the plot is unconfirmed.`
+            areaMode
+                ? `Neighbourhood street imagery is about ${street.distance_m}m from the ${origin} pin, not a camera at this property.`
+                : street.distance_m <= 60
+                  ? 'A public road runs at the pin, and the street imagery below shows its surface.'
+                  : `The nearest road we could photograph is about ${street.distance_m}m from the pin, so the final access to the plot is unconfirmed.`
         );
     } else if (street && street.status === 'no_coverage') {
         bits.push('No street imagery exists here, which usually means an unpaved or very new road.');
@@ -3888,11 +3956,23 @@ function buildInfrastructureSection({ places, street, terrain, disco, footprint,
     // A roof count around the pin is a structural claim. Below street tier the
     // pin is not the property, so the number would describe the neighbourhood.
     // Absence of a footprint is never reported against the seller either way.
+    const plotFootprints = Boolean(!tier || tierMayClaimHere(tier, 'footprint_area'));
     const buildingsWithin90 =
-        (!tier || tierMayClaimHere(tier, 'footprint_area')) &&
+        plotFootprints &&
         footprint && footprint.status === 'complete' && Number.isFinite(Number(footprint.building_count))
             ? Number(footprint.building_count)
             : null;
+    if (
+        !plotFootprints &&
+        footprint &&
+        footprint.status === 'complete' &&
+        Number(footprint.building_count) > 0
+    ) {
+        bits.push(
+            `Open mapping shows buildings near the ${origin} pin; we cannot say which is this advert.`,
+        );
+        if (status === 'Could not verify') status = 'Verified';
+    }
 
     return {
         key: 'infrastructure',
@@ -3904,7 +3984,9 @@ function buildInfrastructureSection({ places, street, terrain, disco, footprint,
             amenities: foundRows,
             amenity_basis: policy.mode,
             amenity_basis_note: policy.note || null,
-            amenity_note: `Each row is the nearest mapped example of that category. A point within ${AT_PIN_DISTANCE_M}m of the pin is not confirmed as being at the property.`,
+            amenity_note: areaMode
+                ? `Each row is the nearest mapped example of that category, measured from the ${origin} centroid — not from this property’s gate.`
+                : `Each row is the nearest mapped example of that category. A point within ${AT_PIN_DISTANCE_M}m of the pin is not confirmed as being at the property.`,
             disco: disco || null,
             road_distance_m: street && street.distance_m != null ? street.distance_m : null,
             night_radiance: terrain && terrain.ok ? terrain.night_radiance ?? null : null,
@@ -4824,6 +4906,8 @@ module.exports = {
     normalizePhone,
     assembleReport,
     buildPriceSection,
+    buildEnvironmentSection,
+    buildInfrastructureSection,
     repairLegacyPriceComps,
     overlayCatalogueVerdict,
     isOwnCatalogue,
@@ -4832,6 +4916,7 @@ module.exports = {
     transactionKind,
     cataloguePinPrecision,
     shouldRunPinDependentImagery,
+    shouldRunAreaContextImagery,
     PIN_PRECISION_NOTE,
     firstSentence,
     tidyAdvertArea,
