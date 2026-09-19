@@ -4,6 +4,33 @@ Scripts under `api-gateway/scripts/geo/` fetch and (optionally) load the priorit
 footprint layers from [`docs/VERIFICATION_DATA_SOURCES.md`](../../../../propabridge-dashboard/docs/VERIFICATION_DATA_SOURCES.md)
 in the dashboard repo.
 
+## FCT / Kaduna / Niger — Overture + GRID3 (one command)
+
+Laptop Cloud SQL (public IP) is often firewalled. **ECS `propabridge-prod` already
+has `DATABASE_URL` / `DB_*` and can reach Cloud SQL.** Do not use Hexa AWS.
+
+```bash
+# On the api-gateway task / a one-shot ECS task in the same VPC:
+cd /app
+bash api-gateway/scripts/geo/ingest_fct_kaduna_niger.sh
+```
+
+That downloads official Overture buildings + `division_area` for the three
+state bboxes, clips GRID3 Settlement Extents v4.1 to the same envelope
+(~463k settlement blocks, not the 3-polygon fixture), and loads PostGIS.
+
+From a laptop with Cloud SQL Auth Proxy:
+
+```bash
+cloud-sql-proxy --address 127.0.0.1 --port 5434 \
+  studio-6084005125-75144:us-central1:propabridge-database
+INGEST_DB_HOST=127.0.0.1 INGEST_DB_PORT=5434 \
+  bash api-gateway/scripts/geo/ingest_fct_kaduna_niger.sh
+```
+
+Row counts after load: `overture_buildings`, `district_boundaries`
+(`source = grid3_settlement_extents` and `overture_divisions`).
+
 ## Local data layout
 
 ```

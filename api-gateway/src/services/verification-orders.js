@@ -1458,13 +1458,10 @@ function pricePeriod(src) {
 /**
  * What a coordinate on our own record honestly supports. Only a pin someone
  * physically stood on earns 'rooftop'; everything else is looser.
+ * Shared with Verification OS via listingAccuracy.js — do not fork.
  */
 function cataloguePinPrecision(cat) {
-    const src = String((cat && cat.pin_source) || '').trim().toLowerCase();
-    if (src === 'capture_gps' || src === 'field_gps') return 'rooftop';
-    if (src === 'manual' || src === 'ops_verified') return 'street';
-    if (src === 'geocode') return 'district';
-    return 'block';
+    return require('./listingAccuracy').cataloguePinPrecision(cat);
 }
 
 /** One sentence per precision level. Never implies plot or boundary accuracy. */
@@ -1652,13 +1649,8 @@ async function placesNearby(lat, lng, { type, radius = 1500 } = {}) {
  * One broad sweep classifies most amenities for free; only hospital and police are
  * requested explicitly, because a buyer always asks and they are often missed.
  */
-function shouldRunPinDependentImagery({ havePin, pinSource, geocodePrecision }) {
-    if (!havePin) return false;
-    const src = String(pinSource || '').toLowerCase();
-    if (['capture_gps', 'field_gps', 'ops_verified', 'manual', 'shared_location'].includes(src)) return true;
-    if (['rooftop', 'address', 'street', 'block'].includes(String(geocodePrecision || ''))) return true;
-    if (['district', 'city'].includes(String(geocodePrecision || ''))) return false;
-    return true;
+function shouldRunPinDependentImagery(opts) {
+    return require('./listingAccuracy').shouldRunPinDependentImagery(opts);
 }
 
 async function nearbyContext(lat, lng, budget) {

@@ -1487,11 +1487,12 @@ async function analyzeSatelliteVision(client, verificationId) {
     // 1. Geometry + type from the verification/listing record.
     const { rows: vr } = await client.query(
         `SELECT lv.id,
+                lv.listing_id,
                 ST_AsGeoJSON(lv.plot_polygon::geometry)::text AS polygon_geojson,
                 ST_Y(lv.centroid::geometry) AS centroid_lat,
                 ST_X(lv.centroid::geometry) AS centroid_lng,
                 p.polygon_geojson AS raw_polygon_geojson,
-                p.latitude, p.longitude, p.property_type
+                p.latitude, p.longitude, p.property_type, p.pin_source
          FROM listing_verifications lv
          LEFT JOIN properties p ON p.property_id = lv.listing_id OR p.id::text = lv.listing_id::text
          WHERE lv.id = $1`,
@@ -1504,6 +1505,30 @@ async function analyzeSatelliteVision(client, verificationId) {
     const lng = v.longitude != null ? Number(v.longitude) : (v.centroid_lng != null ? Number(v.centroid_lng) : null);
     if (lat == null || lng == null || isNaN(lat) || isNaN(lng)) {
         return { status: 'no_geometry', note: 'No coordinates or centroid available' };
+    }
+
+    // Same pin-tier / landmark / Street View gates as L1 runChecks. Capture GPS
+    // stays rooftop provenance; a district geocode cannot describe a roof.
+    const listingAccuracy = require('./listingAccuracy');
+    const { mayClaim } = require('./landmark/pinPrecisionTier');
+    const { findPano, FACING_MAX_M, EVIDENCE_MAX_M } = require('./streetView');
+    const accuracy = await listingAccuracy.applyListingAccuracy(client, {
+        verificationId,
+        listingId: v.listing_id,
+    });
+    const havePin = listingAccuracy.shouldRunPinDependentImagery({
+        havePin: true,
+        pinSource: accuracy.pin_source || v.pin_source,
+        geocodePrecision: accuracy.geocode_precision || listingAccuracy.cataloguePinPrecision({ pin_source: v.pin_source }),
+    });
+    const canDescribeStructure = havePin && mayClaim(accuracy.tier, 'satellite_structure_description');
+    if (!canDescribeStructure) {
+        return {
+            status: 'skipped',
+            note: 'Pin is not tight enough to describe a specific structure from satellite or street imagery.',
+            accuracy,
+            street_view_available: false,
+        };
     }
 
     // Parse declared polygon for scoping.
@@ -1548,8 +1573,6 @@ async function analyzeSatelliteVision(client, verificationId) {
     const staticUrl =
         `https://maps.googleapis.com/maps/api/staticmap?center=${lat},${lng}&zoom=18&size=640x640&maptype=satellite&key=${googleKey}` +
         `${footprintPaths.length ? '&' + footprintPaths.join('&') : ''}${declaredPath}`;
-    const streetViewUrl = `https://maps.googleapis.com/maps/api/streetview?size=640x400&location=${lat},${lng}&fov=90&pitch=10&key=${googleKey}`;
-    const streetViewMetaUrl = `https://maps.googleapis.com/maps/api/streetview/metadata?location=${lat},${lng}&key=${googleKey}`;
 
     const getBuf = (url) => new Promise((resolve) => {
         const req = https.get(url, (r) => { 
@@ -1559,15 +1582,30 @@ async function analyzeSatelliteVision(client, verificationId) {
         req.on('error', () => resolve(null));
         req.setTimeout(12000, () => { try { req.destroy(); } catch { /* ignore */ } resolve(null); });
     });
-    const getJson = (url) => new Promise((resolve) => {
-        const req = https.get(url, (r) => { const c = []; r.on('data', d => c.push(d)); r.on('end', () => { try { resolve(JSON.parse(Buffer.concat(c).toString('utf8'))); } catch { resolve(null); } }); r.on('error', () => resolve(null)); });
-        req.on('error', () => resolve(null));
-        req.setTimeout(12000, () => { try { req.destroy(); } catch { /* ignore */ } resolve(null); });
-    });
 
-    const [satBuf, svBuf, svMeta] = await Promise.all([getBuf(staticUrl), getBuf(streetViewUrl), getJson(streetViewMetaUrl)]);
-    if (!satBuf) return { status: 'error', note: 'satellite image fetch failed' };
-    const svAvailable = svMeta?.status === 'OK';
+    const satBuf = await getBuf(staticUrl);
+    if (!satBuf) return { status: 'error', note: 'satellite image fetch failed', accuracy };
+
+    // Street View metadata is free. Static frames are only fetched when the
+    // nearest pano is close enough to be evidence AND the pin tier may claim
+    // "facing the property".
+    let svBuf = null;
+    let svAvailable = false;
+    let svDistanceM = null;
+    const canFaceStreet = mayClaim(accuracy.tier, 'street_view_facing');
+    const pano = await findPano(lat, lng);
+    if (pano && pano.found) {
+        const { distanceM } = require('./streetView');
+        const { shouldBuyStreetImagery } = require('./perOrderGeoPath');
+        svDistanceM = distanceM(pano.lat, pano.lng, lat, lng);
+        const buy = shouldBuyStreetImagery({ found: true, distance_m: svDistanceM }, { evidenceMaxM: EVIDENCE_MAX_M });
+        svAvailable = Boolean(buy.buy && canFaceStreet && svDistanceM <= FACING_MAX_M);
+        if (buy.buy && canFaceStreet) {
+            const streetViewUrl = `https://maps.googleapis.com/maps/api/streetview?size=640x400&location=${lat},${lng}&fov=90&pitch=10&key=${googleKey}`;
+            svBuf = await getBuf(streetViewUrl);
+            svAvailable = Boolean(svBuf);
+        }
+    }
 
     const propType = (v.property_type || 'property');
     const ptl = propType.toLowerCase();
@@ -1637,6 +1675,8 @@ ${VISION_OUTPUT_DISCIPLINE}`;
         property_type: propType,
         is_land: isLand,
         street_view_available: svAvailable,
+        street_view_distance_m: svDistanceM,
+        accuracy,
         anomalies_dropped: anomalyHygiene.dropped.length,
     };
 }
@@ -1650,9 +1690,14 @@ async function persistSatelliteVisionResult(client, verificationId, result) {
     const analysis = result.analysis;
     const propType = result.property_type || 'property';
     const isLand = !!result.is_land;
+    const { mayClaim } = require('./landmark/pinPrecisionTier');
+    const allowStructure = mayClaim(result.accuracy && result.accuracy.tier, 'satellite_structure_description');
 
-    // 5. Derive findings.
+    // 5. Derive findings. Structure claims are gated on the same pin tier as L1.
     const toWrite = [];
+    if (!allowStructure) {
+        return { ...result, findings_written: 0, note: 'structure findings gated by pin tier' };
+    }
     if (analysis.property_type_match === 'mismatch') {
         toWrite.push({ code: 'satellite.type_mismatch', severity: 'block',
             message: `Imagery does not match declared type "${propType}". ${analysis.ai_summary || ''}`.trim() });
@@ -2625,6 +2670,8 @@ module.exports = {
     runSatelliteVisionCheck,
     analyzeSatelliteVision,
     persistSatelliteVisionResult,
+    runListingAccuracy: require('./listingAccuracy').runListingAccuracy,
+    queueListingAccuracy: require('./listingAccuracy').queueListingAccuracy,
     runSentinelTemporalCheck,
     runSentinelAtCoords,
     needsSentinelTemporal,

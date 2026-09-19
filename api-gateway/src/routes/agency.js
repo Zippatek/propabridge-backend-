@@ -735,6 +735,10 @@ router.post('/listings', verifyAgencyToken, async (req, res) => {
             verification.runAnomalyChecks(pool, ver.id).catch((e) => {
                 console.warn('[agency listings] background anomaly checks failed:', e.message);
             });
+            verification.queueListingAccuracy(pool, {
+                verificationId: ver.id,
+                listingId: String(listing.id),
+            });
         });
         res.status(201).json({ listing, verification: ver, findings: [], checks_queued: true });
     } catch (err) {
@@ -1071,6 +1075,7 @@ router.patch('/listings/:id', verifyAgencyToken, async (req, res) => {
         //    verification-spec field changed. Enums are mapped to CHECK-safe
         //    values (UI finished → completed, free-text utilities, etc.).
         let findings = [];
+        let accuracyVerificationId = null;
         if (touchedVerificationFields) {
             const { rows: vrows } = await client.query(
                 `SELECT id FROM listing_verifications WHERE listing_id::text = $1`,
@@ -1078,6 +1083,7 @@ router.patch('/listings/:id', verifyAgencyToken, async (req, res) => {
             );
             if (vrows.length > 0) {
                 const vid = vrows[0].id;
+                accuracyVerificationId = vid;
                 const { fields: sanitized } = verification.sanitizeVerificationPatch(b);
                 const ENUM_VERIFICATION_KEYS = new Set([
                     'construction_status', 'condition', 'title_type', 'payment_plan',
@@ -1118,6 +1124,13 @@ router.patch('/listings/:id', verifyAgencyToken, async (req, res) => {
         }
 
         await client.query('COMMIT');
+
+        if (isMaterialEdit && accuracyVerificationId) {
+            verification.queueListingAccuracy(pool, {
+                verificationId: accuracyVerificationId,
+                listingId: req.params.id,
+            });
+        }
 
         const { rows: out } = await pool.query(
             `SELECT * FROM properties WHERE id::text = $1`,

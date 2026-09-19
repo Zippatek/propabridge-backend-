@@ -93,33 +93,29 @@ what we are willing to claim; it is never reported as a mark against them.
 `scripts/ingest-open-geodata.js` loads Overture buildings, Overture divisions
 and GRID3 Nigeria Settlement Extents v4.1 into PostGIS.
 
-> **Status: the full FCT / Kaduna / Niger datasets are NOT loaded in
-> production yet.** Overture for Nigeria is multi-gigabyte GeoParquet and
-> extracting it is a DuckDB job, not something to stream through Node inside a
-> request path. The migration, the schema, the loader and a small committed
-> fixture are all in place, so candidate ranking is exercised end to end — but
-> until the extraction is run against prod, `buildingCandidates` reports
-> `status: 'not_run'` with `note: 'no database'` or an empty candidate set, and
-> the resolver correctly stays at block tier.
-
-Fixture load (what CI and local development use):
+> **Status (2026-09-19):** the one-command ingest is
+> `bash api-gateway/scripts/geo/ingest_fct_kaduna_niger.sh`. It downloads
+> official Overture extracts (buildings + division_area) and GRID3 Settlement
+> Extents v4.1 clipped to **FCT, Kaduna and Niger** — not the 3-polygon
+> fixture. `data/geofixtures/` remains for unit tests only. Run against
+> Cloud SQL when `DATABASE_URL` is set; if this laptop cannot reach prod,
+> run the same command on ECS `propabridge-prod`.
+>
+> Fixture-only load is still:
 
 ```
 node api-gateway/scripts/ingest-open-geodata.js --fixtures
 ```
 
-Real extraction and load — the DuckDB and `ogr2ogr` commands are in the header
-comment of `scripts/ingest-open-geodata.js`. Summary:
+Real extraction and load:
 
 ```
-# Overture buildings, bbox-subset to FCT
-duckdb -c "INSTALL spatial; LOAD spatial; INSTALL httpfs; LOAD httpfs; COPY (...) TO 'fct-buildings.jsonl' (FORMAT JSON);"
-node api-gateway/scripts/ingest-open-geodata.js --buildings fct-buildings.jsonl --release 2026-08-20.0
-
-# GRID3 settlement extents
-ogr2ogr -f GeoJSONSeq grid3-fct.jsonl NGA_SettlementExtents_v4_1.gpkg -where "state_name IN ('Federal Capital Territory','Kaduna','Niger')"
-node api-gateway/scripts/ingest-open-geodata.js --districts grid3-fct.jsonl --district-source grid3_settlement_extents
+bash api-gateway/scripts/geo/ingest_fct_kaduna_niger.sh
 ```
+
+That one command downloads official Overture extracts (state bboxes, not
+city cores), clips GRID3 to the three states (ArcGIS FeatureServer first;
+HDX 2 GB GeoPackage + ogr2ogr as fallback), and loads PostGIS.
 
 ### Open Buildings confidence
 

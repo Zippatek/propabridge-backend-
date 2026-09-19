@@ -48,7 +48,7 @@ CREATE EXTENSION IF NOT EXISTS postgis;
 
 -- ── A1. District boundaries ─────────────────────────────────────────────────
 
-    50|CREATE TABLE IF NOT EXISTS district_boundaries (
+    CREATE TABLE IF NOT EXISTS district_boundaries (
     id              BIGSERIAL PRIMARY KEY,
     name            TEXT NOT NULL,
     -- Lowercased, punctuation stripped, "District"/"LGA" removed. The lookup key.
@@ -59,7 +59,7 @@ CREATE EXTENSION IF NOT EXISTS postgis;
     source          TEXT NOT NULL,
     -- Stable upstream id (Overture GERS id, GRID3 feature id) for refreshes.
     source_id       TEXT,
-    60|    geom            GEOMETRY(MULTIPOLYGON, 4326) NOT NULL,
+        geom            GEOMETRY(MULTIPOLYGON, 4326) NOT NULL,
     loaded_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -69,7 +69,7 @@ CREATE INDEX IF NOT EXISTS idx_district_boundaries_name
     ON district_boundaries (name_normalized);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_district_boundaries_source_id
     ON district_boundaries (source, source_id) WHERE source_id IS NOT NULL;
-    70|
+    
 COMMENT ON TABLE district_boundaries IS
     'Hard district polygons. Every candidate building must fall inside one — this is what removes the wrong-city class of error. ODbL sources; internal use only.';
 
@@ -79,7 +79,7 @@ COMMENT ON TABLE district_boundaries IS
 CREATE TABLE IF NOT EXISTS overture_buildings (
     id           BIGSERIAL PRIMARY KEY,
     -- Overture GERS stable id, so a footprint keeps its identity across releases.
-    80|    gers_id      TEXT,
+        gers_id      TEXT,
     -- Contributing datasets: osm | microsoft | google_open_buildings | ...
     sources      TEXT[] NOT NULL DEFAULT ARRAY['overture']::TEXT[],
     -- Open Buildings score where the footprint is ML-derived. Uncalibrated:
@@ -89,7 +89,7 @@ CREATE TABLE IF NOT EXISTS overture_buildings (
     class        TEXT,
     num_floors   INTEGER,
     height_m     NUMERIC,
-    90|    geom         GEOMETRY(POLYGON, 4326) NOT NULL,
+        geom         GEOMETRY(POLYGON, 4326) NOT NULL,
     release      TEXT,
     loaded_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -99,7 +99,7 @@ CREATE INDEX IF NOT EXISTS idx_overture_buildings_geom
 CREATE UNIQUE INDEX IF NOT EXISTS idx_overture_buildings_gers
     ON overture_buildings (gers_id) WHERE gers_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_overture_buildings_sources
-   100|    ON overture_buildings USING GIN (sources);
+       ON overture_buildings USING GIN (sources);
 
 COMMENT ON TABLE overture_buildings IS
     'Conflated building footprints (OSM + Microsoft + Google Open Buildings) with GERS stable ids. ODbL / CC BY 4.0; internal store, attribution rendered where shown. A MISSING footprint is incomplete data, never evidence against a property or a seller.';
@@ -109,7 +109,7 @@ COMMENT ON TABLE overture_buildings IS
 
 CREATE TABLE IF NOT EXISTS open_buildings_s2_thresholds (
     s2_token   TEXT PRIMARY KEY,
-   110|    s2_level   INTEGER NOT NULL DEFAULT 4,
+       s2_level   INTEGER NOT NULL DEFAULT 4,
     -- Confidence at which this cell reaches 90% precision, per Google.
     threshold  NUMERIC(4,3) NOT NULL,
     release    TEXT,
@@ -120,7 +120,7 @@ COMMENT ON TABLE open_buildings_s2_thresholds IS
     'Google Open Buildings per-S2-cell confidence threshold for 90% precision. The per-building confidence is an uncalibrated ranking, so a blanket 0.65 cutoff is a false precision; this table is what makes the filter mean something.';
 
 
-   120|-- ── A4. Pin precision tier on properties ────────────────────────────────────
+   -- ── A4. Pin precision tier on properties ────────────────────────────────────
 --
 -- Sits ALONGSIDE pin_source. pin_source says where a coordinate came from;
 -- pin_precision_tier says how tight it is. An ops-verified pin on a gate is a
@@ -130,7 +130,7 @@ COMMENT ON TABLE open_buildings_s2_thresholds IS
 -- Text alone can never reach it, however cleanly an advert parses.
 
 ALTER TABLE IF EXISTS properties
-   130|    ADD COLUMN IF NOT EXISTS pin_precision_tier   VARCHAR,
+       ADD COLUMN IF NOT EXISTS pin_precision_tier   VARCHAR,
     ADD COLUMN IF NOT EXISTS pin_precision_reason TEXT,
     ADD COLUMN IF NOT EXISTS pin_anchor_place_id  TEXT;
 
@@ -140,7 +140,7 @@ BEGIN
         SELECT 1 FROM pg_constraint WHERE conname = 'properties_pin_precision_tier_check'
     ) THEN
         ALTER TABLE properties
-   140|            ADD CONSTRAINT properties_pin_precision_tier_check
+               ADD CONSTRAINT properties_pin_precision_tier_check
             CHECK (pin_precision_tier IS NULL OR pin_precision_tier IN (
                 'rooftop', 'street', 'block', 'district', 'unresolved'
             ));
@@ -151,7 +151,7 @@ COMMENT ON COLUMN properties.pin_precision_tier IS
     'How tight the pin is: rooftop(~15m) | street(~40m) | block(~150m) | district(area only) | unresolved. Gates what the report may claim. rooftop needs observed provenance; text can never reach it.';
 
 
-   150|-- ── A5. open_data becomes a recognised pin source ───────────────────────────
+   -- ── A5. open_data becomes a recognised pin source ───────────────────────────
 --
 -- A footprint centroid from Overture / OSM / Open Buildings. Derived rather
 -- than observed, so it ranks below anything a human or a device established,
@@ -161,7 +161,7 @@ COMMENT ON COLUMN properties.pin_precision_tier IS
 DO $$
 BEGIN
     IF EXISTS (
-   160|        SELECT 1 FROM pg_constraint WHERE conname = 'properties_pin_source_check'
+           SELECT 1 FROM pg_constraint WHERE conname = 'properties_pin_source_check'
     ) THEN
         ALTER TABLE properties DROP CONSTRAINT properties_pin_source_check;
     END IF;
@@ -171,7 +171,7 @@ BEGIN
             'capture_gps', 'field_gps', 'manual', 'ops_verified',
             'shared_location', 'open_data', 'geocode', 'import', 'unknown'
         ));
-   170|END $$;
+   END $$;
 
 
 -- ── B. Google coordinate expiry (Maps Platform terms §6.3.1) ────────────────
@@ -181,7 +181,7 @@ ALTER TABLE IF EXISTS properties
     -- is ours, or its origin is unattributable — in both cases the sweeper
     -- leaves it alone. Only a timestamped Google coordinate ever expires.
     ADD COLUMN IF NOT EXISTS pin_google_fetched_at TIMESTAMPTZ,
-   180|    -- Exempt under §6.3.1 and storable permanently. Keeping the identifier is
+       -- Exempt under §6.3.1 and storable permanently. Keeping the identifier is
     -- what lets us re-fetch the perishable coordinate instead of hoarding it.
     ADD COLUMN IF NOT EXISTS google_place_id       TEXT,
     ADD COLUMN IF NOT EXISTS google_pano_id        TEXT;
@@ -191,7 +191,7 @@ COMMENT ON COLUMN properties.pin_google_fetched_at IS
 COMMENT ON COLUMN properties.google_place_id IS
     'Google place_id. Explicitly exempt from the 30-day caching limit and stored permanently, so the perishable coordinate can be re-fetched rather than retained.';
 COMMENT ON COLUMN properties.google_pano_id IS
-   190|    'Google Street View pano_id. Exempt from the 30-day caching limit and stored permanently.';
+       'Google Street View pano_id. Exempt from the 30-day caching limit and stored permanently.';
 
 -- Drives the expiry sweep. Partial, so it only indexes rows in scope.
 CREATE INDEX IF NOT EXISTS idx_properties_google_pin_expiry

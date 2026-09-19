@@ -65,7 +65,7 @@
 
 'use strict';
 
-require('dotenv').config();
+require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 
 const fs = require('fs');
 const path = require('path');
@@ -154,7 +154,7 @@ async function loadBuildings(db, file, release) {
                     `INSERT INTO overture_buildings
                         (gers_id, sources, confidence, name, class, num_floors, height_m, geom, release)
                      VALUES ($1,$2,$3,$4,$5,$6,$7,${g.sql},$9)
-                     ON CONFLICT (gers_id) DO UPDATE SET
+                     ON CONFLICT (gers_id) WHERE gers_id IS NOT NULL DO UPDATE SET
                         sources = EXCLUDED.sources,
                         confidence = EXCLUDED.confidence,
                         name = EXCLUDED.name,
@@ -212,16 +212,16 @@ async function loadDistricts(db, file, source) {
             continue;
         }
         try {
-            await db.query(
-                `INSERT INTO district_boundaries
-                    (name, name_normalized, state, lga, source, source_id, geom)
-                 VALUES ($1,$2,$3,$4,$5,$6, ST_Multi(${g.sql}))
-                 ON CONFLICT (source, source_id) DO UPDATE SET
-                    name = EXCLUDED.name,
-                    name_normalized = EXCLUDED.name_normalized,
-                    state = EXCLUDED.state,
-                    geom = EXCLUDED.geom,
-                    loaded_at = NOW()`,
+                await db.query(
+                    `INSERT INTO district_boundaries
+                        (name, name_normalized, state, lga, source, source_id, geom)
+                     VALUES ($1,$2,$3,$4,$5,$6, ST_Multi(${g.sql}))
+                     ON CONFLICT (source, source_id) WHERE source_id IS NOT NULL DO UPDATE SET
+                        name = EXCLUDED.name,
+                        name_normalized = EXCLUDED.name_normalized,
+                        state = EXCLUDED.state,
+                        geom = EXCLUDED.geom,
+                        loaded_at = NOW()`,
                 [
                     String(name),
                     normalizeDistrictName(name),
@@ -293,8 +293,30 @@ async function main() {
 
     let db;
     try {
-        db = require('../src/db').pool || require('../src/db');
-        await db.query('SELECT 1');
+    const { Pool } = require('pg');
+    const host = process.env.INGEST_DB_HOST || process.env.DB_HOST;
+    const database = process.env.INGEST_DB_NAME || process.env.DB_NAME;
+    const user = process.env.INGEST_DB_USER || process.env.DB_USER;
+    const password = process.env.INGEST_DB_PASSWORD || process.env.DB_PASS || process.env.DB_PASSWORD;
+    const port = Number(process.env.INGEST_DB_PORT || process.env.DB_PORT || 5432);
+    if (!host || !database || !user) {
+        throw new Error('DB_HOST / DB_NAME / DB_USER (or INGEST_DB_*) required — refusing pg-mem');
+    }
+    db = new Pool({
+        host,
+        port,
+        database,
+        user,
+        password,
+        connectionTimeoutMillis: 15000,
+        ssl: String(process.env.DB_SSL || '').toLowerCase() === 'true' ? { rejectUnauthorized: false } : undefined,
+    });
+    await db.query('SELECT 1');
+    const ext = await db.query("SELECT extname FROM pg_extension WHERE extname = 'postgis'");
+    if (!ext.rows.length) {
+        throw new Error('PostGIS is not installed on this database (CREATE EXTENSION postgis)');
+    }
+    console.log(`Connected to ${database} on ${host}:${port} (PostGIS ok)`);
     } catch (e) {
         console.error(`No database connection: ${e.message}`);
         console.error('Set DB_HOST / DB_NAME / DB_USER / DB_PASSWORD (or DATABASE_URL) and retry.');
@@ -317,6 +339,20 @@ async function main() {
         console.log(`  thresholds: ${JSON.stringify(summary.thresholds)}`);
     }
 
+    try {
+        const counts = await db.query(`
+            SELECT
+              (SELECT COUNT(*)::int FROM overture_buildings) AS overture_buildings,
+              (SELECT COUNT(*)::int FROM district_boundaries WHERE source = 'grid3_settlement_extents') AS grid3_districts,
+              (SELECT COUNT(*)::int FROM district_boundaries WHERE source = 'overture_divisions') AS overture_divisions,
+              (SELECT COUNT(*)::int FROM district_boundaries) AS district_boundaries_total
+        `);
+        summary.table_counts = counts.rows[0];
+        console.log('\nPostGIS row counts:', JSON.stringify(summary.table_counts));
+    } catch (e) {
+        console.warn('Could not read row counts (tables may not exist yet):', e.message);
+    }
+
     console.log('\nDone.');
     console.log(JSON.stringify(summary, null, 2));
 
@@ -324,14 +360,17 @@ async function main() {
         console.log(
             '\n*** FIXTURES ONLY ***\n' +
             'This loaded the small committed sample so candidate ranking can be exercised\n' +
-            'end to end. It is NOT production coverage. Real FCT / Kaduna / Niger loading\n' +
-            'needs the DuckDB and ogr2ogr extraction steps in the header of this script.\n',
+            'end to end. It is NOT production coverage. Load FCT / Kaduna / Niger with:\n' +
+            '  bash api-gateway/scripts/geo/ingest_fct_kaduna_niger.sh\n',
         );
     }
     console.log(
         'Attribution reminder: Overture / OSM / Microsoft / GRID3 are ODbL and this store is\n' +
         'internal. Google Open Buildings is CC BY 4.0. Render attributions wherever shown.',
     );
+    try {
+        if (db) await db.end();
+    } catch { /* ignore */ }
     process.exit(0);
 }
 

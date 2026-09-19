@@ -1437,7 +1437,9 @@ async function ensureSatelliteVisionCacheColumns() {
                 ADD COLUMN IF NOT EXISTS footprint_check_at TIMESTAMPTZ,
                 ADD COLUMN IF NOT EXISTS sentinel_temporal_result JSONB,
                 ADD COLUMN IF NOT EXISTS sentinel_temporal_at TIMESTAMPTZ,
-                ADD COLUMN IF NOT EXISTS anomaly_checks_at TIMESTAMPTZ;
+                ADD COLUMN IF NOT EXISTS anomaly_checks_at TIMESTAMPTZ,
+                ADD COLUMN IF NOT EXISTS location_accuracy JSONB,
+                ADD COLUMN IF NOT EXISTS location_accuracy_at TIMESTAMPTZ;
         `);
     } catch (e) {
         console.error('[Startup] satellite vision cache columns skipped (non-fatal):', e.message);

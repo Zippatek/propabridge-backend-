@@ -1,17 +1,15 @@
 #!/usr/bin/env bash
 #
-# Download Overture Maps buildings for Abuja / Kaduna / Minna bboxes.
-#
-# Prefers the official `overturemaps` CLI when available; otherwise falls back
-# to unsigned AWS S3 + duckdb/python filtering.
+# Download Overture Maps buildings for FCT, Kaduna and Niger state bboxes
+# (not the tiny city cores). Official extract via overturemaps CLI.
 #
 # Usage:
 #   bash scripts/geo/download_overture_buildings.sh
-#   bash scripts/geo/download_overture_buildings.sh --release 2026-07-22.0
+#   bash scripts/geo/download_overture_buildings.sh --release 2026-08-20.0
 #
 set -euo pipefail
 
-RELEASE="2026-07-22.0"
+RELEASE="${OVERTURE_RELEASE:-2026-08-20.0}"
 DATA_DIR=""
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
@@ -26,15 +24,15 @@ done
 ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 DATA_DIR="${DATA_DIR:-$ROOT/data/geo/overture}"
 mkdir -p "$DATA_DIR"
-OUT="$DATA_DIR/buildings_aoi.geojsonl"
 META="$DATA_DIR/RELEASE.txt"
 echo "$RELEASE" > "$META"
 
-# west,south,east,north per city — unioned as three downloads then concat
+# west,south,east,north — matches ingest-open-geodata.js STATE_BBOX
+# Filenames use state_ prefix so older city-core extracts are not skipped.
 declare -a BBOXES=(
-  "abuja:7.25,8.85,7.65,9.25"
-  "kaduna:7.35,10.40,7.55,10.65"
-  "minna:6.45,9.55,6.65,9.70"
+  "state_fct:6.6,8.4,7.6,9.4"
+  "state_kaduna:6.0,9.0,9.0,11.5"
+  "state_niger:3.6,8.4,7.8,11.4"
 )
 
 ensure_overturemaps() {
@@ -43,54 +41,42 @@ ensure_overturemaps() {
     python3 -m venv "$VENV"
     "$VENV/bin/pip" install -q "overturemaps" "pyarrow"
   fi
-  # Prefer venv binary even if a system one exists — PATH may not include it.
   export PATH="$VENV/bin:$PATH"
   command -v overturemaps >/dev/null 2>&1
 }
 
-echo "==> Overture release $RELEASE -> $DATA_DIR"
-: > "$OUT"
+echo "==> Overture buildings release $RELEASE -> $DATA_DIR"
 
-if ensure_overturemaps; then
-  for entry in "${BBOXES[@]}"; do
-    city="${entry%%:*}"
-    bbox="${entry#*:}"
-    city_out="$DATA_DIR/buildings_${city}.geojsonl"
-    echo "  downloading $city bbox=$bbox"
-    # overturemaps download --bbox west,south,east,north
-    if [[ -f "$city_out" && -s "$city_out" ]]; then
-      echo "  skip existing $city_out"
-    else
-      overturemaps download \
-        --bbox="$bbox" \
-        -f geojsonseq \
-        --type=building \
-        --release="$RELEASE" \
-        -o "$city_out" || {
-          echo "WARN: overturemaps download failed for $city — trying combined AOI" >&2
-          continue
-        }
-    fi
-    cat "$city_out" >> "$OUT"
-  done
-else
+if ! ensure_overturemaps; then
   echo "ERROR: could not install overturemaps" >&2
   exit 1
 fi
 
-# Also try combined AOI if per-city files empty
-if [[ ! -s "$OUT" ]]; then
-  echo "  fallback: combined AOI bbox"
-  overturemaps download \
-    --bbox="6.40,8.80,7.70,10.70" \
-    -f geojsonseq \
-    --type=building \
-    -o "$OUT"
-fi
+COMBINED="$DATA_DIR/buildings_aoi.geojsonl"
+: > "$COMBINED"
 
-LINES=$(wc -l < "$OUT" | tr -d ' ')
-echo "==> Wrote $LINES features to $OUT"
+for entry in "${BBOXES[@]}"; do
+  city="${entry%%:*}"
+  bbox="${entry#*:}"
+  city_out="$DATA_DIR/buildings_${city}.geojsonl"
+  echo "  downloading $city buildings bbox=$bbox"
+  if [[ -f "$city_out" && -s "$city_out" ]]; then
+    echo "  skip existing $city_out"
+  else
+    overturemaps download \
+      --bbox="$bbox" \
+      -f geojsonseq \
+      --type=building \
+      --release="$RELEASE" \
+      -o "$city_out"
+  fi
+  cat "$city_out" >> "$COMBINED"
+done
+
+LINES=$(wc -l < "$COMBINED" | tr -d ' ')
+echo "==> Wrote $LINES building features to $COMBINED"
 cat > "$DATA_DIR/ATTRIBUTION.txt" <<'EOF'
 © Overture Maps Foundation (and per-feature sources)
 https://docs.overturemaps.org/attribution/
+ODbL. Internal Propabridge use only.
 EOF

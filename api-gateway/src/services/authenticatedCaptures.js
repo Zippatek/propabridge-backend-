@@ -995,6 +995,10 @@ async function syncCaptureEvidenceToProperty(session) {
         });
         gpsStamped = stamped.written;
         gpsStampSkipReason = stamped.written ? null : stamped.reason || null;
+        if (stamped.written) {
+            const { queueListingAccuracy } = require('./listingAccuracy');
+            queueListingAccuracy(pool, { listingId });
+        }
     }
 
     // Surface activity on intake without mutating WA draft photo array.

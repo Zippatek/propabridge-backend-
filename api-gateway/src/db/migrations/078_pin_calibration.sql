@@ -19,7 +19,7 @@
 --
 -- Additive and idempotent.
 
-    20|CREATE TABLE IF NOT EXISTS pin_calibration_labels (
+    CREATE TABLE IF NOT EXISTS pin_calibration_labels (
     id                BIGSERIAL PRIMARY KEY,
 
     -- What was being resolved.
@@ -29,7 +29,7 @@
     state             TEXT,
 
     -- GROUND TRUTH. Only ever a coordinate a human established on site.
-    30|    -- Never a geocode, never a guess, never another model's output.
+        -- Never a geocode, never a guess, never another model's output.
     -- Nullable until an ops visit fills them. A fabricated coordinate would
     -- look like evidence, so pending rows stay null rather than guessed.
     truth_lat         DOUBLE PRECISION,
@@ -41,7 +41,7 @@
     predicted_lat     DOUBLE PRECISION,
     predicted_lng     DOUBLE PRECISION,
     predicted_tier    TEXT,                   -- rooftop | street | block | district | unresolved
-    40|    predicted_anchor  TEXT,                   -- the landmark that anchored it
+        predicted_anchor  TEXT,                   -- the landmark that anchored it
     candidate_count   INTEGER,
     region_radius_m   INTEGER,
 
@@ -51,7 +51,7 @@
 
     predicted_at      TIMESTAMPTZ,
     created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    50|    updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_pin_calibration_ref
@@ -61,7 +61,7 @@ CREATE INDEX IF NOT EXISTS idx_pin_calibration_tier
 
 COMMENT ON TABLE pin_calibration_labels IS
     'Hand-labelled ground-truth coordinates vs resolver predictions. Ground truth is only ever a human on-site observation. Used to check whether "block = about 150 m" is actually true; if it is not, the thresholds move.';
-    60|COMMENT ON COLUMN pin_calibration_labels.truth_source IS
+    COMMENT ON COLUMN pin_calibration_labels.truth_source IS
     'How the true coordinate was established on the ground. A geocode is never ground truth.';
 COMMENT ON COLUMN pin_calibration_labels.within_tier IS
     'Whether error_m fell inside the accuracy the predicted tier claims. The fraction true, per tier, is the calibration number.';
