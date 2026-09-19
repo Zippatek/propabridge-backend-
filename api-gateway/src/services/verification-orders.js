@@ -1310,24 +1310,29 @@ async function lookupCatalogListing(listingUrl) {
     const propertyId = idMatch ? idMatch[1].toUpperCase() : null;
     const numericId = /^\d+$/.test(raw) ? raw : null;
     if (!slug && !propertyId && !numericId) return null;
+    // `SELECT *`, not a column list: one renamed or moved column used to make
+    // this throw, and the catch below turned our own listing into "not ours"
+    // silently. Two live reports went out wrong that way.
+    const { rows } = await pool.query(
+        `SELECT * FROM properties
+          WHERE ($1::text IS NOT NULL AND slug = $1)
+             OR ($2::text IS NOT NULL AND UPPER(property_id) = $2)
+             OR ($3::text IS NOT NULL AND id::text = $3)
+          LIMIT 1`,
+        [slug, propertyId, numericId]
+    );
+    const row = rows[0];
+    if (!row) return null;
     try {
-        const { rows } = await pool.query(
-            `SELECT p.id, p.property_id, p.slug, p.title, p.location, p.city, p.neighbourhood,
-                    p.latitude, p.longitude, p.pin_source, p.verification_status, p.verified,
-                    p.listing_type, p.transaction_type, p.price, p.currency,
-                    p.bedrooms, p.bathrooms, p.size_sqm, p.property_type, p.finishing, p.amenities,
-                    p.agency_id, p.title_type, p.title_file_no, p.images, p.details,
-                    lv.construction_status, lv.physical_construction_status
-             FROM properties p
-             LEFT JOIN listing_verifications lv ON lv.listing_id::text = p.property_id::text
-             WHERE ($1::text IS NOT NULL AND p.slug = $1)
-                OR ($2::text IS NOT NULL AND UPPER(p.property_id) = $2)
-                OR ($3::text IS NOT NULL AND p.id::text = $3)
-             LIMIT 1`,
-            [slug, propertyId, numericId]
-        );
-        const row = rows[0];
-        if (!row) return null;
+        const lvRes = await pool
+            .query(
+                `SELECT construction_status, physical_construction_status
+                   FROM listing_verifications
+                  WHERE listing_id::text = $1 LIMIT 1`,
+                [String(row.property_id || '')]
+            )
+            .catch(() => ({ rows: [] }));
+        if (lvRes.rows[0]) Object.assign(row, lvRes.rows[0]);
         const details = row.details && typeof row.details === 'object' ? row.details : {};
         row.price_label = details.price_label || null;
         row.pricing_unit = details.pricing_unit || null;
@@ -1391,8 +1396,12 @@ async function lookupCatalogListing(listingUrl) {
         }
         return row;
     } catch (e) {
-        console.warn('[verification-orders] catalog lookup skipped:', e.message);
-        return null;
+        // We know the row exists — enrichment failing must not discard it.
+        console.warn('[verification-orders] catalog enrichment partial:', e.message);
+        row.transaction_kind = row.transaction_kind || transactionKind(row);
+        row.price_period = row.price_period || (row.transaction_kind === 'rent' ? 'year' : null);
+        if (!Array.isArray(row.images)) row.images = [];
+        return row;
     }
 }
 
@@ -2502,6 +2511,14 @@ function assembleReport(row, ctx) {
         samePhotos = { status: 'not_run', count: 0, matches: [] },
     } = ctx;
 
+    // One gate for every location-dependent claim in this report. The tier
+    // says how tight the pin is; this asks whether a given sentence is
+    // entitled to exist at that tier. With no tier resolved we fall back to
+    // the old behaviour rather than silently blanking a working report.
+    const precisionTier = checks.pin_precision_tier || null;
+    const { mayClaim: tierMayClaim } = require('./landmark/pinPrecisionTier');
+    const tierAllows = (claimKey) => (precisionTier ? tierMayClaim(precisionTier, claimKey) : true);
+
     const locationOk = Boolean(checks.geocode && checks.geocode.ok);
     const claimedArea = tidyAdvertArea(
         (listing && (listing.area || listing.address)) ||
@@ -3004,13 +3021,23 @@ function assembleReport(row, ctx) {
             images: [{ url: checks.map_image_url, label: 'Map and aerial view of the pin' }],
         });
     }
-    if (street.status === 'ok' && street.images.length) {
+    if (street.status === 'ok' && street.images.length && street.show_as_evidence !== false) {
+        // Captions already carry the real camera distance; at block tier and
+        // below we additionally strip any "facing the property" framing,
+        // because the pin is not the property.
+        const canFace = tierAllows('street_view_facing');
         evidence.push({
             kind: 'street',
             label: 'Street level',
             status: 'ok',
             text: streetViewTextFor(street),
-            images: street.images.map((im) => ({ url: im.url, label: im.label })),
+            images: street.images.map((im) => ({
+                url: im.url,
+                label:
+                    !canFace && /facing the property/i.test(im.label || '')
+                        ? `Nearest street imagery in the area, ${street.distance_m}m from our pin`
+                        : im.label,
+            })),
         });
     } else {
         evidence.push({
@@ -3024,7 +3051,10 @@ function assembleReport(row, ctx) {
             images: [],
         });
     }
-    if (chips.t0 || chips.t1) {
+    // Satellite structure description is a claim about a specific building. At
+    // block tier and below the pin is not that building, so the imagery would
+    // be describing whatever happens to sit under a district centroid.
+    if ((chips.t0 || chips.t1) && tierAllows('satellite_structure_description')) {
         const timeline = [];
         if (chips.t0) timeline.push({ url: chips.t0, label: labelForChip(analysis, 't0') });
         if (chips.t1) timeline.push({ url: chips.t1, label: labelForChip(analysis, 't1') });
@@ -3034,6 +3064,14 @@ function assembleReport(row, ctx) {
             status: 'ok',
             text: sanitizeCustomerText(satelliteText(satellite, isLandClaim)),
             images: timeline,
+        });
+    } else if (chips.t0 || chips.t1) {
+        evidence.push({
+            kind: 'satellite',
+            label: 'Change over time',
+            status: 'withheld',
+            text: `We did not place this property precisely enough to describe what is standing on it. ${(checks.landmark && checks.landmark.wording) || ''}`.trim(),
+            images: [],
         });
     }
     if (photos.status === 'complete' && photos.photos.length && !photos.not_property_media) {
@@ -3598,7 +3636,7 @@ function buildInfrastructureSection({ places, street, terrain, disco, footprint,
     // Below street tier the pin is not the property, so a distance measured
     // from it is not a distance to anything the buyer is buying. Re-express
     // from the anchoring landmark where we have one, and suppress otherwise.
-    const { amenityDistancePolicy } = require('./landmark/pinPrecisionTier');
+    const { amenityDistancePolicy, mayClaim: tierMayClaimHere } = require('./landmark/pinPrecisionTier');
     const policy = tier
         ? amenityDistancePolicy(tier, anchorLandmark)
         : { mode: 'from_pin', note: null };
@@ -3677,7 +3715,11 @@ function buildInfrastructureSection({ places, street, terrain, disco, footprint,
 
     if (!bits.length) bits.push('Infrastructure context did not load for this pin.');
 
+    // A roof count around the pin is a structural claim. Below street tier the
+    // pin is not the property, so the number would describe the neighbourhood.
+    // Absence of a footprint is never reported against the seller either way.
     const buildingsWithin90 =
+        (!tier || tierMayClaimHere(tier, 'footprint_area')) &&
         footprint && footprint.status === 'complete' && Number.isFinite(Number(footprint.building_count))
             ? Number(footprint.building_count)
             : null;
