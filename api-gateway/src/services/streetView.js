@@ -84,12 +84,13 @@ function captureLabel(date) {
  * @returns {Promise<{ found: boolean, pano_id?: string, lat?: number, lng?: number,
  *                     date?: string|null, radius_m?: number, reason?: string }>}
  */
-async function findPano(lat, lng) {
+async function findPano(lat, lng, budget) {
     const key = mapsKey();
     if (!key) return { found: false, reason: 'maps_key_missing' };
 
     let lastStatus = null;
     for (const radius of SEARCH_RADII_M) {
+        if (budget && !budget.spend('street_view_metadata', `radius=${radius}`)) break;
         const url =
             `https://maps.googleapis.com/maps/api/streetview/metadata` +
             `?location=${lat},${lng}&radius=${radius}&source=outdoor&key=${key}`;
@@ -147,16 +148,37 @@ async function fetchStreetImage({ panoId, lat, lng, heading, key }) {
  *   images: { url: string, heading: number, label: string }[],
  * }>}
  */
-async function captureStreetView(publicId, lat, lng) {
+async function captureStreetView(publicId, lat, lng, { budget } = {}) {
     const key = mapsKey();
     if (!key) return { status: 'not_run', note: 'maps key missing', images: [] };
     if (lat == null || lng == null || !Number.isFinite(Number(lat)) || !Number.isFinite(Number(lng))) {
         return { status: 'not_run', note: 'no coordinates', images: [] };
     }
 
-    const pano = await findPano(Number(lat), Number(lng));
+    // findPano hits the Street View METADATA endpoint, which is free and
+    // unlimited. Nothing below spends on a Static frame until metadata has
+    // confirmed a pano exists and told us how far away it is.
+    const pano = await findPano(Number(lat), Number(lng), budget);
     if (!pano.found) {
         const denied = /REQUEST_DENIED|OVER_QUERY_LIMIT|maps_key_missing/i.test(pano.reason || '');
+        if (!denied) {
+            // Google never drove a lot of Nigerian estate roads. Mapillary is
+            // crowd-sourced and sometimes has a sequence there. Silently
+            // skipped when MAPILLARY_TOKEN is unset.
+            const fallback = await require('./mapillary').captureFallbackImagery(
+                Number(lat),
+                Number(lng),
+                { maxDistanceM: EVIDENCE_MAX_M },
+            );
+            if (fallback.status === 'ok' && fallback.images.length) {
+                return {
+                    ...fallback,
+                    // Community imagery never claims to face the property.
+                    facing_property: false,
+                    show_as_evidence: true,
+                };
+            }
+        }
         return {
             status: denied ? 'not_run' : 'no_coverage',
             note: pano.reason || 'no pano',
@@ -165,6 +187,23 @@ async function captureStreetView(publicId, lat, lng) {
     }
 
     const away = distanceM(pano.lat, pano.lng, Number(lat), Number(lng));
+
+    const { shouldBuyStreetImagery } = require('./perOrderGeoPath');
+    const buy = shouldBuyStreetImagery({ found: true, distance_m: away });
+    // Past EVIDENCE_MAX_M the frame is not evidence about this property, so
+    // buying three Static images would be spending an order's budget to
+    // produce a misleading picture. Keep the free pano_id and stop here.
+    if (!buy.buy || away > EVIDENCE_MAX_M) {
+        return {
+            status: 'no_coverage',
+            note: `nearest pano ${away}m away — too far to be evidence`,
+            pano_id: pano.pano_id || null,
+            distance_m: away,
+            images: [],
+            show_as_evidence: false,
+            facing_property: false,
+        };
+    }
     const facing = away > 6 ? bearing(pano.lat, pano.lng, Number(lat), Number(lng)) : 0;
     const { uploadToCDN } = require('./media/uploadToCDN');
     const prefix = `verify/${String(publicId).replace(/[^a-zA-Z0-9._-]/g, '_')}/street/`;
@@ -184,6 +223,7 @@ async function captureStreetView(publicId, lat, lng) {
     const settled = await Promise.all(
         wanted.map(async (shot) => {
             try {
+                if (budget && !budget.spend('street_view_static', shot.label)) return null;
                 const buf = await fetchStreetImage({
                     panoId: pano.pano_id,
                     lat: pano.lat,

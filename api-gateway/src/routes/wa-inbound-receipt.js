@@ -57,7 +57,37 @@ router.post('/', requireInternal, async (req, res) => {
             receivedAt: body.receivedAt || body.received_at || null,
         });
 
-        res.json({ success: true, data: row });
+        // Shared-location pin only. Media attach stays on the existing VO
+        // path (7b415cb / 1e7619e / af9486a / 2452a84) — we do not download
+        // or re-route images here.
+        let pinCapture = null;
+        try {
+            const propertyHint = body.propertyId || body.property_id || body.publicId || body.public_id;
+            if (propertyHint && (body.Latitude != null || body.latitude != null)) {
+                const { extractPinFromInbound, acceptCooperativePin } = require('../services/sellerPinCapture');
+                const pin = extractPinFromInbound({ body });
+                if (pin) {
+                    const { pool } = require('../config/database');
+                    let propertyId = /^\d+$/.test(String(propertyHint)) ? Number(propertyHint) : null;
+                    if (!propertyId) {
+                        const found = await pool.query(
+                            `SELECT id FROM properties WHERE public_id = $1 LIMIT 1`,
+                            [String(propertyHint)],
+                        );
+                        propertyId = found.rows[0] && found.rows[0].id;
+                    }
+                    if (propertyId) {
+                        pinCapture = await acceptCooperativePin(pool, propertyId, pin, {
+                            observedAt: body.receivedAt || body.received_at || new Date().toISOString(),
+                        });
+                    }
+                }
+            }
+        } catch (pinErr) {
+            console.warn('[wa-inbound-receipt] seller pin skipped:', pinErr.message);
+        }
+
+        res.json({ success: true, data: row, pin_capture: pinCapture });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }

@@ -169,7 +169,7 @@ BEGIN
         ADD CONSTRAINT properties_pin_source_check
         CHECK (pin_source IS NULL OR pin_source IN (
             'capture_gps', 'field_gps', 'manual', 'ops_verified',
-            'open_data', 'geocode', 'import', 'unknown'
+            'shared_location', 'open_data', 'geocode', 'import', 'unknown'
         ));
    170|END $$;
 

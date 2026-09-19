@@ -24,6 +24,7 @@ const PIN_SOURCES = [
     'field_gps',
     'manual',
     'ops_verified',
+    'shared_location',
     'open_data',
     'geocode',
     'import',
@@ -35,6 +36,11 @@ const PIN_SOURCE_STRENGTH = {
     capture_gps: 4,
     field_gps: 4,
     ops_verified: 3,
+    // A pin the seller or buyer shared on WhatsApp. Cooperative and far better
+    // than a geocode, so it lifts the precision tier — but WhatsApp does not
+    // tell us whether the sender stood there or dragged the marker across
+    // town, so it is NOT rooftop-eligible. See ROOFTOP_PROVENANCE.
+    shared_location: 3,
     // A footprint centroid from Overture / OSM / Open Buildings. Still derived
     // rather than observed, so it stays below anything a human or a device
     // established — but it outranks a geocode of an address string, and unlike
@@ -135,14 +141,16 @@ async function stampPropertyPin(db, propertyId, pin) {
     }
 
     const observedAt = pin.observedAt ? new Date(pin.observedAt) : new Date();
+    const tier = normalizePinPrecisionTier(pin && pin.tier);
     const { rowCount } = await db.query(
         `UPDATE properties
-            SET latitude        = $2,
-                longitude       = $3,
-                pin_source      = $4,
-                pin_accuracy_m  = $5,
-                pin_observed_at = $6,
-                updated_at      = NOW()
+            SET latitude            = $2,
+                longitude           = $3,
+                pin_source          = $4,
+                pin_accuracy_m      = $5,
+                pin_observed_at     = $6,
+                pin_precision_tier  = COALESCE($7, pin_precision_tier),
+                updated_at          = NOW()
           WHERE id::text = $1 AND deleted_at IS NULL`,
         [
             String(propertyId),
@@ -153,18 +161,46 @@ async function stampPropertyPin(db, propertyId, pin) {
                 ? Number(pin.accuracyM)
                 : null,
             Number.isNaN(observedAt.getTime()) ? new Date() : observedAt,
+            tier,
         ],
     );
-    return { written: (rowCount || 0) > 0, source };
+    return { written: (rowCount || 0) > 0, source, tier: tier || null };
+}
+
+const PIN_PRECISION_TIERS = ['rooftop', 'street', 'block', 'district', 'unresolved'];
+
+function normalizePinPrecisionTier(tier) {
+    const t = String(tier || '').trim().toLowerCase();
+    return PIN_PRECISION_TIERS.includes(t) ? t : null;
+}
+
+/**
+ * Persist how tight the pin is, without moving the coordinate.
+ * Absence of a tier is not an accusation — we simply do not write one.
+ */
+async function stampPinPrecisionTier(db, propertyId, tier) {
+    const t = normalizePinPrecisionTier(tier && (tier.tier || tier));
+    if (!t || !propertyId) return { written: false, reason: 'no_tier' };
+    const { rowCount } = await db.query(
+        `UPDATE properties
+            SET pin_precision_tier = $2,
+                updated_at = NOW()
+          WHERE id::text = $1 AND deleted_at IS NULL`,
+        [String(propertyId), t],
+    );
+    return { written: (rowCount || 0) > 0, tier: t };
 }
 
 module.exports = {
     PIN_SOURCES,
     PIN_SOURCE_STRENGTH,
+    PIN_PRECISION_TIERS,
     NG_BOUNDS,
     normalizePinSource,
+    normalizePinPrecisionTier,
     pinStrength,
     isUsableCoordinate,
     mayReplacePin,
     stampPropertyPin,
+    stampPinPrecisionTier,
 };

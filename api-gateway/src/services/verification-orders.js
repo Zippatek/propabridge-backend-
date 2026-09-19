@@ -1652,21 +1652,48 @@ async function placesNearby(lat, lng, { type, radius = 1500 } = {}) {
  * One broad sweep classifies most amenities for free; only hospital and police are
  * requested explicitly, because a buyer always asks and they are often missed.
  */
-async function nearbyContext(lat, lng) {
+function shouldRunPinDependentImagery({ havePin, pinSource, geocodePrecision }) {
+    if (!havePin) return false;
+    const src = String(pinSource || '').toLowerCase();
+    if (['capture_gps', 'field_gps', 'ops_verified', 'manual', 'shared_location'].includes(src)) return true;
+    if (['rooftop', 'address', 'street', 'block'].includes(String(geocodePrecision || ''))) return true;
+    if (['district', 'city'].includes(String(geocodePrecision || ''))) return false;
+    return true;
+}
+
+async function nearbyContext(lat, lng, budget) {
     const key = mapsKey();
     if (!key || lat == null || lng == null) return { status: 'not_run', note: 'no key or coordinates' };
     const { getDistanceFromLatLonInKm } = require('./maps');
 
-    const [broad, hospitals, police] = await Promise.all([
-        placesNearby(lat, lng),
-        placesNearby(lat, lng, { type: 'hospital', radius: 4000 }),
-        placesNearby(lat, lng, { type: 'police', radius: 6000 }),
-    ]);
-    if (!broad && !hospitals && !police) return { status: 'not_run', note: 'places unavailable' };
+    let lists;
+    if (budget) {
+        // One Nearby Search (New) per order — the budgeted path. Extra
+        // hospital/police Legacy calls would blow the ₦50k / $40 envelope.
+        const { nearbyCandidates } = require('./perOrderGeoPath');
+        const r = await nearbyCandidates(lat, lng, budget, { radiusM: 1500, maxResults: 20 });
+        if (r.status === 'not_run') return r;
+        lists = [
+            (r.places || []).map((p) => ({
+                name: p.name,
+                place_id: p.place_id,
+                types: p.types || [],
+                geometry: { location: { lat: p.lat, lng: p.lng } },
+            })),
+        ];
+    } else {
+        const [broad, hospitals, police] = await Promise.all([
+            placesNearby(lat, lng),
+            placesNearby(lat, lng, { type: 'hospital', radius: 4000 }),
+            placesNearby(lat, lng, { type: 'police', radius: 6000 }),
+        ]);
+        if (!broad && !hospitals && !police) return { status: 'not_run', note: 'places unavailable' };
+        lists = [broad || [], hospitals || [], police || []];
+    }
 
     const seen = new Set();
     const all = [];
-    for (const list of [broad || [], hospitals || [], police || []]) {
+    for (const list of lists) {
         for (const p of list) {
             if (!p.geometry || !p.geometry.location) continue;
             if ((p.types || []).includes('locality') || (p.types || []).includes('political')) continue;
@@ -2092,9 +2119,17 @@ async function runChecks(row) {
         formatted = (listing.address || locQuery);
     }
 
-    const geoEnv = await runCheck('geocode', () => geocode(locQuery), { timeoutMs: 12000 });
-    const coords = record('geocode', geoEnv);
     const listingPin = listing && isUsableCoordinate(listing.lat, listing.lng);
+    const { createGeoBudget } = require('./perOrderGeoPath');
+    const geoBudget = createGeoBudget();
+
+    let coords = null;
+    if (!listingPin) {
+        if (geoBudget.spend('geocode', locQuery)) {
+            const geoEnv = await runCheck('geocode', () => geocode(locQuery), { timeoutMs: 12000 });
+            coords = record('geocode', geoEnv);
+        }
+    }
     const geoHit = coords && coords.usable !== false && isUsableCoordinate(coords.lat, coords.lng);
     if (listingPin) {
         // A coordinate we already hold beats a geocode of the district name.
@@ -2144,6 +2179,11 @@ async function runChecks(row) {
     }
 
     const havePin = isUsableCoordinate(lat, lng);
+    const runPinImagery = shouldRunPinDependentImagery({
+        havePin,
+        pinSource: checks.geocode && checks.geocode.pin_source,
+        geocodePrecision: checks.geocode && checks.geocode.precision,
+    });
 
     const uploadedPhotoUrls = [];
     for (const m of Array.isArray(row.media_urls) ? row.media_urls : []) {
@@ -2229,7 +2269,7 @@ async function runChecks(row) {
         runCheck('street_view', () => {
             if (!havePin) return { status: 'not_run', note: 'no map pin', images: [] };
             const { captureStreetView } = require('./streetView');
-            return captureStreetView(row.public_id, lat, lng);
+            return captureStreetView(row.public_id, lat, lng, { budget: geoBudget });
         }),
         runCheck('map_image', () => (havePin ? persistStaticMapChip(row.public_id, lat, lng) : null), {
             timeoutMs: 15000,
@@ -2238,17 +2278,24 @@ async function runChecks(row) {
             'satellite',
             () => {
                 if (!havePin) return { status: 'not_run', note: 'no map pin' };
+                if (!runPinImagery) {
+                    return { status: 'not_run', note: 'gated_by_pin_tier', images: [] };
+                }
                 const { runSentinelAtCoords } = require('./verification');
                 return runSentinelAtCoords(lat, lng, row.public_id, { timeoutMs: SATELLITE_TIMEOUT_MS - 2000 });
             },
             { timeoutMs: SATELLITE_TIMEOUT_MS }
         ),
-        runCheck('footprint', () => (havePin ? footprintAtPin(lat, lng) : { status: 'not_run', note: 'no map pin' }), {
+        runCheck('footprint', () => {
+            if (!havePin) return { status: 'not_run', note: 'no map pin' };
+            if (!runPinImagery) return { status: 'not_run', note: 'gated_by_pin_tier' };
+            return footprintAtPin(lat, lng);
+        }, {
             timeoutMs: 18000,
         }),
         runCheck(
             'places',
-            () => (havePin ? nearbyContext(lat, lng) : { status: 'not_run', note: 'no map pin' }),
+            () => (havePin ? nearbyContext(lat, lng, geoBudget) : { status: 'not_run', note: 'no map pin' }),
             { timeoutMs: 14000 }
         ),
         runCheck(
@@ -2441,7 +2488,7 @@ async function runChecks(row) {
                     ? { found: true, lat: lat, lng: lng, distance_m: street.distance_m }
                     : null,
             },
-            { candidateLimit: 400 },
+            { candidateLimit: 400, budget: geoBudget },
         );
 
         checks.landmark = {
@@ -2467,6 +2514,12 @@ async function runChecks(row) {
         checks.pin_precision_tier = resolved.tier;
         checks.location_footer = resolved.footer;
         checks.street_view_caption = resolved.street_view_caption || null;
+
+        const persistId = (checks.catalog && checks.catalog.id) || row.property_id;
+        if (persistId && resolved.tier && resolved.tier.tier) {
+            const { stampPinPrecisionTier } = require('./pinProvenance');
+            await stampPinPrecisionTier(pool, persistId, resolved.tier).catch(() => {});
+        }
 
         // Only show street frames the camera was close enough to be about this
         // property. The capture layer already labels distance honestly; this
@@ -2509,6 +2562,7 @@ async function runChecks(row) {
         checks.geo_api_path_internal = {
             maps_key_present: geoConfigured(),
             planned: plannedSequence(),
+            spent: geoBudget.summary(),
         };
     } catch {
         /* ops metadata only */
@@ -2719,12 +2773,18 @@ function assembleReport(row, ctx) {
         q3.finding = 'We could not place this on a map, so we did not read satellite imagery for that estate.';
         q3.recommendation =
             'Send the estate name, the street, and a nearby landmark, or drop a pin — upload on this report or send it on WhatsApp.';
+    } else if (!tierAllows('satellite_structure_description')) {
+        q3.status = 'Could not verify';
+        q3.finding =
+            'The pin is not tight enough to describe a structure at this coordinate. Satellite scenes of the district are not evidence about this property.';
+        q3.recommendation = null;
     } else if (satellite.status === 'complete' && analysis) {
         if (builtPresent === true && osmBuildings === 0) {
-            q3.status = 'Evidence found';
+            // A coverage hole in OpenStreetMap is not a finding against the seller.
+            q3.status = 'Verified';
             q3.finding =
-                'Satellite imagery shows a built structure here, but mapping data records no outlines within 90m. Treat pin as approximate.';
-            q3.recommendation = 'A person at the pin would confirm which building, if any, is the advertised one.';
+                'Satellite imagery shows a built structure at this pin. Mapping data has no outline here, which is a coverage gap rather than a problem with the advert.';
+            q3.recommendation = null;
         } else if (builtPresent === true) {
             q3.status = 'Verified';
             q3.finding = 'Satellite imagery shows a built structure at this pin.';
@@ -2754,10 +2814,8 @@ function assembleReport(row, ctx) {
         q3.finding = 'Satellite change analysis did not complete for this pin.';
         q3.recommendation = null;
     }
-    if (locationOk && osmBuildings != null && !(builtPresent === true && osmBuildings === 0)) {
-        q3.finding += osmBuildings > 0
-            ? ` Mapping data records ${osmBuildings} building outline${osmBuildings === 1 ? '' : 's'} within 90m.`
-            : ' Mapping data records no building outlines within 90m.';
+    if (locationOk && tierAllows('footprint_area') && osmBuildings != null && osmBuildings > 0) {
+        q3.finding += ` Mapping data records ${osmBuildings} building outline${osmBuildings === 1 ? '' : 's'} within 90m.`;
     }
 
     // ── Q4 · Access and surroundings ────────────────────────────────────────
@@ -2765,6 +2823,18 @@ function assembleReport(row, ctx) {
     if (!locationOk) {
         q4.status = 'Could not verify';
         q4.finding = 'We could not place this on a map, so we did not check nearby amenities.';
+        q4.recommendation = null;
+    } else if (!tierAllows('amenity_distances_from_pin')) {
+        q4.status = 'Verified';
+        const policy = precisionTier
+            ? require('./landmark/pinPrecisionTier').amenityDistancePolicy(
+                  precisionTier,
+                  checks.landmark && checks.landmark.anchor_name,
+              )
+            : null;
+        q4.finding =
+            (policy && policy.note) ||
+            'We placed this at district or block precision, so amenity distances from the pin would describe the neighbourhood rather than the property.';
         q4.recommendation = null;
     } else if (places.status === 'complete' && places.places.length) {
         const near = places.places
@@ -4769,6 +4839,7 @@ module.exports = {
     pricePeriod,
     transactionKind,
     cataloguePinPrecision,
+    shouldRunPinDependentImagery,
     PIN_PRECISION_NOTE,
     firstSentence,
     tidyAdvertArea,

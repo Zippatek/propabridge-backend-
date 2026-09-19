@@ -166,6 +166,7 @@ app.use('/contact-messages', require('./routes/contact-messages'));
 app.use('/events', require('./routes/events'));
 app.use('/pending-listings', require('./routes/pending-listings'));
 app.use('/internal/wa-inbound-receipt', require('./routes/wa-inbound-receipt'));
+app.use('/internal/seller-pin', require('./routes/seller-pin'));
 app.use('/feedbacks', require('./routes/feedback'));
 
 // —— ADMIN / AGENCY routes —— (own separate token schemes, unaffected by proxy secret)
@@ -578,6 +579,19 @@ server.listen(PORT, async () => {
   setTimeout(() => runGeoBatch('boot'), 8 * 60 * 1000);
   setInterval(() => runGeoBatch('hourly'), GEO_BATCH_INTERVAL_MS);
   logger.info(`[Scheduler] Provisional geo batch active (every ${Math.round(GEO_BATCH_INTERVAL_MS / 60000)}m)`);
+  setInterval(async () => {
+    try {
+      const { pool } = require('./config/database');
+      const { sweepExpiredGooglePins } = require('./services/googlePinCache');
+      const swept = await sweepExpiredGooglePins(pool);
+      if (swept && (swept.expired || swept.cleared || swept.processed)) {
+        console.log('[Scheduler] Google pin cache sweep', swept);
+      }
+    } catch (e) {
+      console.error('[Scheduler] Google pin cache sweep failed:', e.message);
+    }
+  }, GEO_BATCH_INTERVAL_MS);
+  logger.info('[Scheduler] Google pin 30-day cache sweep active (hourly)');
   setInterval(runNudgeSweep, NUDGE_INTERVAL_MS);
   logger.info(`[Scheduler] Capture nudge sweep active (every ${Math.round(NUDGE_INTERVAL_MS / 60000)}m, ${process.env.CAPTURE_NUDGE_HOURS || 48}h delay)`);
 });

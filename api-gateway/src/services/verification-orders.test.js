@@ -335,6 +335,22 @@ function baseCtx(overrides) {
     assert.strictEqual(cataloguePinPrecision({ pin_source: 'manual' }), 'street');
     assert.strictEqual(cataloguePinPrecision({ pin_source: 'geocode' }), 'district');
     assert.strictEqual(cataloguePinPrecision({}), 'block');
+
+    const { shouldRunPinDependentImagery } = require('./verification-orders');
+    assert.strictEqual(
+        shouldRunPinDependentImagery({ havePin: true, pinSource: 'capture_gps', geocodePrecision: 'district' }),
+        true,
+        'own GPS must still get satellite/street even if a district name was also geocoded',
+    );
+    assert.strictEqual(
+        shouldRunPinDependentImagery({ havePin: true, pinSource: 'geocode', geocodePrecision: 'district' }),
+        false,
+        'a district centroid must not drive satellite or amenity-from-pin imagery',
+    );
+    assert.strictEqual(
+        shouldRunPinDependentImagery({ havePin: false, pinSource: 'geocode', geocodePrecision: 'street' }),
+        false,
+    );
 }
 
 console.log('verification-orders.test.js ok');

@@ -227,6 +227,9 @@ async function resolveLandmark(landmark, district, opts = {}) {
 
     // Name the district in the query too — it helps ranking inside the circle.
     const query = district && district.name ? `${name}, ${district.name}` : name;
+    if (opts.budget && !opts.budget.spend('text_search', name)) {
+        return { ...base, reason: 'budget_exhausted' };
+    }
     const { places, error } = await (opts.textSearch || textSearch)(query, restriction, opts);
     if (error && !places.length) return { ...base, reason: `places_error:${error}` };
     if (!places.length) return { ...base, reason: 'no_places_results' };
