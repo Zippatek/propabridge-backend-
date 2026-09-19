@@ -14,6 +14,11 @@
 /** Escalating search radii (m). 40 = at the pin, 900 = "nearest road we can see". */
 const SEARCH_RADII_M = [40, 150, 400, 900];
 
+/** Beyond this the camera is not looking at the property, whatever it is pointed at. */
+const FACING_MAX_M = 40;
+/** Beyond this the frame tells the buyer nothing about this property, so we do not show it. */
+const EVIDENCE_MAX_M = 150;
+
 /** Extra look-arounds relative to the bearing that faces the pin. */
 const RELATIVE_HEADINGS = [0, -58, 58];
 
@@ -164,9 +169,16 @@ async function captureStreetView(publicId, lat, lng) {
     const { uploadToCDN } = require('./media/uploadToCDN');
     const prefix = `verify/${String(publicId).replace(/[^a-zA-Z0-9._-]/g, '_')}/street/`;
 
+    // A camera 300m away is not "facing the property", and captioning it that
+    // way was the most misleading line in the old report. The distance decides
+    // the words, and past FACING_MAX_M we say where the camera actually stood.
+    const facingLabel =
+        away <= FACING_MAX_M
+            ? 'Facing the property'
+            : `Nearest street imagery in the area, ${away}m from our pin`;
     const wanted = RELATIVE_HEADINGS.map((rel, i) => ({
         heading: normalizeHeading(facing + rel),
-        label: i === 0 ? 'Facing the property' : rel < 0 ? 'Looking left along the street' : 'Looking right along the street',
+        label: i === 0 ? facingLabel : rel < 0 ? 'Looking left along the street' : 'Looking right along the street',
     }));
 
     const settled = await Promise.all(
@@ -196,10 +208,16 @@ async function captureStreetView(publicId, lat, lng) {
 
     return {
         status: 'ok',
+        // pano_id is exempt from the 30-day Google caching limit, so unlike the
+        // coordinate it can be kept permanently and re-resolved later.
         pano_id: pano.pano_id || null,
         captured: captureLabel(pano.date),
         capture_date: pano.date || null,
         distance_m: away,
+        // The report shows the frames only when the camera was close enough for
+        // them to be about this property rather than about the neighbourhood.
+        show_as_evidence: away <= EVIDENCE_MAX_M,
+        facing_property: away <= FACING_MAX_M,
         images,
     };
 }
@@ -213,6 +231,9 @@ function streetViewText(sv) {
     if (sv.status === 'no_coverage') {
         return 'No street-level imagery at this pin.';
     }
+    if (sv.distance_m != null && sv.distance_m > EVIDENCE_MAX_M) {
+        return `The nearest street-level imagery is about ${sv.distance_m}m away. That is too far to show you anything about this property, so we are not treating it as evidence.`;
+    }
     const bits = [];
     if (sv.distance_m != null && sv.distance_m > 25) {
         bits.push(`Nearest street view is about ${sv.distance_m}m from the pin`);
@@ -225,6 +246,8 @@ function streetViewText(sv) {
 
 module.exports = {
     SEARCH_RADII_M,
+    FACING_MAX_M,
+    EVIDENCE_MAX_M,
     captureStreetView,
     streetViewText,
     findPano,

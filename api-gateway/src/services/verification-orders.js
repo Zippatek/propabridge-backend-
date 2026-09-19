@@ -2352,6 +2352,82 @@ async function runChecks(row) {
     checks.places_search = placesSearch;
     checks.search_budget = { max: searchBudget.max, used: searchBudget.used, queries: searchBudget.queries };
 
+    // ── Stage 3b: landmark-relative resolution and the precision tier. ──────
+    //
+    // Nigerian adverts say "along the American International School" rather
+    // than giving a street number, and a geocode of that returns a district
+    // centroid. Resolving the landmark and the relation word tells us how much
+    // of the district the property could actually be in — and the tier that
+    // comes out of it gates everything the report is allowed to say about
+    // structures, roofs, frontage and amenity distances.
+    //
+    // Runs after the evidence sweep because it reads the street-view distance.
+    // Never throws: a missing district, landmark, model or building store all
+    // lower the tier and print a reason instead of failing the job.
+    try {
+        const { resolveLandmarkPin } = require('./landmark');
+        const advertText = [
+            row.location_text && !isHttpUrl(row.location_text) ? row.location_text : null,
+            row.estate_name,
+            listing && listing.address,
+            listing && listing.area,
+            listing && listing.title,
+            listing && listing.description,
+        ]
+            .filter(Boolean)
+            .join(', ')
+            .slice(0, 4000);
+
+        const resolved = await resolveLandmarkPin(
+            {
+                text: advertText,
+                db: pool,
+                pinSource: (checks.geocode && checks.geocode.pin_source) || (checks.catalog ? checks.catalog.pin_source : null),
+                geocodePrecision: (checks.geocode && checks.geocode.precision) || null,
+                streetView: street && street.status === 'ok'
+                    ? { found: true, lat: lat, lng: lng, distance_m: street.distance_m }
+                    : null,
+            },
+            { candidateLimit: 400 },
+        );
+
+        checks.landmark = {
+            status: 'complete',
+            district: resolved.district ? resolved.district.name : null,
+            district_source: resolved.district ? resolved.district.source : null,
+            anchor_name: resolved.anchor_landmark ? resolved.anchor_landmark.name : null,
+            anchor_place_id: resolved.anchor_landmark ? resolved.anchor_landmark.place_id : null,
+            anchor_relation: resolved.anchor_landmark ? resolved.anchor_landmark.relation : null,
+            region: resolved.region,
+            candidate_count: resolved.ranking ? resolved.ranking.count : null,
+            decisive: resolved.ranking ? resolved.ranking.decisive : null,
+            refusal_sentence: resolved.refusal_sentence || null,
+            wording: resolved.wording,
+            stopped_at: resolved.stopped_at,
+            attributions: resolved.attributions,
+            coverage_caveat: resolved.coverage_caveat,
+            unresolved_landmarks: (resolved.landmarks.unresolved || []).map((l) => ({
+                query: l.query,
+                reason: l.reason,
+            })),
+        };
+        checks.pin_precision_tier = resolved.tier;
+        checks.location_footer = resolved.footer;
+        checks.street_view_caption = resolved.street_view_caption || null;
+
+        // Only show street frames the camera was close enough to be about this
+        // property. The capture layer already labels distance honestly; this
+        // stops a far-away frame being presented as evidence at all.
+        if (street && street.status === 'ok' && street.show_as_evidence === false) {
+            street.images = [];
+            street.suppressed_reason = 'pano_too_far_to_be_evidence';
+        }
+    } catch (e) {
+        console.warn('[verification-orders] landmark resolution skipped:', e.message);
+        checks.landmark = { status: 'not_run', note: e.message };
+        checks.pin_precision_tier = null;
+    }
+
     if (row.lat !== lat || row.lng !== lng) {
         await pool
             .query(`UPDATE verification_orders SET lat = $2, lng = $3, updated_at = NOW() WHERE id = $1`, [
@@ -2698,6 +2774,8 @@ function assembleReport(row, ctx) {
         terrain,
         disco: discoForLocation({ city: claimedCity, area: claimedArea, address: formatted }),
         footprint,
+        tier: checks.pin_precision_tier || null,
+        anchorLandmark: (checks.landmark && checks.landmark.anchor_name) || null,
     });
     sections.push(infraSection);
 
@@ -3007,6 +3085,19 @@ function assembleReport(row, ctx) {
         formatted_address: formatted,
         pin_precision: (checks.geocode && checks.geocode.precision) || null,
         pin_precision_note: PIN_PRECISION_NOTE[(checks.geocode && checks.geocode.precision) || ''] || null,
+        // How tight the pin is, as distinct from where it came from. This is
+        // what the report copy is gated on.
+        pin_precision_tier: checks.pin_precision_tier ? checks.pin_precision_tier.tier : null,
+        pin_precision_tier_label: checks.pin_precision_tier ? checks.pin_precision_tier.label : null,
+        pin_precision_accuracy: checks.pin_precision_tier ? checks.pin_precision_tier.accuracy : null,
+        location_wording: (checks.landmark && checks.landmark.wording) || null,
+        location_anchor: (checks.landmark && checks.landmark.anchor_name) || null,
+        location_anchor_relation: (checks.landmark && checks.landmark.anchor_relation) || null,
+        location_candidate_count: (checks.landmark && checks.landmark.candidate_count) ?? null,
+        location_candidate_note: (checks.landmark && checks.landmark.refusal_sentence) || null,
+        // Printed at every tier, without exception.
+        location_footer: checks.location_footer || null,
+        data_attributions: (checks.landmark && checks.landmark.attributions) || [],
         seller: sellerForSearch(row, listing),
     };
 
@@ -3500,11 +3591,19 @@ function buildEnvironmentSection({ terrain, areaRisk, isLandClaim }) {
 }
 
 /** Roads, amenities and utility context that we can actually observe or attribute. */
-function buildInfrastructureSection({ places, street, terrain, disco, footprint }) {
+function buildInfrastructureSection({ places, street, terrain, disco, footprint, tier, anchorLandmark }) {
     const bits = [];
     let status = 'Could not verify';
 
-    const am = (places && places.amenities) || {};
+    // Below street tier the pin is not the property, so a distance measured
+    // from it is not a distance to anything the buyer is buying. Re-express
+    // from the anchoring landmark where we have one, and suppress otherwise.
+    const { amenityDistancePolicy } = require('./landmark/pinPrecisionTier');
+    const policy = tier
+        ? amenityDistancePolicy(tier, anchorLandmark)
+        : { mode: 'from_pin', note: null };
+
+    const am = policy.mode === 'suppressed' ? {} : (places && places.amenities) || {};
     const labels = {
         school: 'school',
         hospital: 'hospital or clinic',
@@ -3542,10 +3641,13 @@ function buildInfrastructureSection({ places, street, terrain, disco, footprint 
                 ? `Nearest services (closest ${shown.length} of ${found.length} categories found): ${shown.join(', ')}.`
                 : `Nearest services: ${shown.join(', ')}.`
         );
+    } else if (policy.mode === 'suppressed') {
+        bits.push(policy.note);
     } else if (places && places.status === 'complete') {
         status = 'Evidence found';
         bits.push('No schools, clinics, markets, or filling stations are mapped within reach of this pin. That is normal for a new layout and a real cost if you intend to live there now.');
     }
+    if (policy.mode === 'from_landmark' && found.length) bits.push(policy.note);
 
     if (street && street.status === 'ok' && street.distance_m != null) {
         bits.push(
@@ -3588,6 +3690,8 @@ function buildInfrastructureSection({ places, street, terrain, disco, footprint 
         sources: [],
         viz: {
             amenities: foundRows,
+            amenity_basis: policy.mode,
+            amenity_basis_note: policy.note || null,
             amenity_note: `Each row is the nearest mapped example of that category. A point within ${AT_PIN_DISTANCE_M}m of the pin is not confirmed as being at the property.`,
             disco: disco || null,
             road_distance_m: street && street.distance_m != null ? street.distance_m : null,

@@ -24,6 +24,7 @@ const PIN_SOURCES = [
     'field_gps',
     'manual',
     'ops_verified',
+    'open_data',
     'geocode',
     'import',
     'unknown',
@@ -34,6 +35,11 @@ const PIN_SOURCE_STRENGTH = {
     capture_gps: 4,
     field_gps: 4,
     ops_verified: 3,
+    // A footprint centroid from Overture / OSM / Open Buildings. Still derived
+    // rather than observed, so it stays below anything a human or a device
+    // established — but it outranks a geocode of an address string, and unlike
+    // a Google coordinate it is ours to keep indefinitely.
+    open_data: 2,
     geocode: 1,
     import: 1,
     unknown: 1,
