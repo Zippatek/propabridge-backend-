@@ -75,7 +75,7 @@ function bankTransferInstructions(currency) {
     const extra = (process.env.VERIFICATION_USD_INSTRUCTIONS || '').trim();
     return [
         'Pay with card on the report',
-        'Nigeria ₦50,000 · Diaspora US$40',
+        'Nigeria ₦50,000 · Diaspora US$40 (was US$75)',
         extra && currency === 'USD' ? extra : null,
         'Bank transfer only if our team sends it — narration = your job ID.',
     ]
@@ -104,7 +104,7 @@ function quoteForBuyerType(buyerType, notesBlob) {
             currency: buyerType === 'diaspora' ? 'USD' : 'NGN',
             amount: null,
             quote_notes:
-                'Complex / development check — we will send a custom quote. Standard remote check is ₦50,000 in Nigeria or US$40 from abroad.',
+                'Complex / development check — we will send a custom quote. Standard remote check is ₦50,000 in Nigeria or US$40 from abroad (diaspora was US$75).',
         };
     }
     if (buyerType === 'diaspora') {
@@ -113,7 +113,7 @@ function quoteForBuyerType(buyerType, notesBlob) {
             currency: 'USD',
             amount: PRICE_USD,
             quote_notes:
-                'Diaspora price: US$40 for an L1 Remote check. Not title insurance and not an on-site visit. Title still needs a lawyer.',
+                'Diaspora was US$75 — now US$40 for the same L1 Remote check. Not title insurance and not an on-site visit. Title still needs a lawyer.',
         };
     }
     return {
@@ -4120,7 +4120,7 @@ async function sprintMetrics() {
 
 function intakePrompt(missing, row) {
     const feeHint =
-        'Nigeria ₦50,000. Diaspora US$40. Pay with card on the report. Complex / development checks are quoted. L1 Remote is an independent check of the advert. It is not title insurance and not an on-site visit. Title still needs a lawyer.';
+        'Nigeria ₦50,000. Diaspora was US$75 — now US$40 for the same L1 Remote check. Pay with card on the report. Complex / development checks are quoted. L1 Remote is an independent check of the advert. It is not title insurance and not an on-site visit. Title still needs a lawyer.';
     if (!missing.length) {
         return {
             kind: 'quoted',
@@ -4136,7 +4136,7 @@ function intakePrompt(missing, row) {
             'Send the listing link and/or photos of the property (gate, street, building, any documents you already have).',
         seller: 'Who is selling or showing it? Name, phone, and agency if any. (Optional — type skip if you do not have it.)',
         buyer_type:
-            'Are you buying from *inside Nigeria* or from *abroad* (diaspora)? This sets the fee: ₦50,000 vs US$40.',
+            'Are you buying from *inside Nigeria* or from *abroad* (diaspora)? Nigeria is ₦50,000. Diaspora was US$75 — now US$40 for the same L1 Remote check.',
     };
     const first = missing[0];
     const intro =
