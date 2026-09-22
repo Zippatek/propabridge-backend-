@@ -57,9 +57,11 @@ async function buildDocumentUrl(file, fileName) {
     }
 }
 
+const { uploadMediaFile } = require('../services/media/storageAdapter');
+
 /**
  * POST /upload
- * Uploads a KYC / identity document to GCS (private) and returns a signed URL.
+ * Uploads a KYC / identity document via storageAdapter (GCS with local fallback) and returns the URL.
  * Auth: Bearer JWT (dashboard proxy) or Firebase id-token (legacy).
  */
 router.post('/', verifyFirebaseToken, upload.single('file'), async (req, res) => {
@@ -74,30 +76,25 @@ router.post('/', verifyFirebaseToken, upload.single('file'), async (req, res) =>
         }
 
         const originalName = req.file.originalname || 'document';
-        const extension = (originalName.split('.').pop() || 'bin').toLowerCase().replace(/[^a-z0-9]/g, '') || 'bin';
-        const fileName = `kyc/${uid}/${uuidv4()}.${extension}`;
-        const file = gcs.bucket(bucketName).file(fileName);
+        const isImage = (req.file.mimetype || '').startsWith('image/');
 
-        await file.save(req.file.buffer, {
-            metadata: {
-                contentType: req.file.mimetype || 'application/octet-stream',
-                cacheControl: 'private, max-age=0',
-            },
-            resumable: false,
-            public: false,
+        const uploaded = await uploadMediaFile({
+            buffer: req.file.buffer,
+            mimetype: req.file.mimetype || 'application/octet-stream',
+            originalname: originalName,
+            folder: `kyc/${uid}`,
+            optimize: isImage,
         });
-
-        const documentUrl = await buildDocumentUrl(file, fileName);
 
         res.status(200).json({
             success: true,
             message: 'File uploaded successfully',
-            document_url: documentUrl,
-            file_path: fileName,
+            document_url: uploaded.url,
+            file_path: uploaded.path,
         });
     } catch (error) {
         console.error('File Upload Error:', error.message);
-        res.status(500).json({ success: false, error: 'Failed to upload file.' });
+        res.status(500).json({ success: false, error: error.message || 'Failed to upload file.' });
     }
 });
 

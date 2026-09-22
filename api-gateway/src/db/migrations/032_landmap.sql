@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS plots (
     plot_number     VARCHAR(64)  NOT NULL,
     label           VARCHAR(255),
     -- WGS-84 parcel polygon drawn in the Plot Studio.
-    geom            GEOGRAPHY(POLYGON, 4326),
+    geom            GEOGRAPHY,
     geojson         TEXT,
     centroid_lat    DOUBLE PRECISION,
     centroid_lng    DOUBLE PRECISION,

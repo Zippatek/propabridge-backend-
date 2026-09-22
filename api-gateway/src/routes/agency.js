@@ -28,6 +28,7 @@ const csv = require('csv-parser');
 const fs = require('fs');
 const csvUpload = multer({ dest: '/tmp/agency-csv-uploads/' });
 const { Storage } = require('@google-cloud/storage');
+const { uploadMediaFile } = require('../services/media/storageAdapter');
 const { pool } = require('../config/database');
 const { normalizeListingType } = require('../utils/normalizeListingType');
 const { normalizePropertyType } = require('../utils/normalizePropertyType');
@@ -1209,7 +1210,7 @@ const imageUpload = multer({
 
 const uploadLimiter = rateLimit({
     windowMs: 60 * 1000,
-    max: 10,
+    max: 60,
     validate: { xForwardedForHeader: false, default: true },
     message: { error: 'Too many uploads. Please wait a minute.' },
 });
@@ -1220,21 +1221,15 @@ router.post('/uploads/listing-image', verifyAgencyToken, uploadLimiter, (req, re
         if (!req.file) return res.status(400).json({ error: 'No file uploaded.' });
 
         try {
-            const ext = (req.file.originalname.split('.').pop() || 'jpg').toLowerCase();
-            const objectName = `agency-listings/${req.agency.agency_id}/${uuidv4()}.${ext}`;
-            const bucket = getGcsBucket();
-            const file = bucket.file(objectName);
-
-            await file.save(req.file.buffer, {
-                metadata: { contentType: req.file.mimetype },
-                resumable: false,
-                public: true,
+            const uploaded = await uploadMediaFile({
+                buffer: req.file.buffer,
+                mimetype: req.file.mimetype,
+                originalname: req.file.originalname,
+                folder: `agency-listings/${req.agency.agency_id}`,
+                optimize: true,
             });
 
-            // Stable public URL — no expiry. The bucket is treated as a
-            // publish-only store; deleting the object is the only revoke.
-            const url = `https://storage.googleapis.com/${GCS_BUCKET}/${objectName}`;
-            res.status(201).json({ url, path: objectName });
+            res.status(201).json({ url: uploaded.url, path: uploaded.path });
         } catch (e) {
             console.error('[agency upload]', e.message);
             const detail = process.env.NODE_ENV === 'production' ? 'Upload failed' : e.message;
@@ -1244,7 +1239,7 @@ router.post('/uploads/listing-image', verifyAgencyToken, uploadLimiter, (req, re
 });
 
 // ── Plan upload (agency-scoped) ─────────────────────────────────────────────
-// Same GCS bucket under agency-plans/{agency_id}/{uuid}.{ext}
+// Stored under agency-plans/{agency_id}/{uuid}.{ext}
 const planUpload = multer({
     storage: multer.memoryStorage(),
     limits: { fileSize: 20 * 1024 * 1024 },
@@ -1262,19 +1257,16 @@ router.post('/uploads/plan', verifyAgencyToken, uploadLimiter, (req, res) => {
         if (!req.file) return res.status(400).json({ error: 'No file uploaded.' });
 
         try {
-            const ext = (req.file.originalname.split('.').pop() || 'pdf').toLowerCase();
-            const objectName = `agency-plans/${req.agency.agency_id}/${uuidv4()}.${ext}`;
-            const bucket = getGcsBucket();
-            const file = bucket.file(objectName);
-
-            await file.save(req.file.buffer, {
-                metadata: { contentType: req.file.mimetype },
-                resumable: false,
-                public: true,
+            const isImage = req.file.mimetype?.startsWith('image/');
+            const uploaded = await uploadMediaFile({
+                buffer: req.file.buffer,
+                mimetype: req.file.mimetype,
+                originalname: req.file.originalname,
+                folder: `agency-plans/${req.agency.agency_id}`,
+                optimize: Boolean(isImage),
             });
 
-            const url = `https://storage.googleapis.com/${GCS_BUCKET}/${objectName}`;
-            res.status(201).json({ url, path: objectName, fileName: req.file.originalname });
+            res.status(201).json({ url: uploaded.url, path: uploaded.path, fileName: req.file.originalname });
         } catch (e) {
             console.error('[agency plan upload]', e.message);
             const detail = process.env.NODE_ENV === 'production' ? 'Upload failed' : e.message;

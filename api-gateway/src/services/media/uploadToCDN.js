@@ -63,8 +63,13 @@ async function uploadToCDN(buffer, contentType = 'image/jpeg', objectPrefix = 'p
             cacheControl: 'public, max-age=31536000, immutable'
         },
         resumable: false,
-        public: true,
     });
+
+    try {
+        await file.makePublic();
+    } catch {
+        // Uniform bucket-level access or IAM policy handles read permissions
+    }
 
     const mode = (process.env.MEDIA_PUBLIC_MODE || 'gcs').toLowerCase();
     return mode === 'cdn' ? cdnPublicUrl(fileName) : gcsPublicUrl(fileName);

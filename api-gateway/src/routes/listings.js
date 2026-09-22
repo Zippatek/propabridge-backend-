@@ -10,6 +10,7 @@ const { getProductionPool, isPromotionEnabled } = require('../config/productionP
 const { getProperties, getProperty, syncPropertyMedia, findOrCreateAgencyByName } = require('../services/db');
 const { promoteListing, promoteListings } = require('../services/listingPromotion');
 const { resolveCoverImageUrl, toPublicMediaUrl, gcsPublicUrl } = require('../services/media/publicMediaUrl');
+const { uploadMediaFile } = require('../services/media/storageAdapter');
 const { parseSearchQuery } = require('../services/gemini');
 const vertex = require('../services/vertex');
 const { normalizeListingType } = require('../utils/normalizeListingType');
@@ -136,17 +137,14 @@ router.post('/uploads/image', (req, res) => {
         if (err) return res.status(400).json({ error: err.message });
         if (!req.file) return res.status(400).json({ error: 'No file uploaded.' });
         try {
-            const ext = (req.file.originalname.split('.').pop() || 'jpg').toLowerCase();
-            const objectName = `admin-listings/${uuidv4()}.${ext}`;
-            const bucket = _getGcsBucket();
-            const file = bucket.file(objectName);
-            await file.save(req.file.buffer, {
-                metadata: { contentType: req.file.mimetype },
-                resumable: false,
-                public: true,
+            const uploaded = await uploadMediaFile({
+                buffer: req.file.buffer,
+                mimetype: req.file.mimetype,
+                originalname: req.file.originalname,
+                folder: 'admin-listings',
+                optimize: true,
             });
-            const url = gcsPublicUrl(objectName);
-            return res.status(201).json({ url, path: objectName });
+            return res.status(201).json({ url: uploaded.url, path: uploaded.path });
         } catch (e) {
             console.error('[admin upload]', e.message);
             return res.status(500).json({ error: formatGcsUploadError(e) });
@@ -174,25 +172,20 @@ router.post('/uploads/plan', (req, res) => {
         if (!req.file) return res.status(400).json({ error: 'No file uploaded.' });
         try {
             const originalName = req.file.originalname || 'plan';
-            const ext = (originalName.split('.').pop() || (req.file.mimetype === 'application/pdf' ? 'pdf' : 'bin')).toLowerCase();
-            const objectName = `admin-plans/${uuidv4()}.${ext}`;
-            const bucket = _getGcsBucket();
-            const file = bucket.file(objectName);
-            await file.save(req.file.buffer, {
-                metadata: {
-                    contentType: req.file.mimetype,
-                    contentDisposition: `inline; filename="${originalName.replace(/"/g, '')}"`,
-                },
-                resumable: false,
-                public: true,
+            const isImage = req.file.mimetype?.startsWith('image/');
+            const uploaded = await uploadMediaFile({
+                buffer: req.file.buffer,
+                mimetype: req.file.mimetype,
+                originalname: originalName,
+                folder: 'admin-plans',
+                optimize: Boolean(isImage),
             });
-            const url = `https://storage.googleapis.com/${GCS_BUCKET}/${objectName}`;
             return res.status(201).json({
-                url,
-                path: objectName,
+                url: uploaded.url,
+                path: uploaded.path,
                 fileName: originalName,
-                contentType: req.file.mimetype,
-                size: req.file.size,
+                contentType: uploaded.mimetype,
+                size: uploaded.size,
             });
         } catch (e) {
             console.error('[admin plan upload]', e.message);

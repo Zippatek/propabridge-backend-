@@ -48,3 +48,4 @@ desktop.ini
 logs/
 *.log
 api-gateway/.env
+api-gateway/public/uploads/

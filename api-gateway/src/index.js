@@ -432,6 +432,16 @@ server.listen(PORT, async () => {
       } else {
         console.log(`ℹ️  Memory DB already has ${count} properties. Skipping seeding.`);
       }
+
+      await dbConfig.pool.query(`
+        INSERT INTO users (id, firebase_uid, email, first_name, last_name, role, kyc_status, created_at, updated_at)
+        VALUES 
+          ('00000000-0000-0000-0000-000000000001', 'demo-buyer-123', 'demo@propabridge.com', 'Demo', 'Buyer', 'buyer', 'pending', NOW(), NOW()),
+          ('00000000-0000-0000-0000-000000000002', 'demo-agency-123', 'agency@propabridge.com', 'Demo', 'Agency', 'agent', 'verified', NOW(), NOW()),
+          ('00000000-0000-0000-0000-000000000003', 'demo-admin-123', 'admin@propabridge.com', 'Demo', 'Admin', 'admin', 'verified', NOW(), NOW())
+        ON CONFLICT (id) DO UPDATE SET email = EXCLUDED.email;
+      `);
+      console.log('✅ Demo users seeded successfully.');
     } catch (seedErr) {
       console.error('❌ Failed to check/seed memory database:', seedErr.message);
     }

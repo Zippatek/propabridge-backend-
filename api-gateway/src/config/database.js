@@ -724,6 +724,56 @@ class LazyPool extends EventEmitter {
 
                 try {
                     memDb.public.none(`
+                        CREATE TABLE IF NOT EXISTS plot_reservations (
+                            id             UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                            plot_id        UUID,
+                            listing_id     VARCHAR(255) NOT NULL,
+                            user_id        VARCHAR(255) NOT NULL,
+                            user_email     VARCHAR(255),
+                            user_name      VARCHAR(255),
+                            user_phone     VARCHAR(64),
+                            status         VARCHAR(16) NOT NULL DEFAULT 'pending',
+                            payment_plan   VARCHAR(16) NOT NULL DEFAULT 'full',
+                            total_price    NUMERIC NOT NULL DEFAULT 0,
+                            deposit_amount NUMERIC NOT NULL DEFAULT 0,
+                            amount_paid    NUMERIC NOT NULL DEFAULT 0,
+                            balance        NUMERIC NOT NULL DEFAULT 0,
+                            installments   INTEGER NOT NULL DEFAULT 1,
+                            expires_at     TIMESTAMPTZ,
+                            created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                            updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                        );
+                    `);
+                    console.log('[pg-mem] Fallback: Created plot_reservations table.');
+                } catch (e) {
+                    console.error('[pg-mem] plot_reservations error:', e.message);
+                }
+
+                try {
+                    memDb.public.none(`
+                        CREATE TABLE IF NOT EXISTS payments (
+                            id                 UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                            reservation_id     UUID,
+                            plot_id            UUID,
+                            user_id            VARCHAR(255) NOT NULL,
+                            provider           VARCHAR(32) NOT NULL DEFAULT 'paystack',
+                            amount             NUMERIC NOT NULL DEFAULT 0,
+                            currency           VARCHAR(8) NOT NULL DEFAULT 'NGN',
+                            type               VARCHAR(16) NOT NULL DEFAULT 'full',
+                            paystack_reference VARCHAR(128),
+                            status             VARCHAR(16) NOT NULL DEFAULT 'initialized',
+                            paid_at            TIMESTAMPTZ,
+                            raw_webhook        JSONB,
+                            created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                        );
+                    `);
+                    console.log('[pg-mem] Fallback: Created payments table.');
+                } catch (e) {
+                    console.error('[pg-mem] payments error:', e.message);
+                }
+
+                try {
+                    memDb.public.none(`
                         CREATE TABLE IF NOT EXISTS building_footprints_abuja (
                             id              BIGSERIAL PRIMARY KEY,
                             geom            TEXT NOT NULL,
