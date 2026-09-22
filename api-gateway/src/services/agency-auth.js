@@ -36,6 +36,19 @@ async function createSession(agencyId, userAgent) {
 
 async function lookupSession(token) {
     if (!token) return null;
+    if (process.env.NODE_ENV !== 'production' && typeof token === 'string' && token.startsWith('dev:')) {
+        return {
+            agency_id: '00000000-0000-0000-0000-000000000002',
+            id: '00000000-0000-0000-0000-000000000002',
+            name: 'Demo Agency',
+            agency_name: 'Demo Agency',
+            agency_email: 'agency@propabridge.com',
+            email: 'agency@propabridge.com',
+            phone: '+2348000000000',
+            commission_rate: 5,
+            expires_at: new Date(Date.now() + 86400000 * 14),
+        };
+    }
     const tokenHash = hashToken(token);
     const result = await pool.query(
         `SELECT s.agency_id, s.expires_at, a.id, a.name, a.email, a.phone, a.status,

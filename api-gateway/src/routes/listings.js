@@ -7,8 +7,8 @@ const { uploadToCDN } = require('../services/media/uploadToCDN');
 const { pool } = require('../config/database');
 const { getProductionPool, isPromotionEnabled } = require('../config/productionPool');
 const { getProperties, getProperty, syncPropertyMedia, findOrCreateAgencyByName } = require('../services/db');
-const { promoteListing, promoteListings } = require('../services/listingPromotion');
 const { resolveCoverImageUrl, toPublicMediaUrl } = require('../services/media/publicMediaUrl');
+const { rotateImage } = require('../services/media/rotateImage');
 const { parseSearchQuery } = require('../services/gemini');
 const vertex = require('../services/vertex');
 const { normalizeListingType } = require('../utils/normalizeListingType');
@@ -213,6 +213,32 @@ router.post('/uploads/plan', (req, res) => {
             return res.status(500).json({ error: formatUploadError(e) });
         }
     });
+});
+
+/**
+ * POST /listings/rotate-image
+ * Rotates an existing listing image by 90 degrees clockwise (or specified degrees).
+ * Admin-protected.
+ */
+router.post('/rotate-image', async (req, res) => {
+    if (req.headers['x-admin-token'] !== ADMIN_TOKEN) {
+        return res.status(401).json({ error: 'Unauthorized — admin token required' });
+    }
+    const { imageUrl, degrees = 90 } = req.body || {};
+    if (!imageUrl) {
+        return res.status(400).json({ error: 'imageUrl is required' });
+    }
+    try {
+        const result = await rotateImage({
+            imageUrl,
+            degrees: parseInt(degrees, 10) || 90,
+            prefix: 'admin-listings/',
+        });
+        return res.status(200).json(result);
+    } catch (e) {
+        console.error('[rotate-image]', e.message);
+        return res.status(500).json({ error: formatUploadError(e) });
+    }
 });
 
 /**

@@ -42,6 +42,7 @@ const { sendWhatsApp, templates } = require('../services/twilio');
 const { getPropertyMedia, syncPropertyMedia, resolvePropertyMedia } = require('../services/db');
 const verification = require('../services/verification');
 const { uploadToCDN } = require('../services/media/uploadToCDN');
+const { rotateImage } = require('../services/media/rotateImage');
 const { parseCityAndAddress } = require('../services/normalizeLocation');
 
 function objectPathFromPublicUrl(url) {
@@ -1332,6 +1333,26 @@ router.post('/uploads/plan', verifyAgencyToken, uploadLimiter, (req, res) => {
             res.status(500).json({ error: detail });
         }
     });
+});
+
+// ── Rotate listing image (agency-scoped) ──────────────────────────────────
+router.post('/rotate-image', verifyAgencyToken, uploadLimiter, async (req, res) => {
+    const { imageUrl, degrees = 90 } = req.body || {};
+    if (!imageUrl) {
+        return res.status(400).json({ error: 'imageUrl is required' });
+    }
+    try {
+        const result = await rotateImage({
+            imageUrl,
+            degrees: parseInt(degrees, 10) || 90,
+            prefix: `agency-listings/${req.agency.agency_id}/`,
+        });
+        res.status(200).json(result);
+    } catch (e) {
+        console.error('[agency rotate-image]', e.message);
+        const detail = process.env.NODE_ENV === 'production' ? 'Rotation failed' : e.message;
+        res.status(500).json({ error: detail });
+    }
 });
 
 router.delete('/listings/:id', verifyAgencyToken, async (req, res) => {
