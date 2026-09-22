@@ -30,7 +30,7 @@ function buildConnectionCandidates() {
         password: process.env.DB_PASS || process.env.DB_PASSWORD,
         database: process.env.DB_NAME,
         connectionTimeoutMillis: parseInt(process.env.DB_CONNECT_TIMEOUT_MS || '15000', 10),
-        max: 10,
+        max: Math.max(5, parseInt(process.env.DB_POOL_MAX || '25', 10) || 25),
         idleTimeoutMillis: 30000,
     };
 
@@ -93,8 +93,14 @@ async function createVerifiedPool() {
                 const client = await tempPool.connect();
                 await client.query('SELECT 1');
                 client.release();
+                const healthPool = new Pool({
+                    ...options,
+                    max: 2,
+                    connectionTimeoutMillis: 2000,
+                    idleTimeoutMillis: 10000,
+                });
                 console.log(`✅ Real database connection verified via ${label}.`);
-                return tempPool;
+                return { pool: tempPool, healthPool };
             } catch (err) {
                 lastError = err;
                 console.warn(`[DB] ${label} attempt ${attempt} failed: ${err.message}`);
@@ -115,6 +121,7 @@ class LazyPool extends EventEmitter {
     constructor() {
         super();
         this._realPool = null;
+        this._healthPool = null;
         this._initPromise = null;
 
         // Forward listeners
@@ -154,7 +161,9 @@ class LazyPool extends EventEmitter {
             }
 
             try {
-                this._realPool = await createVerifiedPool();
+                const created = await createVerifiedPool();
+                this._realPool = created.pool;
+                this._healthPool = created.healthPool || null;
             } catch (err) {
                 if (process.env.NODE_ENV === 'production') {
                     console.error(`❌ CRITICAL: Real database connection failed in production: ${err.message}`);
@@ -947,9 +956,35 @@ class LazyPool extends EventEmitter {
         return this._realPool.connect();
     }
 
+    /**
+     * Lightweight liveness probe. Uses a dedicated 2-connection pool so
+     * long listing transactions on the main pool cannot stall Cloud Run
+     * / load-balancer healthchecks into 503/504s.
+     */
+    async healthCheck(timeoutMs = 2000) {
+        const started = Date.now();
+        try {
+            await this._ensureInit();
+            if (isMock) {
+                return { ok: true, mock: true, ms: Date.now() - started };
+            }
+            const target = this._healthPool || this._realPool;
+            const timeout = new Promise((_, reject) => {
+                setTimeout(() => reject(new Error('health_timeout')), timeoutMs);
+            });
+            await Promise.race([target.query('SELECT 1'), timeout]);
+            return { ok: true, ms: Date.now() - started };
+        } catch (err) {
+            return { ok: false, error: err.message, ms: Date.now() - started };
+        }
+    }
+
     async end() {
         if (!this._initPromise) return;
         await this._ensureInit();
+        if (this._healthPool && typeof this._healthPool.end === 'function') {
+            await this._healthPool.end().catch(() => {});
+        }
         if (typeof this._realPool.end === 'function') {
             return this._realPool.end();
         }
@@ -976,4 +1011,10 @@ const closePool = async () => {
     }
 };
 
-module.exports = { pool, testConnection, get isMock() { return isMock; }, closePool };
+module.exports = {
+    pool,
+    testConnection,
+    get isMock() { return isMock; },
+    closePool,
+    healthCheck: (timeoutMs) => pool.healthCheck(timeoutMs),
+};

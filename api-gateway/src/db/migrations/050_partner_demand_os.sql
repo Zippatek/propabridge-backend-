@@ -1,4 +1,4 @@
--- Affiliate Network + Inner Circle Demand Desk (additive, null-safe)
+-- Partner Network + Inner Circle Demand Desk (additive, null-safe)
 -- Does not alter VOICE_*, OPS_ALERT_*, Radar, SoftPhone, or existing agency routes.
 
 -- Inner Circle flag on agencies (Demand Desk recipients)
@@ -57,8 +57,8 @@ CREATE INDEX IF NOT EXISTS idx_demand_responses_agency
 CREATE INDEX IF NOT EXISTS idx_demand_responses_broadcast
     ON demand_broadcast_responses (broadcast_id);
 
--- Growth Affiliate Network (separate from agency portal)
-CREATE TABLE IF NOT EXISTS affiliates (
+-- Growth Partner Network (separate from agency portal)
+CREATE TABLE IF NOT EXISTS partners (
     id                      UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     code                    VARCHAR(32) NOT NULL,
     name                    TEXT NOT NULL,
@@ -76,34 +76,34 @@ CREATE TABLE IF NOT EXISTS affiliates (
     notes                   TEXT,
     created_at              TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at              TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    CONSTRAINT affiliates_code_unique UNIQUE (code)
+    CONSTRAINT partners_code_unique UNIQUE (code)
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS idx_affiliates_code_lower
-    ON affiliates (LOWER(code));
+CREATE UNIQUE INDEX IF NOT EXISTS idx_partners_code_lower
+    ON partners (LOWER(code));
 
-CREATE INDEX IF NOT EXISTS idx_affiliates_status
-    ON affiliates (status);
+CREATE INDEX IF NOT EXISTS idx_partners_status
+    ON partners (status);
 
-CREATE TABLE IF NOT EXISTS affiliate_sessions (
+CREATE TABLE IF NOT EXISTS partner_sessions (
     token_hash      TEXT PRIMARY KEY,
-    affiliate_id      UUID NOT NULL REFERENCES affiliates(id) ON DELETE CASCADE,
+    partner_id      UUID NOT NULL REFERENCES partners(id) ON DELETE CASCADE,
     user_agent      TEXT,
     expires_at      TIMESTAMPTZ NOT NULL,
     last_used_at    TIMESTAMPTZ,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE INDEX IF NOT EXISTS idx_affiliate_sessions_affiliate
-    ON affiliate_sessions (affiliate_id);
+CREATE INDEX IF NOT EXISTS idx_partner_sessions_partner
+    ON partner_sessions (partner_id);
 
-CREATE INDEX IF NOT EXISTS idx_affiliate_sessions_expires
-    ON affiliate_sessions (expires_at);
+CREATE INDEX IF NOT EXISTS idx_partner_sessions_expires
+    ON partner_sessions (expires_at);
 
 -- First-touch attribution lock (90 days by phone or visitor cookie key)
 CREATE TABLE IF NOT EXISTS attribution_locks (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    affiliate_id      UUID NOT NULL REFERENCES affiliates(id) ON DELETE CASCADE,
+    partner_id      UUID NOT NULL REFERENCES partners(id) ON DELETE CASCADE,
     lock_key        TEXT NOT NULL,
     lock_type       TEXT NOT NULL DEFAULT 'phone'
                         CHECK (lock_type IN ('phone', 'visitor', 'cookie')),
@@ -115,8 +115,8 @@ CREATE TABLE IF NOT EXISTS attribution_locks (
     CONSTRAINT attribution_locks_key_unique UNIQUE (lock_key)
 );
 
-CREATE INDEX IF NOT EXISTS idx_attribution_locks_affiliate
-    ON attribution_locks (affiliate_id);
+CREATE INDEX IF NOT EXISTS idx_attribution_locks_partner
+    ON attribution_locks (partner_id);
 
 CREATE INDEX IF NOT EXISTS idx_attribution_locks_expires
     ON attribution_locks (expires_at);
@@ -127,7 +127,7 @@ CREATE INDEX IF NOT EXISTS idx_attribution_locks_phone
 
 CREATE TABLE IF NOT EXISTS attribution_events (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    affiliate_id      UUID NOT NULL REFERENCES affiliates(id) ON DELETE CASCADE,
+    partner_id      UUID NOT NULL REFERENCES partners(id) ON DELETE CASCADE,
     visitor_key     TEXT,
     phone           TEXT,
     event_type      TEXT NOT NULL
@@ -144,8 +144,8 @@ CREATE TABLE IF NOT EXISTS attribution_events (
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE INDEX IF NOT EXISTS idx_attribution_events_affiliate
-    ON attribution_events (affiliate_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_attribution_events_partner
+    ON attribution_events (partner_id, created_at DESC);
 
 CREATE INDEX IF NOT EXISTS idx_attribution_events_phone
     ON attribution_events (phone, created_at DESC)
@@ -154,9 +154,9 @@ CREATE INDEX IF NOT EXISTS idx_attribution_events_phone
 CREATE INDEX IF NOT EXISTS idx_attribution_events_type
     ON attribution_events (event_type, created_at DESC);
 
-CREATE TABLE IF NOT EXISTS affiliate_rewards (
+CREATE TABLE IF NOT EXISTS partner_rewards (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    affiliate_id      UUID NOT NULL REFERENCES affiliates(id) ON DELETE CASCADE,
+    partner_id      UUID NOT NULL REFERENCES partners(id) ON DELETE CASCADE,
     event_type      TEXT NOT NULL
                         CHECK (event_type IN (
                             'click',
@@ -178,8 +178,8 @@ CREATE TABLE IF NOT EXISTS affiliate_rewards (
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE INDEX IF NOT EXISTS idx_affiliate_rewards_affiliate
-    ON affiliate_rewards (affiliate_id, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_partner_rewards_partner
+    ON partner_rewards (partner_id, status, created_at DESC);
 
-CREATE INDEX IF NOT EXISTS idx_affiliate_rewards_status
-    ON affiliate_rewards (status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_partner_rewards_status
+    ON partner_rewards (status, created_at DESC);

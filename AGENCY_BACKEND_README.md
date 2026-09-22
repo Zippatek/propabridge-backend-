@@ -1,6 +1,6 @@
 # Agency Portal — Backend Implementation
 
-Production-ready affiliate agency module for the api-gateway. Powers the
+Production-ready partner agency module for the api-gateway. Powers the
 `/agency/*` section of the Propabridge dashboard.
 
 ## What was added
@@ -108,8 +108,8 @@ ALTER TABLE agencies ALTER COLUMN password_hash DROP NOT NULL;
 an `unclaimed` one. It runs on listing create/edit (admin **and** agency portal):
 if a listing names an owner but no `agency_id` is set, an agency is found/created
 and linked — so lead routing always resolves to a real agency row. The admin can
-later turn that `unclaimed` row into a real affiliate via the **Invite** button on
-Affiliate Agencies (→ `POST /agency/admin/agencies/:id/invite`).
+later turn that `unclaimed` row into a real partner via the **Invite** button on
+Partner Agencies (→ `POST /agency/admin/agencies/:id/invite`).
 
 > Note: `selling_entity_type` (which still has a `developer` *category* value) and
 > the legacy `properties.owner_id` were intentionally left untouched — only the
@@ -174,7 +174,7 @@ Or non-interactive:
 
 ```bash
 AGENCY_NAME="Sites & Lifestyle" \
-AGENCY_EMAIL=affiliateships@sitesandlifestyle.com \
+AGENCY_EMAIL=partnerships@sitesandlifestyle.com \
 AGENCY_PASSWORD='temp-pass-change-me-99' \
 AGENCY_COMMISSION_RATE=0.05 \
 AGENCY_PHONE='+2348012345678' \
@@ -191,7 +191,7 @@ Alternatively, do it via the admin API:
 curl -X POST https://api.propabridge.com/agency/admin/agencies \
   -H "x-admin-token: $ADMIN_BACKEND_TOKEN" \
   -H "content-type: application/json" \
-  -d '{"name":"Sites & Lifestyle","email":"affiliateships@...","password":"...","commission_rate":0.05}'
+  -d '{"name":"Sites & Lifestyle","email":"partnerships@...","password":"...","commission_rate":0.05}'
 ```
 
 ### 4. Test the dashboard end-to-end

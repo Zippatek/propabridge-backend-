@@ -1,6 +1,6 @@
 # Agency Flow — Onboarding → Ownership → Leads → Notifications
 
-End-to-end reference for how a affiliate agency goes from "invited by admin" to
+End-to-end reference for how a partner agency goes from "invited by admin" to
 "receiving leads on its own properties." This complements
 [`AGENCY_BACKEND_README.md`](./AGENCY_BACKEND_README.md) (endpoint catalogue) by
 describing the **flow and the data linkage** that makes agency lead visibility work.

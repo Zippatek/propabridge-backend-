@@ -3,6 +3,7 @@ const router = express.Router();
 const PaymentService = require('../services/payment.service');
 const { pool } = require('../config/database');
 const { proxyRoute } = require('../middleware/route-contracts');
+const { applyChargeSuccess } = require('../services/paystack-dispatch');
 
 const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
 
@@ -100,8 +101,11 @@ router.post('/webhook', express.raw({ type: 'application/json' }), async (req, r
 
   const event = req.body;
   if (event.event === 'charge.success') {
-    // This is already handled nicely by landmap.js webhooks, but if you have a separate flow here,
-    // you can apply it. To avoid double-processing, we will let landmap.js handle it if it relates to plots.
+    try {
+      await applyChargeSuccess(event.data);
+    } catch (e) {
+      console.error('[payments webhook] apply failed:', e.message);
+    }
   } else if (event.event === 'assign.success') {
     console.log('✅ Virtual account assigned:', event.data.account_number);
   }

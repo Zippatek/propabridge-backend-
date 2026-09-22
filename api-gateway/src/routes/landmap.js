@@ -15,10 +15,9 @@
  */
 
 const express = require('express');
-const crypto = require('crypto');
-const https = require('https');
 const { v4: uuidv4 } = require('uuid');
 const { pool } = require('../config/database');
+const paystackClient = require('../services/paystack');
 
 const router = express.Router();
 const { verifyTrustedProxy } = require('../middleware/auth');
@@ -37,11 +36,10 @@ router.use((req, res, next) => {
 });
 
 const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
-const PAYSTACK_SECRET = process.env.PAYSTACK_SECRET_KEY || '';
 const HOLD_MINUTES = parseInt(process.env.PLOT_HOLD_MINUTES || '15', 10);
 
 function requirePaystackForPayments() {
-    if (PAYSTACK_SECRET && !PAYSTACK_SECRET.includes('mock')) return null;
+    if (paystackClient.isConfigured()) return null;
     if (process.env.NODE_ENV === 'production') {
         return 'PAYSTACK_SECRET_KEY is not configured — cannot initialize plot payment. Add the live Paystack secret to propabridge-api-gateway.';
     }
@@ -123,34 +121,6 @@ async function geomMetrics(client, geojson) {
     return rows[0] || {};
 }
 
-/** Paystack REST call over https without extra deps. */
-function paystack(path, method, payload) {
-    return new Promise((resolve, reject) => {
-        const data = payload ? JSON.stringify(payload) : null;
-        const req = https.request(
-            {
-                hostname: 'api.paystack.co',
-                path,
-                method,
-                headers: {
-                    Authorization: `Bearer ${PAYSTACK_SECRET}`,
-                    'Content-Type': 'application/json',
-                    ...(data ? { 'Content-Length': Buffer.byteLength(data) } : {}),
-                },
-            },
-            (resp) => {
-                let body = '';
-                resp.on('data', (c) => (body += c));
-                resp.on('end', () => {
-                    try { resolve(JSON.parse(body)); } catch { reject(new Error('Bad Paystack response')); }
-                });
-            }
-        );
-        req.on('error', reject);
-        if (data) req.write(data);
-        req.end();
-    });
-}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // PUBLIC — buyer plot map
@@ -454,12 +424,12 @@ router.post('/reservations', requireAdmin, async (req, res) => {
             });
         }
 
-        const init = await paystack('/transaction/initialize', 'POST', {
+        const init = await paystackClient.initializeTransaction({
             email: b.user_email,
-            amount: deposit * 100, // kobo
+            amount: deposit,
             reference,
             currency: 'NGN',
-            callback_url: b.callback_url || undefined,
+            callback_url: b.callback_url || paystackClient.plotsCallbackUrl(),
             metadata: { reservation_id: reservation.id, plot_id: b.plot_id, type: 'deposit' },
         });
         const authorization_url = init?.data?.authorization_url || null;
@@ -513,12 +483,12 @@ router.post('/payments/installment', verifyReservationAccess, async (req, res) =
                 payment: { reference, amount, authorization_url: null },
             });
         }
-        const init = await paystack('/transaction/initialize', 'POST', {
+        const init = await paystackClient.initializeTransaction({
             email,
-            amount: amount * 100,
+            amount,
             reference,
             currency: 'NGN',
-            callback_url: b.callback_url || undefined,
+            callback_url: b.callback_url || paystackClient.plotsCallbackUrl(),
             metadata: { reservation_id: r.id, plot_id: r.plot_id, type },
         });
         const authorization_url = init?.data?.authorization_url || null;
@@ -540,15 +510,15 @@ router.post('/webhooks/paystack', async (req, res) => {
     try {
         const signature = req.headers['x-paystack-signature'];
         const raw = Buffer.isBuffer(req.rawBody) ? req.rawBody : Buffer.from(JSON.stringify(req.body || {}));
-        const expected = crypto.createHmac('sha512', PAYSTACK_SECRET).update(raw).digest('hex');
-        if (!PAYSTACK_SECRET || signature !== expected) {
+        if (!paystackClient.verifyWebhookSignature(raw, signature)) {
             return res.status(401).send('invalid signature');
         }
         const event = JSON.parse(raw.toString('utf8'));
         // Respond fast; Paystack retries on non-200.
         res.sendStatus(200);
         if (event.event !== 'charge.success') return;
-        await applySuccessfulCharge(event.data).catch((e) =>
+        const { applyChargeSuccess } = require('../services/paystack-dispatch');
+        await applyChargeSuccess(event.data).catch((e) =>
             console.error('[Paystack webhook] apply failed:', e.message)
         );
     } catch (err) {
@@ -558,9 +528,9 @@ router.post('/webhooks/paystack', async (req, res) => {
 });
 
 /** Apply a successful Paystack charge to the reservation + plot. Idempotent. */
-async function applySuccessfulCharge(data) {
+async function applySuccessfulCharge(data, { tryVerificationOrders = true } = {}) {
     const reference = data?.reference;
-    if (!reference) return;
+    if (!reference) return null;
     const client = await pool.connect();
     try {
         await client.query('BEGIN');
@@ -568,21 +538,32 @@ async function applySuccessfulCharge(data) {
             `SELECT * FROM payments WHERE paystack_reference = $1 FOR UPDATE`,
             [reference]
         );
-        if (pay.length === 0) { await client.query('ROLLBACK'); return; }
+        if (pay.length === 0) {
+            await client.query('ROLLBACK');
+            if (!tryVerificationOrders) return null;
+            try {
+                const vo = require('../services/verification-orders');
+                const applied = await vo.applyPaidByReference(reference, data);
+                if (applied) return applied;
+            } catch (e) {
+                console.error('[Paystack webhook] verification order apply failed:', e.message);
+            }
+            return null;
+        }
         const payment = pay[0];
-        if (payment.status === 'success') { await client.query('ROLLBACK'); return; } // idempotent
+        if (payment.status === 'success') { await client.query('ROLLBACK'); return payment; } // idempotent
 
         await client.query(
             `UPDATE payments SET status='success', paid_at=NOW(), raw_webhook=$2 WHERE id=$1`,
             [payment.id, data]
         );
 
-        if (!payment.reservation_id) { await client.query('COMMIT'); return; }
+        if (!payment.reservation_id) { await client.query('COMMIT'); return payment; }
         const { rows: rr } = await client.query(
             `SELECT * FROM plot_reservations WHERE id = $1 FOR UPDATE`,
             [payment.reservation_id]
         );
-        if (rr.length === 0) { await client.query('COMMIT'); return; }
+        if (rr.length === 0) { await client.query('COMMIT'); return payment; }
         const r = rr[0];
 
         const newPaid = Number(r.amount_paid) + Number(payment.amount);
@@ -622,6 +603,7 @@ async function applySuccessfulCharge(data) {
         ).catch(() => {});
 
         await client.query('COMMIT');
+        return payment;
     } catch (e) {
         await client.query('ROLLBACK').catch(() => {});
         throw e;
@@ -698,3 +680,4 @@ async function sweepExpiredHolds() {
 
 module.exports = router;
 module.exports.sweepExpiredHolds = sweepExpiredHolds;
+module.exports.applySuccessfulCharge = applySuccessfulCharge;

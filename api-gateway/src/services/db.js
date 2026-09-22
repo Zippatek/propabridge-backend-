@@ -104,21 +104,32 @@ async function resolvePropertyMedia(properties) {
     if (ids.length === 0) return properties;
 
     // property_id is INTEGER in production Cloud SQL; compare as text for UUID/INT compatibility.
+    // Public gallery: hide unconfirmed capture evidence (public_ok=false).
+    // Legacy rows with NULL public_ok remain visible.
     const { rows } = await pool.query(
-        `SELECT property_id, url FROM property_media 
-         WHERE property_id::text = ANY($1::text[]) 
-         ORDER BY property_id, position ASC`,
+        `SELECT property_id, url, source, public_ok
+           FROM property_media 
+          WHERE property_id::text = ANY($1::text[])
+            AND COALESCE(public_ok, TRUE) = TRUE
+          ORDER BY property_id, position ASC`,
         [ids]
     );
 
     const map = {};
+    const badgeMap = {};
+    const captureUrlsMap = {};
     rows.forEach(r => {
         const key = mediaMapKey(r.property_id);
         if (!key) return;
         if (!map[key]) map[key] = [];
+        if (!captureUrlsMap[key]) captureUrlsMap[key] = [];
         // Strict runtime filtering to guarantee the contract
         if (typeof r.url === 'string' && r.url.startsWith('https://')) {
             map[key].push(r.url);
+            if (r.source === 'capture') {
+                captureUrlsMap[key].push(r.url);
+                if (r.public_ok === true) badgeMap[key] = true;
+            }
         }
     });
 
@@ -127,10 +138,26 @@ async function resolvePropertyMedia(properties) {
         if (urls.length === 0 && Array.isArray(p.images)) {
             urls = filterCspSafeUrls(p.images);
         }
-        p.images = urls;
-        applyGalleryAndCover(p);
-        p.images = filterCspSafeUrls(p.images);
+        
         p.cover_image_url = toCspSafePublicUrl(p.cover_image_url) || null;
+        const key = mediaMapKey(p.id);
+        const captureUrls = filterCspSafeUrls(captureUrlsMap[key] || []);
+
+        if (captureUrls.length > 0) {
+            // "I want all live photos shooted to show exactly on the poperty page after the cover photo"
+            const cover = p.cover_image_url || urls[0];
+            const others = captureUrls.filter(u => u !== cover);
+            const remainingNonCaptures = urls.filter(u => u !== cover && !captureUrls.includes(u));
+            p.images = cover ? [cover, ...others, ...remainingNonCaptures] : [...others, ...remainingNonCaptures];
+            p.capture_verified_photos = true;
+            p.capture_photo_badge = 'Photos taken at the property during Propabridge verification';
+            p.capture_photo_urls = captureUrls;
+        } else {
+            p.images = urls;
+            applyGalleryAndCover(p);
+            p.images = filterCspSafeUrls(p.images);
+            p.capture_photo_urls = [];
+        }
     }
 
     assertValidImages(list);
@@ -574,9 +601,13 @@ function mapPropertyRow(row, media = null) {
         || process.env.NEXTAUTH_URL
         || 'https://app.propabridge.com',
     ).replace(/\/+$/, '');
-    const certificateUrl = certificateId
-        ? `${dashboardBase}/verify/certificate/${encodeURIComponent(String(certificateId))}`
-        : null;
+    let certificateUrl = null;
+    if (row.vo_public_id) {
+        const { reportPageUrl } = require('./verification-orders');
+        certificateUrl = reportPageUrl(row.vo_public_id, row.title || '');
+    } else if (certificateId) {
+        certificateUrl = `${dashboardBase}/verify/certificate/${encodeURIComponent(String(certificateId))}`;
+    }
 
     // Spread the raw row first so every DB column (year_built, title_issued_date,
     // construction_status, address, neighborhood, polygon_geojson, …) is returned.
@@ -736,7 +767,8 @@ async function getProperties(filters = {}) {
             vos.certificate_id,
             vos.vos_tier,
             vos.vos_badge,
-            vos.vos_trust_score
+            vos.vos_trust_score,
+            vo.public_id AS vo_public_id
         FROM properties
         LEFT JOIN listing_verifications lv ON lv.listing_id = properties.property_id
         LEFT JOIN LATERAL (
@@ -750,6 +782,16 @@ async function getProperties(filters = {}) {
             ORDER BY c.issued_at DESC NULLS LAST
             LIMIT 1
         ) vos ON true
+        LEFT JOIN LATERAL (
+            SELECT o.public_id
+            FROM verification_orders o
+            WHERE (o.listing_url ILIKE '%' || properties.slug || '%' 
+               OR o.listing_url ILIKE '%' || properties.property_id || '%'
+               OR o.listing_url ILIKE '%' || properties.id::text || '%')
+              AND o.status = 'delivered'
+            ORDER BY o.delivered_at DESC NULLS LAST
+            LIMIT 1
+        ) vo ON true
         ${whereClause}
         ORDER BY properties.featured DESC, COALESCE(properties.sort_order, 0) DESC, properties.updated_at DESC
         LIMIT ${limitPlaceholder}
@@ -769,7 +811,8 @@ async function getProperty(propertyId) {
             vos.certificate_id,
             vos.vos_tier,
             vos.vos_badge,
-            vos.vos_trust_score
+            vos.vos_trust_score,
+            vo.public_id AS vo_public_id
         FROM properties p
         LEFT JOIN listing_verifications lv ON lv.listing_id = p.property_id
         LEFT JOIN LATERAL (
@@ -783,6 +826,16 @@ async function getProperty(propertyId) {
             ORDER BY c.issued_at DESC NULLS LAST
             LIMIT 1
         ) vos ON true
+        LEFT JOIN LATERAL (
+            SELECT o.public_id
+            FROM verification_orders o
+            WHERE (o.listing_url ILIKE '%' || p.slug || '%' 
+               OR o.listing_url ILIKE '%' || p.property_id || '%'
+               OR o.listing_url ILIKE '%' || p.id::text || '%')
+              AND o.status = 'delivered'
+            ORDER BY o.delivered_at DESC NULLS LAST
+            LIMIT 1
+        ) vo ON true
         WHERE p.details->>'external_property_id' = $1 OR p.id::text = $1 OR p.slug = $1 OR p.property_id = $1`,
         [propertyId]
     );
@@ -962,17 +1015,30 @@ async function saveAppointment(appt) {
         }
     }
 
+    let scheduledAt = appt.scheduled_at || null;
+    if (!scheduledAt && appt.date) {
+        const rawT = String(appt.time || '10:00').replace(/\s*(AM|PM)\s*$/i, '').trim();
+        const m = rawT.match(/^(\d{1,2}):(\d{2})/);
+        const hh = m ? Math.min(23, parseInt(m[1], 10)) : 10;
+        const mi = m ? Math.min(59, parseInt(m[2], 10)) : 0;
+        const d = new Date(`${appt.date}T${String(hh).padStart(2, '0')}:${String(mi).padStart(2, '0')}:00`);
+        if (!Number.isNaN(d.getTime())) scheduledAt = d;
+    }
+
     const result = await pool.query(
-        `INSERT INTO appointments (id, agency_id, lead_id, lead_name, lead_phone, lead_email, property_id, listing_id, property_title, property_address, date, time, agent_name, agent_phone, session_id, calendar_event_id, calendar_link, status, created_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, 'confirmed', NOW())
+        `INSERT INTO appointments (id, agency_id, lead_id, lead_name, lead_phone, lead_email, property_id, listing_id, property_title, property_address, date, time, scheduled_at, notes, agent_name, agent_phone, session_id, calendar_event_id, calendar_link, status, created_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, NOW())
      RETURNING *`,
         [
             apptId,
             agencyId,
-            appt.lead_id || null, leadName, leadPhone || null, leadEmail || null,
+            appt.lead_id || null, leadName, leadPhone || '', leadEmail || null,
             appt.property_id, appt.listing_id || appt.property_id || null, appt.property_title, appt.property_address || null,
-            appt.date, appt.time, appt.agent_name || 'Propabridge Agent', appt.agent_phone || null,
+            appt.date, appt.time, scheduledAt,
+            appt.notes != null && String(appt.notes).trim() ? String(appt.notes).trim() : null,
+            appt.agent_name || 'Propabridge Agent', appt.agent_phone || null,
             appt.session_id || null, appt.calendar_event_id || null, appt.calendar_link || null,
+            appt.status || 'confirmed',
         ]
     );
     return result.rows[0];

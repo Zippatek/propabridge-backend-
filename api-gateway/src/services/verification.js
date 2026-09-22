@@ -5,8 +5,8 @@
  * Two public functions:
  *
  *   createSubmission(client, { listingId, agencyId, body })
- *     → inserts the verification row, runs the cheap anomaly checks,
- *       writes findings, returns { verification, findings }.
+ *     → inserts the verification row (no anomaly checks). Call
+ *       runAnomalyChecks after COMMIT so the pool is not held open.
  *
  *   runAnomalyChecks(client, verificationId)
  *     → idempotent re-run of the detector against the current verification
@@ -23,12 +23,27 @@
 
 'use strict';
 
-const { normalizePropertyType: canonicalPropertyType } = require('../utils/normalizePropertyType');
+const path = require('path');
+const fs = require('fs');
+const os = require('os');
+const { spawn } = require('child_process');
 const { normalizeListingType } = require('../utils/normalizeListingType');
 const {
-    evaluateAskingPrice,
-    isPriceFindingCode,
-} = require('./priceIntelligence');
+    normalizeConstructionStatus,
+    normalizeIntent,
+    normalizeTitleType,
+    normalizeCondition,
+    normalizePaymentPlan,
+    normalizeCurrency,
+    normalizeSellingEntityType,
+    normalizeSupply,
+    verificationPropertyType,
+    setNormalizedField,
+    sanitizeVerificationPatch,
+    checkConstraintClientError,
+} = require('../utils/normalizeVerificationEnums');
+const { isPriceFindingCode } = require('./priceIntelligence');
+const { parseCityAndAddress } = require('./normalizeLocation');
 
 const FIELDS = [
     'submitted_by_agency_id', 'submitted_by_user_id', 'submission_channel', 'intent',
@@ -53,8 +68,16 @@ const JSONB_FIELDS = new Set(['title_chain', 'installment_terms', 'directors']);
 const ARRAY_FIELDS = new Set(['estate_amenities']);
 
 function pickFields(body) {
+    const src = {
+        ...body,
+        address_line: body.address_line || body.location || body.address,
+        property_type: body.property_type || body.propertyType,
+        asking_price_ngn: body.asking_price_ngn ?? body.price ?? body.askingPrice,
+        bedrooms: body.bedrooms ?? body.beds,
+        bathrooms: body.bathrooms ?? body.baths,
+    };
     const out = {};
-    for (const f of FIELDS) if (body[f] !== undefined) out[f] = body[f];
+    for (const f of FIELDS) if (src[f] !== undefined) out[f] = src[f];
     return out;
 }
 
@@ -96,13 +119,19 @@ async function insertVerification(client, listingId, fields) {
         if (JSONB_FIELDS.has(k) && v != null) return JSON.stringify(v);
         return v;
     })];
-    const { rows } = await client.query(
-        `INSERT INTO listing_verifications (${cols.join(',')})
-         VALUES (${placeholders.join(',')})
-         RETURNING *`,
-        values
-    );
-    return rows[0];
+    try {
+        const { rows } = await client.query(
+            `INSERT INTO listing_verifications (${cols.join(',')})
+             VALUES (${placeholders.join(',')})
+             RETURNING *`,
+            values
+        );
+        return rows[0];
+    } catch (err) {
+        const clientErr = checkConstraintClientError(err);
+        if (clientErr) throw clientErr;
+        throw err;
+    }
 }
 
 // ── Anomaly checks ───────────────────────────────────────────────────────────
@@ -215,20 +244,25 @@ async function checkNeighborhoodCatalog(client, v) {
 }
 
 /**
- * Soft market-price reasonableness vs live inventory comps
- * (city / area / type / beds / sale-vs-rent). Soft flag only — never blocks.
- * Emits PRICE_ABOVE_MARKET | PRICE_BELOW_MARKET | PRICE_INSUFFICIENT_COMPS.
+ * Propabridge Price Opinion vs inventory comps (attribute + spatial + booked).
+ * Soft flag only when gap is material — never blocks publish.
+ * Always persists an opinion row; emits PRICE_* only when warranted.
  */
 async function checkPriceReasonableness(client, v) {
+    const { computePriceOpinion, persistPriceOpinion } = require('./priceIntelligence');
     let neighborhood = null;
     let listingType = null;
     let bedrooms = v.bedrooms;
+    let bathrooms = v.bathrooms;
     let propertyType = v.property_type;
     let city = v.city;
+    let extra = {};
     try {
         const { rows } = await client.query(
-            `SELECT neighborhood, neighbourhood, location, bedrooms, listing_type,
-                    intent, property_type, city, property_id, id::text AS prop_id
+            `SELECT neighborhood, location, area, bedrooms, bathrooms,
+                    listing_type, intent, property_type, city, property_id,
+                    id::text AS prop_id, latitude, longitude, size_sqm, built_up_area_sqm,
+                    is_estate_unit, estate_name, address, price
              FROM properties
              WHERE id::text = $1 OR property_id = $1
              LIMIT 1`,
@@ -238,39 +272,52 @@ async function checkPriceReasonableness(client, v) {
             const p = rows[0];
             neighborhood =
                 (p.neighborhood && String(p.neighborhood).trim()) ||
-                (p.neighbourhood && String(p.neighbourhood).trim()) ||
+                (p.area && String(p.area).trim()) ||
                 (p.location && String(p.location).trim()) ||
                 null;
             listingType = normalizeListingType(p.listing_type) || null;
             if (bedrooms == null) bedrooms = p.bedrooms;
+            if (bathrooms == null) bathrooms = p.bathrooms;
             if (!propertyType) propertyType = p.property_type;
             if (!city) city = p.city;
-            return evaluateAskingPrice(client, {
-                asking_price_ngn: v.asking_price_ngn,
-                city,
-                neighborhood,
-                property_type: propertyType,
-                bedrooms,
-                intent: v.intent || p.intent,
-                listing_type: listingType,
+            extra = {
+                latitude: p.latitude,
+                longitude: p.longitude,
+                size_sqm: p.size_sqm,
+                built_up_area_sqm: p.built_up_area_sqm,
+                is_estate_unit: p.is_estate_unit,
+                estate_name: p.estate_name,
+                address: p.address || p.location,
                 listing_id: p.prop_id || v.listing_id,
                 property_id: p.property_id || null,
-            });
+                intent: v.intent || p.intent,
+                listing_type: listingType,
+            };
         }
     } catch (err) {
         console.warn('[anomaly] checkPriceReasonableness property join failed:', err.message);
     }
 
-    return evaluateAskingPrice(client, {
+    const opinion = await computePriceOpinion(client, {
         asking_price_ngn: v.asking_price_ngn,
         city,
         neighborhood,
         property_type: propertyType,
         bedrooms,
-        intent: v.intent,
-        listing_type: listingType,
-        listing_id: v.listing_id,
+        bathrooms,
+        intent: v.intent || extra.intent,
+        listing_type: listingType || extra.listing_type,
+        listing_id: extra.listing_id || v.listing_id,
+        property_id: extra.property_id || null,
+        verification_id: v.id || null,
+        ...extra,
     });
+    await persistPriceOpinion(client, opinion, {
+        listing_id: String(extra.listing_id || v.listing_id || ''),
+        verification_id: v.id || null,
+        computed_by: 'anomaly_check',
+    });
+    return opinion.finding;
 }
 
 /**
@@ -290,6 +337,100 @@ async function checkPriceReasonableness(client, v) {
  */
 const NEAR_DUPLICATE_RADIUS_M = 30;
 const WEAK_PIN_SOURCES = new Set(['geocode', 'unknown', 'import', null, undefined, '']);
+
+function mapFootprintSourceVersion(sourceVersion) {
+    const s = String(sourceVersion || '').toLowerCase();
+    if (s.startsWith('osm')) return 'osm';
+    if (s.startsWith('microsoft') || s.startsWith('ms_') || s.includes('globalml')) return 'microsoft';
+    if (s.startsWith('overture')) return 'overture';
+    return 'open_buildings';
+}
+
+/**
+ * Location trust ladder:
+ *   city/state mismatch → block (must-fix)
+ *   area mismatch same city → flag (to-check / needs-info, never auto-reject)
+ */
+async function checkLocationConsistency(client, v) {
+    const { rows } = await client.query(
+        `SELECT lv.address_line, lv.city, lv.lga_or_area_council,
+                ST_Y(lv.centroid::geometry) AS centroid_lat,
+                ST_X(lv.centroid::geometry) AS centroid_lng,
+                p.latitude, p.longitude, p.address, p.location, p.city AS prop_city,
+                p.title, p.neighborhood, p.area
+         FROM listing_verifications lv
+         LEFT JOIN properties p
+                ON p.property_id = lv.listing_id OR p.id::text = lv.listing_id::text
+         WHERE lv.id = $1`,
+        [v.id]
+    );
+    const row = rows[0];
+    if (!row) return null;
+
+    const lat = row.latitude != null ? Number(row.latitude)
+        : (row.centroid_lat != null ? Number(row.centroid_lat) : null);
+    const lng = row.longitude != null ? Number(row.longitude)
+        : (row.centroid_lng != null ? Number(row.centroid_lng) : null);
+
+    const { evaluateLocationLadder } = require('./locationConsistency');
+    const findings = evaluateLocationLadder({
+        lat,
+        lng,
+        city: row.city,
+        propCity: row.prop_city,
+        lgaOrArea: row.lga_or_area_council,
+        addressLine: row.address_line,
+        address: row.address,
+        location: row.location,
+        title: row.title,
+        neighborhood: row.neighborhood,
+        area: row.area,
+    });
+    if (!findings.length) return null;
+    // runAnomalyChecks supports arrays from a single check.
+    return findings.length === 1 ? findings[0] : findings;
+}
+
+/**
+ * Retroactively run capture content QA on the latest session and surface blocks.
+ * Returns a finding only when junk is present (sync writes the durable rows).
+ */
+async function checkCaptureContentQa(client, v) {
+    try {
+        const captures = require('./authenticatedCaptures');
+        const sessions = await captures.listForListing(v.listing_id);
+        const session = sessions.find((s) => (s.shots || []).length > 0) || sessions[0] || null;
+        if (!session || !(session.shots || []).length) return null;
+
+        const updated = await captures.ensureCaptureContentQa(session, {
+            force: false,
+            syncFindings: false,
+        });
+        const { summarizeSessionContentQa } = require('./captureVisionGate');
+        const summary = summarizeSessionContentQa(updated || session);
+        if (summary.pass) return null;
+        if (!summary.junk_count) return null;
+
+        const sample = summary.junk
+            .slice(0, 3)
+            .map((j) => `${j.kind}=${j.category}`)
+            .join(', ');
+        // Also stamp anti_spoof companion via syncOpenFindings ownership below —
+        // return primary junk block; companion written in runAnomalyChecks post-hook.
+        return {
+            code: 'capture.content_junk',
+            severity: 'block',
+            section: 7,
+            message:
+                `${summary.junk_count} live-capture shot(s) are not property photos `
+                + `(screen/selfie/document/irrelevant). Examples: ${sample}`,
+            payload: summary,
+        };
+    } catch (e) {
+        console.warn('[anomaly] checkCaptureContentQa failed (non-fatal):', e.message);
+        return null;
+    }
+}
 
 async function checkNearDuplicatePin(client, v) {
     const { rows: self } = await client.query(
@@ -380,6 +521,8 @@ const ALL_CHECKS = [
     checkTitleHolderMatchesSeller,
     checkDuplicatePlot,
     checkNearDuplicatePin,
+    checkLocationConsistency,
+    checkCaptureContentQa,
     checkNeighborhoodCatalog,
     checkBuiltUpAreaSane,
     checkPriceReasonableness,
@@ -507,15 +650,43 @@ async function runAnomalyChecks(client, verificationId) {
         const checkName = check.name || 'anomaly_check';
         try {
             const f = await withSavepoint(client, `sp_${checkName}`, () => check(client, v));
-            if (f) findings.push(f);
+            if (Array.isArray(f)) {
+                for (const item of f) if (item) findings.push(item);
+            } else if (f) {
+                findings.push(f);
+            }
         } catch (e) {
             console.warn(`[anomaly] ${checkName} failed (non-fatal):`, e.message);
         }
     }
 
+    const junk = findings.find((f) => f.code === 'capture.content_junk');
+    if (junk) {
+        findings.push({
+            code: 'capture.anti_spoof_fail',
+            severity: 'block',
+            section: 7,
+            message: 'Authenticated capture failed content anti-spoof / vision QA.',
+            payload: junk.payload || null,
+        });
+    }
+
     // Upsert by code — preserve open finding UUIDs so Waive/Resolve still work
     // after recheck without a hard UI refresh.
-    return syncOpenFindings(client, verificationId, findings, isAnomalyFindingCode);
+    const synced = await syncOpenFindings(client, verificationId, findings, isAnomalyFindingCode);
+    try {
+        await client.query(
+            `UPDATE listing_verifications
+             SET anomaly_checks_at = NOW(), updated_at = NOW()
+             WHERE id = $1`,
+            [verificationId]
+        );
+    } catch (e) {
+        if (!/anomaly_checks_at|column/i.test(String(e.message || ''))) {
+            console.warn('[anomaly] anomaly_checks_at stamp skipped:', e.message);
+        }
+    }
+    return synced;
 }
 
 async function createSubmission(client, { listingId, agencyId, userId, body }) {
@@ -532,7 +703,8 @@ async function createSubmission(client, { listingId, agencyId, userId, body }) {
     }
 
     const verification = await insertVerification(client, listingId, fields);
-    const findings = await runAnomalyChecks(client, verification.id);
+    // Anomaly / spatial / capture-QA checks run AFTER the caller COMMITs so
+    // they never hold a pooled connection inside BEGIN…COMMIT.
 
     // Write the §2 plot polygon if the client sent GeoJSON. Done after the
     // initial insert so the column update can use ST_GeomFromGeoJSON without
@@ -557,7 +729,7 @@ async function createSubmission(client, { listingId, agencyId, userId, body }) {
         }
     }
 
-    return { verification, findings };
+    return { verification, findings: [] };
 }
 
 // Calls the fraud-service /geospatial/cross-check endpoint and writes the
@@ -669,15 +841,33 @@ function coalesceStr(...vals) {
 
 function parsePriceNg(price) {
     if (price == null) return null;
-    let n;
-    if (typeof price === 'number') {
-        n = price;
-    } else {
-        const match = String(price).match(/(?:₦|NGN\s*)?(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)/i);
-        if (!match) return null;
-        n = Number(match[1].replace(/,/g, ''));
+    if (typeof price === 'number') return price > 0 ? price : null;
+    
+    const str = String(price);
+    
+    // 1. Look for explicit Naira
+    const ngnMatch = str.match(/(?:₦|NGN)\s*(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)/i);
+    if (ngnMatch) {
+        const n = Number(ngnMatch[1].replace(/,/g, ''));
+        if (Number.isFinite(n) && n > 0) return n;
     }
-    return Number.isFinite(n) ? n : null;
+    
+    // 2. Look for explicit USD
+    const usdMatch = str.match(/(?:\$|USD)\s*(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)/i);
+    if (usdMatch) {
+        // Multiply by an approximate exchange rate (e.g., 1500 NGN/USD) if no NGN is present
+        const n = Number(usdMatch[1].replace(/,/g, '')) * 1500;
+        if (Number.isFinite(n) && n > 0) return n;
+    }
+    
+    // 3. Fallback to the first number found
+    const match = str.match(/(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)/);
+    if (match) {
+        const n = Number(match[1].replace(/,/g, ''));
+        if (Number.isFinite(n) && n > 0) return n;
+    }
+    
+    return null;
 }
 
 function parseIntMaybe(v) {
@@ -686,40 +876,12 @@ function parseIntMaybe(v) {
     return Number.isFinite(n) ? n : null;
 }
 
-function normalizeIntent(intent) {
-    const allowed = new Set(['for_sale', 'for_rent', 'off_plan']);
-    if (!intent) return 'for_sale';
-    const k = String(intent).trim().toLowerCase().replace(/\s+/g, '_');
-    return allowed.has(k) ? k : 'for_sale';
-}
-
-const CONSTRUCTION_UI_MAP = {
-    finished: 'completed',
-    semi_finished: 'finishing',
-    under_construction: 'walling',
-    off_plan: 'bare_land',
-    plots: 'bare_land',
-};
-
-function verificationPropertyType(raw) {
-    if (raw === undefined || raw === null || raw === '') return undefined;
-    return canonicalPropertyType(raw);
-}
-
-function setNormalizedField(fields, key, value) {
-    if (value === undefined || value === null || value === '') {
-        delete fields[key];
-    } else {
-        fields[key] = value;
-    }
-}
-
 /**
  * Normalize agency/admin submission bodies before INSERT into listing_verifications.
  * Drops values that would violate CHECK constraints instead of failing the whole request.
  */
 function sanitizeSubmissionFields(body) {
-    const fields = pickFields(body);
+    const fields = pickFields(body || {});
 
     if (!fields.intent && (body.type || body.transaction_type || body.listing_type)) {
         const lt = normalizeListingType(body.type || body.transaction_type || body.listing_type);
@@ -731,14 +893,15 @@ function sanitizeSubmissionFields(body) {
         fields.address_line = body.address_line || body.location || body.address || null;
     }
     if (!fields.city) {
-        fields.city = body.city || null;
+        const parsed = parseCityAndAddress(body.city, fields.address_line);
+        fields.city = parsed.city || inferCityFallback(fields.address_line);
     }
 
-    if (fields.property_type !== undefined || body.property_type !== undefined) {
+    if (fields.property_type !== undefined || body.property_type !== undefined || body.propertyType !== undefined) {
         setNormalizedField(
             fields,
             'property_type',
-            verificationPropertyType(fields.property_type ?? body.property_type),
+            verificationPropertyType(fields.property_type ?? body.property_type ?? body.propertyType),
         );
     }
 
@@ -794,64 +957,13 @@ function sanitizeSubmissionFields(body) {
     return fields;
 }
 
-function normalizePropertyType(pt) {
-    if (pt === undefined || pt === null || pt === '') return undefined;
-    return canonicalPropertyType(pt);
-}
-
-function normalizeTitleType(tt) {
-    if (!tt || typeof tt !== 'string') return undefined;
-    const allowed = new Set(['c_of_o', 'r_of_o', 'governors_consent', 'deed_of_assignment', 'customary', 'allocation_letter']);
-    const k = tt.trim().toLowerCase().replace(/[\s-]+/g, '_');
-    return allowed.has(k) ? k : undefined;
-}
-
-function normalizeConstructionStatus(cs) {
-    if (!cs || typeof cs !== 'string') return undefined;
-    const k = cs.trim().toLowerCase().replace(/\s+/g, '_');
-    if (CONSTRUCTION_UI_MAP[k]) return CONSTRUCTION_UI_MAP[k];
-    const allowed = new Set(['bare_land', 'excavation', 'foundation', 'walling', 'roofing', 'finishing', 'completed']);
-    return allowed.has(k) ? k : undefined;
-}
-
-function normalizeSellingEntityType(t) {
-    if (!t || typeof t !== 'string') return undefined;
-    const allowed = new Set(['developer', 'agent', 'owner_direct', 'cooperative', 'subsidiary']);
-    const k = t.trim().toLowerCase().replace(/\s+/g, '_');
-    return allowed.has(k) ? k : undefined;
-}
-
-function normalizeCondition(c) {
-    if (!c || typeof c !== 'string') return undefined;
-    const allowed = new Set(['new', 'renovated', 'existing']);
-    const k = c.trim().toLowerCase();
-    return allowed.has(k) ? k : undefined;
-}
-
-function normalizeCurrency(cur) {
-    if (!cur || typeof cur !== 'string') return 'NGN';
-    const k = cur.trim().toUpperCase();
-    return k === 'USD' ? 'USD' : 'NGN';
-}
-
-function normalizePaymentPlan(pp) {
-    if (!pp || typeof pp !== 'string') return undefined;
-    const allowed = new Set(['outright', 'installment', 'mortgage', 'off_plan_milestones']);
-    const k = pp.trim().toLowerCase().replace(/\s+/g, '_');
-    return allowed.has(k) ? k : undefined;
-}
-
-function normalizeSupply(field, val) {
-    if (!val || typeof val !== 'string') return undefined;
-    const maps = {
-        power_supply: new Set(['grid', 'grid_inverter', 'solar', 'generator_only', 'none']),
-        water_supply: new Set(['mains', 'borehole', 'none']),
-        sewage: new Set(['mains', 'septic', 'soakaway']),
-        road_access: new Set(['tarred', 'graded', 'untarred', 'seasonal']),
-    };
-    const k = val.trim().toLowerCase().replace(/\s+/g, '_');
-    const allow = maps[field];
-    return allow && allow.has(k) ? k : undefined;
+function inferCityFallback(addressLine) {
+    const raw = String(addressLine || '').trim();
+    if (!raw) return null;
+    const parts = raw.split(',').map((p) => p.trim()).filter(Boolean);
+    const last = parts[parts.length - 1];
+    if (last && last.length <= 40) return last;
+    return 'Unspecified';
 }
 
 /** Best-effort body for pickFields when backfilling a verification row from `properties`. */
@@ -866,7 +978,7 @@ function bootstrapVerificationFieldsFromProperty(p) {
         asking_price_ngn: parsePriceNg(p.price),
         currency: normalizeCurrency(p.currency),
         payment_plan: normalizePaymentPlan(p.payment_plan),
-        property_type: normalizePropertyType(p.property_type),
+        property_type: verificationPropertyType(p.property_type),
         bedrooms: parseIntMaybe(p.bedrooms),
         bathrooms: parseIntMaybe(p.bathrooms),
         toilets: parseIntMaybe(p.toilets),
@@ -1032,24 +1144,59 @@ async function runOpenBuildingsCheck(client, verificationId) {
         return { status: 'dataset_not_loaded', note: 'Run export_open_buildings.py + load_footprints.sh' };
     }
 
-    // 3. Spatial query — same logic as the GET endpoint but runs in-transaction.
+    // 3. Spatial query — prefer unique buildings (dedupe overlapping multi-source
+    // rows) so OB+OSM+MS of the same structure are not triple-counted into 171%.
     let rows;
     if (polygonGeojson) {
         ({ rows } = await client.query(
             `WITH search_geog AS (
                SELECT ST_GeogFromText('SRID=4326;' || ST_AsText(
                  ST_GeomFromGeoJSON($1::text))) AS geog
-             )
-             SELECT
-               COUNT(*)::int                                      AS buildings_inside_count,
-               COALESCE(SUM(bf.area_in_meters), 0)::numeric      AS total_footprint_area_m2,
-               ST_Area((SELECT geog FROM search_geog))::numeric  AS polygon_area_m2
-             FROM (
-               SELECT bf.id, bf.geom, bf.area_in_meters
+             ),
+             hits AS (
+               SELECT bf.id, bf.geom, bf.area_in_meters, bf.source_version, bf.confidence
                FROM building_footprints_abuja bf, search_geog
                WHERE ST_Intersects(bf.geom, search_geog.geog) AND bf.confidence >= 0.7
-               LIMIT 200
-             ) bf, search_geog`,
+               LIMIT 400
+             ),
+             deduped AS (
+               SELECT DISTINCT ON (
+                 ST_SnapToGrid(ST_Centroid(geom::geometry), 0.00008)
+               )
+                 id, geom, area_in_meters, source_version, confidence
+               FROM hits
+               ORDER BY
+                 ST_SnapToGrid(ST_Centroid(geom::geometry), 0.00008),
+                 CASE
+                   WHEN source_version ILIKE 'v3%' OR source_version ILIKE 'open%'
+                     OR source_version ILIKE 'google%' THEN 0
+                   WHEN source_version ILIKE 'osm%' THEN 1
+                   ELSE 2
+                 END,
+                 confidence DESC NULLS LAST,
+                 area_in_meters DESC NULLS LAST
+             )
+             SELECT
+               (SELECT COUNT(*)::int FROM deduped) AS buildings_inside_count,
+               (SELECT COALESCE(SUM(area_in_meters), 0)::numeric FROM deduped) AS total_footprint_area_m2,
+               ST_Area((SELECT geog FROM search_geog))::numeric AS polygon_area_m2,
+               COALESCE(
+                 (SELECT jsonb_object_agg(source_version, n)
+                  FROM (
+                    SELECT source_version, COUNT(*)::int AS n FROM hits
+                    GROUP BY source_version
+                  ) s),
+                 '{}'::jsonb
+               ) AS by_source_version,
+               COALESCE(
+                 (SELECT jsonb_object_agg(source_version, n)
+                  FROM (
+                    SELECT source_version, COUNT(*)::int AS n FROM deduped
+                    GROUP BY source_version
+                  ) s),
+                 '{}'::jsonb
+               ) AS by_source_version_deduped
+             FROM search_geog`,
             [polygonGeojson]
         ));
     } else {
@@ -1058,17 +1205,51 @@ async function runOpenBuildingsCheck(client, verificationId) {
                SELECT ST_Buffer(
                  ST_GeogFromText('SRID=4326;POINT(' || $1 || ' ' || $2 || ')'), 25
                ) AS geog
-             )
-             SELECT
-               COUNT(*)::int                                      AS buildings_inside_count,
-               COALESCE(SUM(bf.area_in_meters), 0)::numeric      AS total_footprint_area_m2,
-               ST_Area((SELECT geog FROM search_geog))::numeric  AS polygon_area_m2
-             FROM (
-               SELECT bf.id, bf.geom, bf.area_in_meters
+             ),
+             hits AS (
+               SELECT bf.id, bf.geom, bf.area_in_meters, bf.source_version, bf.confidence
                FROM building_footprints_abuja bf, search_geog
                WHERE ST_Intersects(bf.geom, search_geog.geog) AND bf.confidence >= 0.7
-               LIMIT 200
-             ) bf, search_geog`,
+               LIMIT 400
+             ),
+             deduped AS (
+               SELECT DISTINCT ON (
+                 ST_SnapToGrid(ST_Centroid(geom::geometry), 0.00008)
+               )
+                 id, geom, area_in_meters, source_version, confidence
+               FROM hits
+               ORDER BY
+                 ST_SnapToGrid(ST_Centroid(geom::geometry), 0.00008),
+                 CASE
+                   WHEN source_version ILIKE 'v3%' OR source_version ILIKE 'open%'
+                     OR source_version ILIKE 'google%' THEN 0
+                   WHEN source_version ILIKE 'osm%' THEN 1
+                   ELSE 2
+                 END,
+                 confidence DESC NULLS LAST,
+                 area_in_meters DESC NULLS LAST
+             )
+             SELECT
+               (SELECT COUNT(*)::int FROM deduped) AS buildings_inside_count,
+               (SELECT COALESCE(SUM(area_in_meters), 0)::numeric FROM deduped) AS total_footprint_area_m2,
+               ST_Area((SELECT geog FROM search_geog))::numeric AS polygon_area_m2,
+               COALESCE(
+                 (SELECT jsonb_object_agg(source_version, n)
+                  FROM (
+                    SELECT source_version, COUNT(*)::int AS n FROM hits
+                    GROUP BY source_version
+                  ) s),
+                 '{}'::jsonb
+               ) AS by_source_version,
+               COALESCE(
+                 (SELECT jsonb_object_agg(source_version, n)
+                  FROM (
+                    SELECT source_version, COUNT(*)::int AS n FROM deduped
+                    GROUP BY source_version
+                  ) s),
+                 '{}'::jsonb
+               ) AS by_source_version_deduped
+             FROM search_geog`,
             [v.longitude, v.latitude]
         ));
     }
@@ -1077,6 +1258,8 @@ async function runOpenBuildingsCheck(client, verificationId) {
     const buildingsInside = Number(r.buildings_inside_count) || 0;
     const footprintArea = Number(r.total_footprint_area_m2) || 0;
     const polygonArea = Number(r.polygon_area_m2) || null;
+    const bySourceVersion = r.by_source_version || {};
+    const bySourceVersionDeduped = r.by_source_version_deduped || {};
     const coverageRatio = polygonArea && polygonArea > 0 ? footprintArea / polygonArea : null;
     const propertyType = (v.property_type || '').toLowerCase();
     const isLand = ['land', 'plots'].includes(propertyType);
@@ -1090,7 +1273,7 @@ async function runOpenBuildingsCheck(client, verificationId) {
             code: 'footprint.no_buildings_detected',
             severity: 'block',
             message: `No building footprints detected in reference datasets for a "${propertyType}" listing. The plot may be mislocated or may not exist as described.`,
-            payload: { buildings_inside_count: buildingsInside, polygon_area_m2: polygonArea, source: 'reference_datasets' },
+            payload: { buildings_inside_count: buildingsInside, polygon_area_m2: polygonArea, source: 'reference_datasets', by_source_version: bySourceVersion },
         });
     } else if (isLand && buildingsInside > 0) {
         findingsToWrite.push({
@@ -1098,7 +1281,7 @@ async function runOpenBuildingsCheck(client, verificationId) {
             code: 'footprint.buildings_on_land_plot',
             severity: 'flag',
             message: `${buildingsInside} building(s) detected on a plot listed as vacant land. Verify whether structures are present.`,
-            payload: { buildings_inside_count: buildingsInside, source: 'reference_datasets' },
+            payload: { buildings_inside_count: buildingsInside, source: 'reference_datasets', by_source_version: bySourceVersion },
         });
     }
 
@@ -1282,7 +1465,7 @@ const VISION_OUTPUT_DISCIPLINE = `Rules for "anomalies" — follow exactly:
  *
  * The read-and-network half of the persisted, listing-attached version of the
  * admin "manual-satellite-analysis" sandbox. Pulls the listing's coordinates /
- * polygon / type from the DB, then runs the Gemini dual-image (satellite +
+ * polygon / type from the DB, then runs Amazon Nova Pro dual-image (satellite +
  * Street View) reconciliation against the Open Buildings footprints. Writes
  * nothing — the caller decides when to open a transaction and persist, so the
  * ~40 s of image fetches plus model inference never sit inside BEGIN…COMMIT.
@@ -1293,19 +1476,23 @@ const VISION_OUTPUT_DISCIPLINE = `Rules for "anomalies" — follow exactly:
 async function analyzeSatelliteVision(client, verificationId) {
     const https = require('https');
     const googleKey = process.env.GOOGLE_MAPS_KEY || process.env.GOOGLE_MAPS_API_KEY || process.env.GOOGLE_CLOUD_API_KEY || '';
-    const geminiKey = process.env.GEMINI_API_KEY || '';
-    if (!googleKey || !geminiKey) {
-        return { status: 'unavailable', note: 'GOOGLE_MAPS_KEY / GEMINI_API_KEY not configured' };
+    const { bedrockConfigured, converseJson } = require('./bedrock');
+    if (!googleKey) {
+        return { status: 'unavailable', note: 'GOOGLE_MAPS_KEY not configured' };
+    }
+    if (!bedrockConfigured()) {
+        return { status: 'unavailable', note: 'Propa AI Vision is not configured' };
     }
 
     // 1. Geometry + type from the verification/listing record.
     const { rows: vr } = await client.query(
         `SELECT lv.id,
+                lv.listing_id,
                 ST_AsGeoJSON(lv.plot_polygon::geometry)::text AS polygon_geojson,
                 ST_Y(lv.centroid::geometry) AS centroid_lat,
                 ST_X(lv.centroid::geometry) AS centroid_lng,
                 p.polygon_geojson AS raw_polygon_geojson,
-                p.latitude, p.longitude, p.property_type
+                p.latitude, p.longitude, p.property_type, p.pin_source
          FROM listing_verifications lv
          LEFT JOIN properties p ON p.property_id = lv.listing_id OR p.id::text = lv.listing_id::text
          WHERE lv.id = $1`,
@@ -1318,6 +1505,30 @@ async function analyzeSatelliteVision(client, verificationId) {
     const lng = v.longitude != null ? Number(v.longitude) : (v.centroid_lng != null ? Number(v.centroid_lng) : null);
     if (lat == null || lng == null || isNaN(lat) || isNaN(lng)) {
         return { status: 'no_geometry', note: 'No coordinates or centroid available' };
+    }
+
+    // Same pin-tier / landmark / Street View gates as L1 runChecks. Capture GPS
+    // stays rooftop provenance; a district geocode cannot describe a roof.
+    const listingAccuracy = require('./listingAccuracy');
+    const { mayClaim } = require('./landmark/pinPrecisionTier');
+    const { findPano, FACING_MAX_M, EVIDENCE_MAX_M } = require('./streetView');
+    const accuracy = await listingAccuracy.applyListingAccuracy(client, {
+        verificationId,
+        listingId: v.listing_id,
+    });
+    const havePin = listingAccuracy.shouldRunPinDependentImagery({
+        havePin: true,
+        pinSource: accuracy.pin_source || v.pin_source,
+        geocodePrecision: accuracy.geocode_precision || listingAccuracy.cataloguePinPrecision({ pin_source: v.pin_source }),
+    });
+    const canDescribeStructure = havePin && mayClaim(accuracy.tier, 'satellite_structure_description');
+    if (!canDescribeStructure) {
+        return {
+            status: 'skipped',
+            note: 'Pin is not tight enough to describe a specific structure from satellite or street imagery.',
+            accuracy,
+            street_view_available: false,
+        };
     }
 
     // Parse declared polygon for scoping.
@@ -1362,32 +1573,45 @@ async function analyzeSatelliteVision(client, verificationId) {
     const staticUrl =
         `https://maps.googleapis.com/maps/api/staticmap?center=${lat},${lng}&zoom=18&size=640x640&maptype=satellite&key=${googleKey}` +
         `${footprintPaths.length ? '&' + footprintPaths.join('&') : ''}${declaredPath}`;
-    const streetViewUrl = `https://maps.googleapis.com/maps/api/streetview?size=640x400&location=${lat},${lng}&fov=90&pitch=10&key=${googleKey}`;
-    const streetViewMetaUrl = `https://maps.googleapis.com/maps/api/streetview/metadata?location=${lat},${lng}&key=${googleKey}`;
 
     const getBuf = (url) => new Promise((resolve) => {
-        https.get(url, (r) => { 
+        const req = https.get(url, (r) => { 
             if (r.statusCode !== 200) { r.resume(); return resolve(null); }
             const c = []; r.on('data', d => c.push(d)); r.on('end', () => resolve(Buffer.concat(c))); r.on('error', () => resolve(null)); 
-        }).on('error', () => resolve(null));
-    });
-    const getJson = (url) => new Promise((resolve) => {
-        https.get(url, (r) => { const c = []; r.on('data', d => c.push(d)); r.on('end', () => { try { resolve(JSON.parse(Buffer.concat(c).toString('utf8'))); } catch { resolve(null); } }); r.on('error', () => resolve(null)); }).on('error', () => resolve(null));
+        });
+        req.on('error', () => resolve(null));
+        req.setTimeout(12000, () => { try { req.destroy(); } catch { /* ignore */ } resolve(null); });
     });
 
-    const [satBuf, svBuf, svMeta] = await Promise.all([getBuf(staticUrl), getBuf(streetViewUrl), getJson(streetViewMetaUrl)]);
-    if (!satBuf) return { status: 'error', note: 'satellite image fetch failed' };
-    const svAvailable = svMeta?.status === 'OK';
+    const satBuf = await getBuf(staticUrl);
+    if (!satBuf) return { status: 'error', note: 'satellite image fetch failed', accuracy };
+
+    // Street View metadata is free. Static frames are only fetched when the
+    // nearest pano is close enough to be evidence AND the pin tier may claim
+    // "facing the property".
+    let svBuf = null;
+    let svAvailable = false;
+    let svDistanceM = null;
+    const canFaceStreet = mayClaim(accuracy.tier, 'street_view_facing');
+    const pano = await findPano(lat, lng);
+    if (pano && pano.found) {
+        const { distanceM } = require('./streetView');
+        const { shouldBuyStreetImagery } = require('./perOrderGeoPath');
+        svDistanceM = distanceM(pano.lat, pano.lng, lat, lng);
+        const buy = shouldBuyStreetImagery({ found: true, distance_m: svDistanceM }, { evidenceMaxM: EVIDENCE_MAX_M });
+        svAvailable = Boolean(buy.buy && canFaceStreet && svDistanceM <= FACING_MAX_M);
+        if (buy.buy && canFaceStreet) {
+            const streetViewUrl = `https://maps.googleapis.com/maps/api/streetview?size=640x400&location=${lat},${lng}&fov=90&pitch=10&key=${googleKey}`;
+            svBuf = await getBuf(streetViewUrl);
+            svAvailable = Boolean(svBuf);
+        }
+    }
 
     const propType = (v.property_type || 'property');
     const ptl = propType.toLowerCase();
     const isLand = ['land', 'plots', 'plot'].includes(ptl);
 
-    // 4. Gemini reconciliation.
-    const { GoogleGenerativeAI } = require('@google/generative-ai');
-    const genAI = new GoogleGenerativeAI(geminiKey);
-    const model = genAI.getGenerativeModel({ model: process.env.GEMINI_VISION_MODEL || 'gemini-3.5-flash' });
-
+    // 4. Amazon Nova Pro reconciliation (Bedrock Converse image bytes).
     const scopeLine = declaredPolygon
         ? 'The BRIGHT BLUE OUTLINE is the DECLARED BOUNDARY for this listing. Analyse ONLY what is inside it.'
         : 'No declared boundary provided — analyse only within ~40m of the image centre.';
@@ -1419,17 +1643,24 @@ Return ONLY valid JSON:
 
 ${VISION_OUTPUT_DISCIPLINE}`;
 
-    const parts = [{ inlineData: { data: satBuf.toString('base64'), mimeType: 'image/png' } }];
-    if (svAvailable && svBuf) parts.push({ inlineData: { data: svBuf.toString('base64'), mimeType: 'image/jpeg' } });
-    parts.push({ text: prompt });
+    const images = [{ bytes: satBuf, mimeType: 'image/png' }];
+    if (svAvailable && svBuf) images.push({ bytes: svBuf, mimeType: 'image/jpeg' });
 
     let analysis;
     try {
-        const result = await model.generateContent(parts);
-        const raw = result.response.text().trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
-        analysis = JSON.parse(raw);
+        analysis = await converseJson({
+            prompt,
+            images,
+            tier: 'vision',
+            temperature: 0.1,
+            maxTokens: 2048,
+        });
     } catch (e) {
-        return { status: 'error', note: `Gemini failed: ${e.message}` };
+        const msg = String(e.message || e);
+        const safe = /429|prepayment|AI Studio|credits/i.test(msg)
+            ? 'AI Vision is temporarily unavailable. Try again shortly.'
+            : `AI Vision failed: ${msg}`.slice(0, 280);
+        return { status: 'error', note: safe };
     }
 
     // Model output is untrusted input. Strip watermark readings and prompt
@@ -1444,22 +1675,29 @@ ${VISION_OUTPUT_DISCIPLINE}`;
         property_type: propType,
         is_land: isLand,
         street_view_available: svAvailable,
+        street_view_distance_m: svDistanceM,
+        accuracy,
         anomalies_dropped: anomalyHygiene.dropped.length,
     };
 }
 
 /**
  * Persist the outcome of analyzeSatelliteVision. Pure writes, no network — safe
- * to run inside a short transaction after the ~40 s Gemini round trip finished.
+ * to run inside a short transaction after the ~40 s Nova round trip finished.
  */
 async function persistSatelliteVisionResult(client, verificationId, result) {
     if (!result || result.status !== 'complete' || !result.analysis) return result;
     const analysis = result.analysis;
     const propType = result.property_type || 'property';
     const isLand = !!result.is_land;
+    const { mayClaim } = require('./landmark/pinPrecisionTier');
+    const allowStructure = mayClaim(result.accuracy && result.accuracy.tier, 'satellite_structure_description');
 
-    // 5. Derive findings.
+    // 5. Derive findings. Structure claims are gated on the same pin tier as L1.
     const toWrite = [];
+    if (!allowStructure) {
+        return { ...result, findings_written: 0, note: 'structure findings gated by pin tier' };
+    }
     if (analysis.property_type_match === 'mismatch') {
         toWrite.push({ code: 'satellite.type_mismatch', severity: 'block',
             message: `Imagery does not match declared type "${propType}". ${analysis.ai_summary || ''}`.trim() });
@@ -1563,6 +1801,450 @@ async function runSatelliteVisionCheck(client, verificationId) {
     return persistSatelliteVisionResult(client, verificationId, analysed);
 }
 
+// ── Sentinel-2 temporal (Earth Engine) ───────────────────────────────────────
+const SENTINEL_CACHE_MS = 30 * 24 * 60 * 60 * 1000;
+const SENTINEL_SCRIPT = path.join(__dirname, '../../scripts/geo/sentinel_built_delta.py');
+const SENTINEL_CHIP_PREFIX = 'geo/sentinel/';
+
+function needsSentinelTemporal({ propertyType, constructionStatus, listingType, satelliteAnalysis }) {
+    const pt = String(propertyType || '').toLowerCase();
+    const cs = String(constructionStatus || '').toLowerCase().replace(/[\s-]+/g, '_');
+    const lt = String(listingType || '').toLowerCase();
+    if (['land', 'plots', 'plot'].includes(pt)) return true;
+    if (['off_plan', 'under_construction', 'vacant', 'foundation_only', 'shell'].includes(cs)) return true;
+    if (/\boff[_\s-]?plan\b/.test(lt) || /\bland\b/.test(lt)) return true;
+    const stage = satelliteAnalysis && satelliteAnalysis.construction_stage;
+    if (stage === 'vacant_land' || stage === 'foundation_only') return true;
+    return false;
+}
+
+function plainEnglishSentinel(meta, isLand) {
+    if (!meta || !meta.coverage) {
+        return 'Satellite change check could not run (clouds or missing scenes).';
+    }
+    const delta = meta.built_delta_mean;
+    const present = meta.structure_present;
+    const changed = meta.change_detected;
+    const deltaTxt = typeof delta === 'number' ? delta.toFixed(3) : 'n/a';
+    if (present === true && changed) {
+        return `Sentinel shows a structure here, and the site looks more built since 2023 (delta ${deltaTxt}).`;
+    }
+    if (present === true) {
+        return `Sentinel shows built signal at this pin (recent NDBI). Delta since 2023: ${deltaTxt}.`;
+    }
+    if (present === false && isLand) {
+        return `Sentinel looks like vacant / low-built land — consistent with a land listing (delta ${deltaTxt}).`;
+    }
+    if (present === false) {
+        return `Sentinel shows little built signal at this pin — check for a ghost plot (delta ${deltaTxt}).`;
+    }
+    return `Sentinel temporal check ran (delta ${deltaTxt}) but structure signal is unclear.`;
+}
+
+function hasDurableSentinelChips(analysis) {
+    const chips = analysis && analysis.chip_urls;
+    return !!(chips && chips.t0 && chips.t1);
+}
+
+function safeSentinelListingKey(listingId) {
+    return String(listingId || 'unknown')
+        .replace(/[^a-zA-Z0-9._-]/g, '_')
+        .slice(0, 80) || 'unknown';
+}
+
+/**
+ * Download ephemeral Earth Engine thumbnails and persist to the listings bucket.
+ * New chips are WebP under geo/sentinel/{listing_id}/{uuid}.webp (immutable CDN).
+ */
+async function persistSentinelChips(listingId, thumbUrls) {
+    const empty = { chip_urls: {}, chip_gs_uris: {}, chip_uploaded_at: null };
+    if (!thumbUrls || (!thumbUrls.t0 && !thumbUrls.t1)) return empty;
+
+    const { listingsBucket } = require('./media/objectStore');
+    const { uploadToCDN } = require('./media/uploadToCDN');
+    const key = safeSentinelListingKey(listingId);
+    const out = {
+        chip_urls: {},
+        chip_gs_uris: {},
+        chip_uploaded_at: null,
+    };
+
+    for (const name of ['t0', 't1']) {
+        const src = thumbUrls[name];
+        if (!src || typeof src !== 'string') continue;
+        try {
+            const res = await fetch(src, { redirect: 'follow' });
+            if (!res.ok) {
+                console.warn(`[sentinel] chip fetch ${name} HTTP ${res.status}`);
+                continue;
+            }
+            const buf = Buffer.from(await res.arrayBuffer());
+            if (buf.length < 200) {
+                console.warn(`[sentinel] chip ${name} too small (${buf.length}b)`);
+                continue;
+            }
+            const url = await uploadToCDN(buf, 'image/jpeg', `${SENTINEL_CHIP_PREFIX}${key}/`);
+            let objectPath = '';
+            try {
+                objectPath = decodeURIComponent(new URL(url).pathname.replace(/^\/+/, ''));
+            } catch {
+                objectPath = String(url).split('/').slice(3).join('/');
+            }
+            out.chip_gs_uris[name] = `s3://${listingsBucket()}/${objectPath}`;
+            out.chip_urls[name] = url;
+        } catch (e) {
+            console.warn(`[sentinel] chip upload ${name} failed:`, e && e.message);
+        }
+    }
+
+    if (out.chip_urls.t0 || out.chip_urls.t1) {
+        out.chip_uploaded_at = new Date().toISOString();
+    }
+    return out;
+}
+
+async function attachSentinelChips(raw, listingId) {
+    if (!raw || typeof raw !== 'object') return raw;
+    try {
+        const chips = await persistSentinelChips(listingId, raw.thumb_urls);
+        const next = { ...raw, ...chips };
+        // Drop ephemeral EE URLs from the durable JSON (they expire).
+        if (next.thumb_urls) delete next.thumb_urls;
+        return next;
+    } catch (e) {
+        console.warn('[sentinel] chip persist skipped:', e && e.message);
+        return raw;
+    }
+}
+
+function humanizeGeoCheckNote(note) {
+    const s = String(note || '');
+    if (/invalid_grant|account not found/i.test(s)) {
+        return 'Satellite analysis credentials are invalid. Recheck saved Maps and footprint results only.';
+    }
+    if (/429|RESOURCE_EXHAUSTED|prepayment|credits|AI Studio/i.test(s)) {
+        return 'AI Vision is temporarily unavailable. Recheck saved satellite and footprint results.';
+    }
+    if (/GOOGLE_MAPS|satellite image fetch failed|Static Maps/i.test(s)) {
+        return 'Google Maps imagery failed. Recheck saved other checks — try again.';
+    }
+    if (/timed out|timeout/i.test(s)) {
+        return s.slice(0, 280);
+    }
+    if (/no_python|EARTHENGINE|credentials not mounted/i.test(s)) {
+        return 'Satellite analysis is not available on this server. Recheck saved Maps and footprint results only.';
+    }
+    return s.slice(0, 280);
+}
+
+function spawnSentinelPython(lat, lng, listingId, timeoutMs) {
+    return new Promise((resolve) => {
+        const pyCandidates = [
+            process.env.EE_PYTHON,
+            'python3',
+            path.join(__dirname, '../../scripts/geo/.venv/bin/python'),
+        ].filter(Boolean);
+
+        const env = {
+            ...process.env,
+            EARTHENGINE_PROJECT:
+                process.env.EARTHENGINE_PROJECT ||
+                process.env.GOOGLE_CLOUD_PROJECT ||
+                'studio-6084005125-75144',
+            // Prefer file mount; also allow inline JSON secret if present.
+            PYTHONUNBUFFERED: '1',
+        };
+
+        const tryOne = (i) => {
+            if (i >= pyCandidates.length) {
+                resolve({
+                    ok: false,
+                    error: 'no_python',
+                    status: 'unavailable',
+                    tried: pyCandidates,
+                });
+                return;
+            }
+            const bin = pyCandidates[i];
+            const args = [
+                SENTINEL_SCRIPT,
+                '--lat', String(lat),
+                '--lng', String(lng),
+            ];
+            if (listingId) args.push('--listing-id', String(listingId));
+
+            let stdout = '';
+            let stderr = '';
+            let proc;
+            try {
+                proc = spawn(bin, args, { env });
+            } catch (e) {
+                tryOne(i + 1);
+                return;
+            }
+
+            const killAfter = Number(timeoutMs) > 0 ? Number(timeoutMs) : 110000;
+            const timer = setTimeout(() => {
+                try { proc.kill('SIGKILL'); } catch { /* ignore */ }
+            }, killAfter);
+
+            proc.stdout.on('data', (d) => { stdout += d.toString(); });
+            proc.stderr.on('data', (d) => { stderr += d.toString(); });
+            proc.on('error', (err) => {
+                clearTimeout(timer);
+                if (err && (err.code === 'ENOENT' || /ENOENT/i.test(String(err)))) {
+                    tryOne(i + 1);
+                    return;
+                }
+                resolve({
+                    ok: false,
+                    status: 'error',
+                    error: `spawn_error:${err && err.message}`,
+                    bin,
+                });
+            });
+            proc.on('close', (code, signal) => {
+                clearTimeout(timer);
+                const line = stdout.trim().split('\n').filter(Boolean).pop() || '';
+                try {
+                    const parsed = JSON.parse(line);
+                    resolve(parsed);
+                } catch {
+                    if (code === 127 || /No such file|ENOENT/i.test(stderr)) {
+                        tryOne(i + 1);
+                        return;
+                    }
+                    resolve({
+                        ok: false,
+                        status: 'error',
+                        error: (stderr || stdout || `exit_${code}_signal_${signal}`).slice(0, 600),
+                        bin,
+                        code,
+                        signal,
+                    });
+                }
+            });
+        };
+        tryOne(0);
+    });
+}
+
+/**
+ * Run Sentinel bare-vs-built when needed; persist JSON cache + geo.temporal_* findings.
+ * Idempotent 30-day cache unless force=true.
+ */
+async function runSentinelTemporalCheck(client, verificationId, { force = false, timeoutMs } = {}) {
+    const { rows } = await client.query(
+        `SELECT lv.id, lv.listing_id, lv.property_type, lv.construction_status,
+                lv.satellite_vision_result, lv.sentinel_temporal_result, lv.sentinel_temporal_at,
+                p.latitude, p.longitude, p.property_type AS p_property_type,
+                p.listing_type, p.construction_status AS p_construction_status
+         FROM listing_verifications lv
+         LEFT JOIN properties p ON p.property_id = lv.listing_id OR p.id::text = lv.listing_id::text
+         WHERE lv.id = $1`,
+        [verificationId]
+    );
+    const row = rows[0];
+    if (!row) return { status: 'missing_verification' };
+
+    const lat = row.latitude != null ? Number(row.latitude) : null;
+    const lng = row.longitude != null ? Number(row.longitude) : null;
+    if (lat == null || lng == null || !Number.isFinite(lat) || !Number.isFinite(lng)) {
+        return { status: 'no_geometry', note: 'No coordinates for Sentinel check' };
+    }
+
+    const propertyType = row.property_type || row.p_property_type;
+    const constructionStatus = row.construction_status || row.p_construction_status;
+    const listingType = row.listing_type;
+    const sat = row.satellite_vision_result;
+    const needed = needsSentinelTemporal({
+        propertyType,
+        constructionStatus,
+        listingType,
+        satelliteAnalysis: sat,
+    });
+
+    const cached = row.sentinel_temporal_result;
+    const cachedAt = row.sentinel_temporal_at ? new Date(row.sentinel_temporal_at).getTime() : 0;
+    // Treat missing durable GCS chips as stale so first deploy backfills thumbs.
+    const fresh = !force
+        && cached
+        && cachedAt
+        && (Date.now() - cachedAt) < SENTINEL_CACHE_MS
+        && hasDurableSentinelChips(cached);
+
+    // Cost-control gate before any EE init/spawn. Cached results still surface.
+    let eeEnabled = true;
+    try {
+        const { isEarthEngineEnabled } = require('./platformSettings');
+        eeEnabled = await isEarthEngineEnabled();
+    } catch (e) {
+        console.warn('[sentinel] earth_engine flag check failed (continuing ON):', e && e.message);
+        eeEnabled = true;
+    }
+    if (!eeEnabled) {
+        const pauseNote = 'Satellite analysis paused (cost control)';
+        if (cached) {
+            return {
+                status: 'complete',
+                cached: true,
+                paused: true,
+                note: pauseNote,
+                analysis: cached,
+                checked_at: row.sentinel_temporal_at,
+                findings: Array.isArray(cached.findings) ? cached.findings : [],
+            };
+        }
+        if (!force && !needed) {
+            return { status: 'skipped', paused: true, note: pauseNote };
+        }
+        return {
+            status: 'paused',
+            paused: true,
+            note: pauseNote,
+        };
+    }
+
+    // Auto-run only for land/off-plan/vacant-looking. Recheck (force) always refreshes
+    // when coordinates exist so ops can compare residential vs land deltas.
+    if (!force && !needed && !cached) {
+        return { status: 'skipped', note: 'Sentinel temporal not required for this listing type' };
+    }
+    if (!force && !needed && cached) {
+        return {
+            status: 'complete',
+            cached: true,
+            skipped_refresh: true,
+            analysis: cached,
+            checked_at: row.sentinel_temporal_at,
+            findings: [],
+        };
+    }
+    if (fresh) {
+        return {
+            status: 'complete',
+            cached: true,
+            analysis: cached,
+            checked_at: row.sentinel_temporal_at,
+            findings: Array.isArray(cached.findings) ? cached.findings : [],
+        };
+    }
+
+    const defaultKey = path.join(os.homedir(), '.config/earthengine/propabridge-ee.json');
+    const hasCreds = !!(
+        process.env.EARTHENGINE_SA_KEY_JSON ||
+        (process.env.GOOGLE_APPLICATION_CREDENTIALS &&
+            fs.existsSync(process.env.GOOGLE_APPLICATION_CREDENTIALS)) ||
+        fs.existsSync(defaultKey)
+    );
+    if (!hasCreds) {
+        return {
+            status: 'unavailable',
+            note: 'Satellite analysis credentials not mounted',
+        };
+    }
+
+    const rawSpawn = await spawnSentinelPython(lat, lng, row.listing_id, timeoutMs);
+    const raw = await attachSentinelChips(rawSpawn, row.listing_id);
+    if (!raw || raw.ok === false) {
+        const analysis = {
+            ...raw,
+            source: 'sentinel-2-ndbi-delta',
+            plain_english: plainEnglishSentinel(raw, ['land', 'plots', 'plot'].includes(String(propertyType || '').toLowerCase())),
+        };
+        try {
+            await withSavepoint(client, 'sp_sentinel_cache_fail', () =>
+                client.query(
+                    `UPDATE listing_verifications
+                     SET sentinel_temporal_result = $1::jsonb,
+                         sentinel_temporal_at = NOW(),
+                         updated_at = NOW()
+                     WHERE id = $2`,
+                    [JSON.stringify(analysis), verificationId]
+                )
+            );
+        } catch (e) {
+            console.warn('[sentinel] cache write skipped:', e.message);
+        }
+        return {
+            status: raw?.error === 'insufficient_cloud_free_scenes' ? 'no_coverage' : 'error',
+            note: humanizeGeoCheckNote(raw?.error || 'sentinel_failed'),
+            analysis,
+        };
+    }
+
+    const isLand = ['land', 'plots', 'plot'].includes(String(propertyType || '').toLowerCase());
+    const plain = plainEnglishSentinel(raw, isLand);
+    const findings = [];
+
+    if (raw.coverage === false) {
+        findings.push({
+            code: 'geo.temporal_structure',
+            severity: 'info',
+            state: 'inconclusive',
+            message: plain,
+        });
+    } else if (raw.structure_present === false && !isLand) {
+        findings.push({
+            code: 'geo.temporal_no_structure',
+            severity: 'block',
+            state: 'fail',
+            message: plain,
+        });
+    } else {
+        findings.push({
+            code: 'geo.temporal_structure',
+            severity: 'info',
+            state: 'pass',
+            message: plain,
+        });
+    }
+
+    const analysis = {
+        ...raw,
+        plain_english: plain,
+        findings,
+        property_type: propertyType,
+    };
+
+    await syncOpenFindings(
+        client,
+        verificationId,
+        findings.map((f) => ({
+            section: 10,
+            code: f.code,
+            severity: f.severity,
+            message: f.message,
+            payload: analysis,
+        })),
+        (code) => code === 'geo.temporal_structure' || code === 'geo.temporal_no_structure'
+    );
+
+    try {
+        await withSavepoint(client, 'sp_sentinel_cache', () =>
+            client.query(
+                `UPDATE listing_verifications
+                 SET sentinel_temporal_result = $1::jsonb,
+                     sentinel_temporal_at = NOW(),
+                     imagery_source = COALESCE(imagery_source, 'sentinel_2'),
+                     updated_at = NOW()
+                 WHERE id = $2`,
+                [JSON.stringify(analysis), verificationId]
+            )
+        );
+    } catch (e) {
+        console.warn('[sentinel] cache write skipped:', e.message);
+    }
+
+    return {
+        status: 'complete',
+        cached: false,
+        analysis,
+        findings,
+        checked_at: new Date().toISOString(),
+    };
+}
+
 /**
  * computeTrustScore(client, verificationId)
  *
@@ -1615,6 +2297,8 @@ const RISK_CLUSTERS = {
     ],
     location: [
         'geo.centroid_drift',
+        'geo.city_pin_mismatch',
+        'geo.area_pin_mismatch',
         'media.gps_mismatch',
         'pin.near_duplicate',
     ],
@@ -1622,6 +2306,7 @@ const RISK_CLUSTERS = {
         'media.duplicate_hash',
         'media.synthetic_suspect',
         'capture.anti_spoof_fail',
+        'capture.content_junk',
     ],
     title_documents: [
         'missing_title_file_no',
@@ -1749,10 +2434,65 @@ function scoreFindingClusters(findings) {
     return { score, penalties, suppressed, clusters };
 }
 
+/**
+ * Simple outcome-rate adjustment (Track C). Not a trained model — documented
+ * weight table driven by observed labels for this listing. Caps keep outcomes
+ * from inventing coverage that never ran.
+ */
+async function outcomeScoreAdjustment(client, listingId) {
+    if (!listingId) {
+        return { delta: 0, labels: {}, note: 'no_listing' };
+    }
+    try {
+        const { rows } = await client.query(
+            `SELECT label, COUNT(*)::int AS n
+               FROM verification_outcomes
+              WHERE listing_id = $1
+              GROUP BY label`,
+            [String(listingId)],
+        );
+        const labels = {};
+        for (const r of rows) labels[r.label] = r.n;
+
+        // Weight table (honest, small, evidence-based). Negative outcomes dominate.
+        const WEIGHTS = {
+            property_did_not_exist: -18,
+            wrong_location: -14,
+            seller_not_authorised: -12,
+            complaint_raised: -10,
+            price_misrepresented: -8,
+            inspection_no_show: -4,
+            listing_withdrawn_unexplained: -6,
+            inspection_attended: 3,
+            property_matched_listing: 6,
+            deal_closed: 4,
+        };
+        let delta = 0;
+        const applied = [];
+        for (const [label, weight] of Object.entries(WEIGHTS)) {
+            const n = labels[label] || 0;
+            if (!n) continue;
+            // One application per label type (not × count) to avoid spam labels.
+            delta += weight;
+            applied.push({ label, weight, observations: n });
+        }
+        // Bound outcome influence so it cannot invent a high band alone.
+        delta = Math.max(-25, Math.min(12, delta));
+        return {
+            delta,
+            labels,
+            applied,
+            note: 'outcome_weights_v1_listing_level',
+        };
+    } catch (e) {
+        return { delta: 0, labels: {}, note: `outcomes_unavailable:${e.message}` };
+    }
+}
+
 async function computeTrustScore(client, verificationId) {
     const { rows: vr } = await client.query(
-        `SELECT id, detected_built_footprint_sqm, imagery_source, model_confidence,
-                title_file_no, title_type, asking_price_ngn
+        `SELECT id, listing_id, detected_built_footprint_sqm, imagery_source, model_confidence,
+                title_file_no, title_type, asking_price_ngn, anomaly_checks_at
          FROM listing_verifications WHERE id = $1`,
         [verificationId]
     );
@@ -1768,29 +2508,72 @@ async function computeTrustScore(client, verificationId) {
     let { score, penalties, suppressed, clusters } = scoreFindingClusters(findings);
 
     // 2. Coverage — which automated check families actually ran.
+    const anomalyRan = !!(v.anomaly_checks_at)
+        || findings.some((f) => {
+            const c = String(f.code || '');
+            return c && !c.startsWith('satellite.') && !c.startsWith('footprint.');
+        });
     const coverage = {
-        anomaly: !!(v.title_file_no || v.asking_price_ngn),     // anomaly checks had data to chew on
+        anomaly: anomalyRan,
         geospatial: v.detected_built_footprint_sqm != null || !!v.imagery_source,
         satellite: v.model_confidence != null && Number(v.model_confidence) > 0,
     };
 
-    // 3. Provisional cap — never vouch beyond what we measured.
+    const openCodes = new Set(
+        findings.filter((f) => f.state === 'open').map((f) => String(f.code || '')),
+    );
+    const captureQaFailed = openCodes.has('capture.content_junk')
+        || openCodes.has('capture.anti_spoof_fail');
+    const cityPinMismatch = openCodes.has('geo.city_pin_mismatch');
+    const areaPinMismatch = openCodes.has('geo.area_pin_mismatch');
+
+    // 3. Outcome-label adjustment (Track C) — after findings, before coverage caps.
+    const outcomeAdj = await outcomeScoreAdjustment(client, v.listing_id);
+    if (outcomeAdj.delta) {
+        score += outcomeAdj.delta;
+        penalties.push({
+            code: 'outcome.calibration',
+            severity: outcomeAdj.delta < 0 ? 'flag' : 'info',
+            state: 'open',
+            points: outcomeAdj.delta,
+            cluster: 'outcomes',
+        });
+    }
+
+    // 4. Honesty caps — never vouch "Looks solid / 100" on incomplete or failed gates.
+    // Area mismatch is soft: cap below "Looks solid", never force low/reject alone.
     const noSpatialCoverage = !coverage.geospatial && !coverage.satellite;
     let capped = false;
     let cap_reason = null;
-    if (noSpatialCoverage) {
+    if (captureQaFailed) {
+        if (score > 25) { score = 25; capped = true; cap_reason = 'capture_content_qa_failed'; }
+    } else if (cityPinMismatch) {
+        if (score > 40) { score = 40; capped = true; cap_reason = 'city_pin_mismatch'; }
+    } else if (areaPinMismatch) {
+        if (score > 72) { score = 72; capped = true; cap_reason = 'area_pin_mismatch'; }
+    } else if (!coverage.anomaly) {
+        // Anomaly family (title / pin / capture QA / city) never ran — provisional.
+        if (score > 55) { score = 55; capped = true; cap_reason = 'anomaly_checks_not_run'; }
+    } else if (noSpatialCoverage) {
         cap_reason = 'no_geospatial_or_satellite_check';
         if (score > 75) { score = 75; capped = true; }
     } else if (!coverage.geospatial || !coverage.satellite) {
         if (score > 88) { score = 88; capped = true; cap_reason = 'partial_automated_coverage'; }
     }
 
+    // Hard outcomes that prove ghost / fraud force a low band even with coverage.
+    if ((outcomeAdj.labels || {}).property_did_not_exist > 0) {
+        if (score > 40) { score = 40; capped = true; cap_reason = 'outcome_property_did_not_exist'; }
+    }
+
     score = Math.max(0, Math.min(100, Math.round(score)));
 
-    // Band follows coverage, not whether the numeric cap happened to bite. A
-    // listing scoring 65 with no spatial check is not 'medium' — nothing was measured.
+    // Band follows coverage + honesty gates, not raw arithmetic alone.
+    // Area mismatch → medium at best (withhold Looks solid / verified badge).
     let band;
-    if (noSpatialCoverage) band = 'provisional';
+    if (captureQaFailed || cityPinMismatch) band = 'low';
+    else if (!coverage.anomaly || noSpatialCoverage) band = 'provisional';
+    else if (areaPinMismatch) band = score >= 55 ? 'medium' : 'low';
     else if (score >= 80) band = 'high';
     else if (score >= 55) band = 'medium';
     else band = 'low';
@@ -1805,6 +2588,13 @@ async function computeTrustScore(client, verificationId) {
         coverage,
         capped,
         cap_reason,
+        outcome_adjustment: outcomeAdj,
+        honesty_gates: {
+            capture_qa_failed: captureQaFailed,
+            city_pin_mismatch: cityPinMismatch,
+            area_pin_mismatch: areaPinMismatch,
+            anomaly_ran: coverage.anomaly,
+        },
         finding_counts: {
             open_block: findings.filter((f) => f.state === 'open' && f.severity === 'block').length,
             open_flag: findings.filter((f) => f.state === 'open' && f.severity === 'flag').length,
@@ -1825,6 +2615,53 @@ async function computeTrustScore(client, verificationId) {
     return { trust_score: score, trust_score_band: band, breakdown };
 }
 
+/**
+ * Sentinel at an arbitrary pin (verification orders have no listing_verifications row).
+ * Short timeout so the customer report can return; "not run" is an honest status.
+ */
+async function runSentinelAtCoords(lat, lng, listingKey, { timeoutMs = 18000 } = {}) {
+    if (lat == null || lng == null || !Number.isFinite(Number(lat)) || !Number.isFinite(Number(lng))) {
+        return { status: 'not_run', note: 'no coordinates' };
+    }
+    let eeEnabled = true;
+    try {
+        const { isEarthEngineEnabled } = require('./platformSettings');
+        eeEnabled = await isEarthEngineEnabled();
+    } catch (e) {
+        console.warn('[sentinel] earth_engine flag check failed (continuing ON):', e && e.message);
+        eeEnabled = true;
+    }
+    if (!eeEnabled) return { status: 'not_run', note: 'paused' };
+
+    const defaultKey = path.join(os.homedir(), '.config/earthengine/propabridge-ee.json');
+    const hasCreds = !!(
+        process.env.EARTHENGINE_SA_KEY_JSON ||
+        (process.env.GOOGLE_APPLICATION_CREDENTIALS &&
+            fs.existsSync(process.env.GOOGLE_APPLICATION_CREDENTIALS)) ||
+        fs.existsSync(defaultKey)
+    );
+    if (!hasCreds) {
+        return { status: 'not_run', note: 'credentials not mounted' };
+    }
+
+    const rawSpawn = await spawnSentinelPython(lat, lng, listingKey, timeoutMs);
+    const raw = await attachSentinelChips(rawSpawn, listingKey);
+    if (!raw || raw.ok === false) {
+        const err = raw && raw.error;
+        if (err === 'insufficient_cloud_free_scenes') {
+            return { status: 'no_coverage', note: err, analysis: raw };
+        }
+        return { status: 'not_run', note: err || 'sentinel_failed', analysis: raw };
+    }
+    return {
+        status: 'complete',
+        analysis: {
+            ...raw,
+            plain_english: plainEnglishSentinel(raw, false),
+        },
+    };
+}
+
 module.exports = {
     createSubmission,
     runAnomalyChecks,
@@ -1833,15 +2670,29 @@ module.exports = {
     runSatelliteVisionCheck,
     analyzeSatelliteVision,
     persistSatelliteVisionResult,
+    runListingAccuracy: require('./listingAccuracy').runListingAccuracy,
+    queueListingAccuracy: require('./listingAccuracy').queueListingAccuracy,
+    runSentinelTemporalCheck,
+    runSentinelAtCoords,
+    needsSentinelTemporal,
+    persistSentinelChips,
     sanitizeVisionAnomalies,
+    humanizeGeoCheckNote,
     VISION_OUTPUT_DISCIPLINE,
     ensureVerificationRow,
     computeTrustScore,
     scoreFindingClusters,
+    syncOpenFindings,
+    mapFootprintSourceVersion,
     RISK_CLUSTERS,
     CLUSTER_BY_CODE,
     UNSCORED_CLUSTERS,
     checkPriceReasonableness,
     checkNearDuplicatePin,
+    checkLocationConsistency,
     isPriceFindingCode,
+    sanitizeSubmissionFields,
+    sanitizeVerificationPatch,
+    checkConstraintClientError,
+    normalizeConstructionStatus,
 };

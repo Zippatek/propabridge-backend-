@@ -1,4 +1,13 @@
 **/node_modules
 **/.git
 **/.env
+**/.env.*
 **/npm-debug.log
+# Local geo dumps / venvs blow past Docker disk limits. Keep SQL migrations.
+data/
+**/*.osm.pbf
+**/*.dump
+**/.venv
+**/__pycache__
+**/serviceAccountKey.json
+**/.DS_Store

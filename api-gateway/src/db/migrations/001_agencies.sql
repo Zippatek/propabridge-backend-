@@ -1,5 +1,5 @@
 -- ─────────────────────────────────────────────────────────────────────────────
--- Migration 001 — Agency affiliate portal
+-- Migration 001 — Agency partner portal
 -- ─────────────────────────────────────────────────────────────────────────────
 -- Idempotent. Tolerates missing parent tables (some prod DBs were initialised
 -- by sibling services and don't have all api-gateway tables yet — this

@@ -1,0 +1,20 @@
+# Google Open Buildings per-S2-cell 90%-precision confidence thresholds.
+#
+# The per-building confidence Open Buildings publishes is an UNCALIBRATED
+# RANKING, not a probability. A blanket 0.65 cutoff therefore means different
+# things in different places: in a cell Google's model finds easy, 0.65 is
+# generous; in a cell it finds hard, 0.65 admits a lot of noise. Google
+# publishes, per S2 level-4 cell, the confidence at which precision reaches
+# 90%. That is the number to filter on.
+#
+# This file is a FIXTURE covering only the cell containing Durumi (token 401,
+# level 4). The real table is a small CSV from Google and is loaded with:
+#   node scripts/ingest-open-geodata.js --thresholds thresholds.csv
+#
+# Format: s2_token,threshold
+#
+# A cell with no published threshold is NOT treated as "reject everything" —
+# missing footprints must never count against a seller. buildingCandidates
+# falls back to admitting the polygon and records that the threshold was
+# unpublished, so the report can say so.
+401,0.70

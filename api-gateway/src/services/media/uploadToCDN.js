@@ -1,39 +1,29 @@
 /**
  * PROPABRIDGE — CDN Upload Layer
- * Handles physical persistence to Google Cloud Storage.
+ * Handles physical persistence to AWS S3.
  */
 
-const { Storage } = require('@google-cloud/storage');
+const { S3Client, PutObjectCommand } = require('@aws-sdk/client-s3');
 const { v4: uuidv4 } = require('uuid');
 const sharp = require('sharp');
 
-// Use the same credential logic as firebase.js to ensure we can connect in the sandbox/prod
-const storageConfig = {
-    projectId: process.env.FIREBASE_PROJECT_ID,
-    credentials: {
-        client_email: process.env.FIREBASE_CLIENT_EMAIL,
-        private_key: process.env.FIREBASE_PRIVATE_KEY?.replace(/\\n/g, '\n'),
-    }
-};
-
-const storage = (storageConfig.projectId && storageConfig.credentials.client_email) 
-    ? new Storage(storageConfig)
-    : new Storage(); // Fallback to default credentials if env vars are missing
-
-const bucketName = process.env.GCS_BUCKET || 'propabridge-listings-us';
-const bucket = storage.bucket(bucketName);
+// -- S3 SETUP --
+const s3Client = new S3Client({
+    region: (process.env.AWS_REGION || 'us-east-1').trim().replace(/['"]/g, '')
+});
+const s3BucketName = (process.env.S3_BUCKET || 'propabridge-listings-099623381267').trim().replace(/['"]/g, '');
 
 // The custom domain for production media (canonical path; see publicMediaUrl.js for serving)
 const CDN_DOMAIN = process.env.CDN_DOMAIN || 'cdn.propabridge.com';
-const { gcsPublicUrl, cdnPublicUrl } = require('./publicMediaUrl');
+const { cdnPublicUrl, s3PublicUrl } = require('./publicMediaUrl');
 
 /**
  * Uploads a buffer to the listings bucket and returns a public URL.
- * Default: GCS URL (works today). Set MEDIA_PUBLIC_MODE=cdn when cdn.propabridge.com is wired.
+ * Default: S3 URL. Set MEDIA_PUBLIC_MODE=cdn when cdn.propabridge.com is wired.
  *
  * @param {Buffer} buffer - The image data to upload
  * @param {string} contentType - Mime type (default: image/jpeg)
- * @param {string} [objectPrefix='properties/'] - GCS object prefix
+ * @param {string} [objectPrefix='properties/'] - S3 object prefix
  * @returns {Promise<string>} - Public absolute URL
  */
 async function uploadToCDN(buffer, contentType = 'image/jpeg', objectPrefix = 'properties/') {
@@ -55,24 +45,33 @@ async function uploadToCDN(buffer, contentType = 'image/jpeg', objectPrefix = 'p
 
     const ext = (uploadContentType.split('/')[1] || 'webp').replace('jpeg', 'jpg');
     const fileName = `${objectPrefix.replace(/\/?$/, '/')}${uuidv4()}.${ext === 'jpg' ? 'jpg' : ext}`;
-    const file = bucket.file(fileName);
-
-    await file.save(uploadBuffer, {
-        metadata: { 
-            contentType: uploadContentType,
-            cacheControl: 'public, max-age=31536000, immutable'
-        },
-        resumable: false,
-    });
 
     try {
-        await file.makePublic();
-    } catch {
-        // Uniform bucket-level access or IAM policy handles read permissions
+        const command = new PutObjectCommand({
+            Bucket: s3BucketName,
+            Key: fileName,
+            Body: uploadBuffer,
+            ContentType: uploadContentType,
+            CacheControl: 'public, max-age=31536000, immutable'
+        });
+        
+        await s3Client.send(command);
+        return cdnPublicUrl(fileName) || s3PublicUrl(fileName);
+    } catch (err) {
+        if (process.env.NODE_ENV !== 'production') {
+            console.warn('[uploadToCDN] S3 upload failed in development, saving to local disk:', err.message);
+            const fs = require('fs');
+            const path = require('path');
+            const localDir = path.resolve(__dirname, '../../../public/uploads', objectPrefix.replace(/\/?$/, ''));
+            if (!fs.existsSync(localDir)) fs.mkdirSync(localDir, { recursive: true });
+            const localPath = path.join(localDir, path.basename(fileName));
+            await fs.promises.writeFile(localPath, uploadBuffer);
+            const port = process.env.PORT || 5001;
+            const baseHost = process.env.BACKEND_PUBLIC_BASE || `http://localhost:${port}`;
+            return `${baseHost}/uploads/${objectPrefix.replace(/\/?$/, '')}/${path.basename(fileName)}`;
+        }
+        throw err;
     }
-
-    const mode = (process.env.MEDIA_PUBLIC_MODE || 'gcs').toLowerCase();
-    return mode === 'cdn' ? cdnPublicUrl(fileName) : gcsPublicUrl(fileName);
 }
 
 module.exports = {

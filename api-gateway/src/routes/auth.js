@@ -89,7 +89,7 @@ router.post('/register', async (req, res) => {
 });
 
 // ─── POST /auth/login ────────────────────────────────────────────────────────
-// Unified: buyer password OR linked affiliate/agency password (same email).
+// Unified: buyer password OR linked partner/agency password (same email).
 router.post('/login', async (req, res) => {
     try {
         const { email, password } = req.body;
@@ -98,13 +98,13 @@ router.post('/login', async (req, res) => {
             return res.status(400).json({ error: 'email and password are required' });
         }
 
-        // Google-only users: give a clear hint before falling through to affiliate/agency
+        // Google-only users: give a clear hint before falling through to partner/agency
         const { rows: googleOnly } = await pool.query(
             `SELECT id, password_hash, oauth_provider FROM users WHERE email = $1 LIMIT 1`,
             [String(email).toLowerCase().trim()],
         );
         if (googleOnly[0] && !googleOnly[0].password_hash && googleOnly[0].oauth_provider === 'google') {
-            // Still allow affiliate/agency password fallback for same email
+            // Still allow partner/agency password fallback for same email
             const auth = await accountCapabilities.authenticateUnified(email, password);
             if (!auth) {
                 return res.status(401).json({ error: 'Please sign in with Google' });
@@ -195,7 +195,7 @@ router.post('/google-sync', proxyRoute(async (req, res) => {
             user = result.rows[0];
         }
 
-        // Re-read phone so affiliate/agency contact linking can run on Google login
+        // Re-read phone so partner/agency contact linking can run on Google login
         const { rows: full } = await pool.query(
             `SELECT id, email, phone, first_name, last_name, role, kyc_status
              FROM users WHERE id = $1 LIMIT 1`,
@@ -242,7 +242,7 @@ router.get('/capabilities', buyerRoute(async (req, res) => {
     }
 }));
 
-// ─── POST /auth/upgrade/affiliate ── apply Affiliate stage (admin must approve) ──
+// ─── POST /auth/upgrade/affiliate ── apply Realtor Affiliate (admin must approve)
 router.post('/upgrade/affiliate', buyerRoute(async (req, res) => {
     try {
         const { rows } = await pool.query(
@@ -251,18 +251,43 @@ router.post('/upgrade/affiliate', buyerRoute(async (req, res) => {
             [req.user.id],
         );
         if (!rows[0]) return res.status(404).json({ error: 'User not found' });
-        const result = await accountCapabilities.applyAffiliateUpgrade(rows[0], req.body || {});
+        const result = await accountCapabilities.applyPartnerUpgrade(rows[0], req.body || {});
         const capabilities = await accountCapabilities.resolveCapabilities(rows[0]);
         res.status(result.already ? 200 : 201).json({
             success: true,
             ...result,
             capabilities,
             message: result.stage === 'active'
-                ? 'Affiliate is already active on this account.'
+                ? 'Realtor affiliate is already active on this account.'
                 : 'Affiliate application received. Propabridge will review — Affiliate appears in your switcher after approval.',
         });
     } catch (err) {
         console.error('[Upgrade Affiliate]', err.message);
+        res.status(err.status || 500).json({ error: err.message || 'Upgrade failed' });
+    }
+}));
+
+// Legacy alias — same as /upgrade/affiliate
+router.post('/upgrade/partner', buyerRoute(async (req, res) => {
+    try {
+        const { rows } = await pool.query(
+            `SELECT id, email, phone, first_name, last_name, role, kyc_status
+             FROM users WHERE id = $1 LIMIT 1`,
+            [req.user.id],
+        );
+        if (!rows[0]) return res.status(404).json({ error: 'User not found' });
+        const result = await accountCapabilities.applyPartnerUpgrade(rows[0], req.body || {});
+        const capabilities = await accountCapabilities.resolveCapabilities(rows[0]);
+        res.status(result.already ? 200 : 201).json({
+            success: true,
+            ...result,
+            capabilities,
+            message: result.stage === 'active'
+                ? 'Partner is already active on this account.'
+                : 'Partner application received. Propabridge will review — Partner appears in your switcher after approval.',
+        });
+    } catch (err) {
+        console.error('[Upgrade Partner]', err.message);
         res.status(err.status || 500).json({ error: err.message || 'Upgrade failed' });
     }
 }));
@@ -292,16 +317,35 @@ router.post('/upgrade/agency', buyerRoute(async (req, res) => {
     }
 }));
 
-// ─── POST /auth/session/affiliate ── mint affiliate opaque token from user JWT ──
-router.post('/session/affiliate', buyerRoute(async (req, res) => {
+// ─── POST /auth/session/partner ── mint growth-funnel opaque token (legacy path)
+router.post('/session/partner', buyerRoute(async (req, res) => {
     try {
-        const minted = await accountCapabilities.mintAffiliateSession(
+        const minted = await accountCapabilities.mintPartnerSession(
             req.user.id,
             req.get('user-agent'),
         );
         if (!minted) {
             return res.status(403).json({
-                error: 'No affiliate capability on this account. Apply at propabridge.com/affiliates or wait for admin approval.',
+                error: 'No affiliate capability on this account. Apply at propabridge.com/affiliate or wait for admin approval.',
+            });
+        }
+        res.json({ success: true, ...minted });
+    } catch (err) {
+        console.error('[Session Partner]', err.message);
+        res.status(500).json({ error: 'Failed to open affiliate session' });
+    }
+}));
+
+// ─── POST /auth/session/affiliate ── mint affiliate opaque token from user JWT ──
+router.post('/session/affiliate', buyerRoute(async (req, res) => {
+    try {
+        const minted = await accountCapabilities.mintPartnerSession(
+            req.user.id,
+            req.get('user-agent'),
+        );
+        if (!minted) {
+            return res.status(403).json({
+                error: 'No affiliate capability on this account. Apply at propabridge.com/affiliate or wait for admin approval.',
             });
         }
         res.json({ success: true, ...minted });

@@ -1,0 +1,71 @@
+name: Deploy to AWS App Runner
+
+on:
+  push:
+    branches:
+      - prod
+      - main
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REPOSITORY: propabridge-api-gateway
+  SERVICE_NAME: propabridge-api-gateway
+
+jobs:
+  deploy:
+    name: Deploy
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build, tag, and push image to Amazon ECR
+        id: build-image
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG -t $ECR_REGISTRY/$ECR_REPOSITORY:latest .
+          docker push -a $ECR_REGISTRY/$ECR_REPOSITORY
+          echo "image=$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" >> $GITHUB_OUTPUT
+
+
+      - name: Deploy to ECS
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          TASK_DEF_ARN=$(aws ecs describe-services --cluster propabridge-prod --services propabridge-api-gateway --region ${{ env.AWS_REGION }} --query 'services[0].taskDefinition' --output text)
+          aws ecs describe-task-definition --task-definition "$TASK_DEF_ARN" --region ${{ env.AWS_REGION }} > current_task_def.json
+          BEDROCK_ARN=$(aws secretsmanager describe-secret --secret-id propabridge/prod/bedrock --region ${{ env.AWS_REGION }} --query ARN --output text)
+          APP_ARN=$(aws secretsmanager describe-secret --secret-id propabridge/prod/app --region ${{ env.AWS_REGION }} --query ARN --output text)
+          jq --arg IMAGE "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" \
+             --arg BEDROCK "$BEDROCK_ARN:AWS_BEARER_TOKEN_BEDROCK::" \
+             --arg SERPER "$APP_ARN:SERPER_API_KEY::" '
+            .taskDefinition
+            | .containerDefinitions[0].image = $IMAGE
+            | .containerDefinitions[0].secrets = (
+                (.containerDefinitions[0].secrets // [])
+                | map(select(.name != "AWS_BEARER_TOKEN_BEDROCK" and .name != "SERPER_API_KEY"))
+                + [{"name": "AWS_BEARER_TOKEN_BEDROCK", "valueFrom": $BEDROCK},
+                   {"name": "SERPER_API_KEY", "valueFrom": $SERPER}]
+              )
+            | del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)
+          ' current_task_def.json > new_task_def.json
+          NEW_REV=$(aws ecs register-task-definition --cli-input-json file://new_task_def.json --region ${{ env.AWS_REGION }} --query 'taskDefinition.taskDefinitionArn' --output text)
+          aws ecs update-service --cluster propabridge-prod --service propabridge-api-gateway --task-definition $NEW_REV --force-new-deployment --region ${{ env.AWS_REGION }}

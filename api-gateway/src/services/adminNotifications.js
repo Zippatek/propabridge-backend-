@@ -192,12 +192,13 @@ async function syncFromSources({ lookbackHours = 168, limitPerSource = 40 } = {}
             }
         }
 
-        // 4) Affiliate apply pending approval
-        if (await tableExists(client, 'affiliates')) {
+        // 4) Affiliate apply pending approval (growth funnel)
+        if (await tableExists(client, 'affiliates') || await tableExists(client, 'partners')) {
             try {
+                const table = (await tableExists(client, 'affiliates')) ? 'affiliates' : 'partners';
                 const { rows } = await client.query(
                     `SELECT id, name, phone, email, code, status, created_at
-                     FROM affiliates
+                     FROM ${table}
                      WHERE status = 'pending'
                        AND created_at >= ${sinceExpr}
                      ORDER BY created_at DESC

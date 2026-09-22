@@ -15,7 +15,7 @@
  *   GET  /agency/commissions
  *
  * Admin-only (uses x-admin-token):
- *   POST /agency/admin/agencies      — onboard a new affiliate agency
+ *   POST /agency/admin/agencies      — onboard a new partner agency
  *   GET  /agency/admin/agencies      — list all agencies
  */
 
@@ -23,12 +23,10 @@ const router = require('express').Router();
 const bcrypt = require('bcryptjs');
 const multer = require('multer');
 const rateLimit = require('express-rate-limit');
-const { v4: uuidv4 } = require('uuid');
 const csv = require('csv-parser');
 const fs = require('fs');
 const csvUpload = multer({ dest: '/tmp/agency-csv-uploads/' });
-const { Storage } = require('@google-cloud/storage');
-const { uploadMediaFile } = require('../services/media/storageAdapter');
+
 const { pool } = require('../config/database');
 const { normalizeListingType } = require('../utils/normalizeListingType');
 const { normalizePropertyType } = require('../utils/normalizePropertyType');
@@ -43,6 +41,16 @@ const {
 const { sendWhatsApp, templates } = require('../services/twilio');
 const { getPropertyMedia, syncPropertyMedia, resolvePropertyMedia } = require('../services/db');
 const verification = require('../services/verification');
+const { uploadToCDN } = require('../services/media/uploadToCDN');
+const { parseCityAndAddress } = require('../services/normalizeLocation');
+
+function objectPathFromPublicUrl(url) {
+    try {
+        return decodeURIComponent(new URL(url).pathname.replace(/^\/+/, ''));
+    } catch {
+        return String(url || '').split('/').slice(3).join('/');
+    }
+}
 
 const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
 
@@ -446,6 +454,11 @@ const AGENCY_LISTING_SELECT = `
          OR lv.listing_id = l.id::text
       ORDER BY lv.updated_at DESC NULLS LAST
       LIMIT 1) AS trust_score_band,
+    (SELECT lv.rejection_reason FROM listing_verifications lv
+      WHERE lv.listing_id = COALESCE(l.property_id, l.id::text)
+         OR lv.listing_id = l.id::text
+      ORDER BY lv.updated_at DESC NULLS LAST
+      LIMIT 1) AS rejection_reason,
     (SELECT c.tier FROM verification_os_certificates c
       WHERE c.listing_id = COALESCE(l.property_id, l.id::text)
          OR c.listing_id = l.id::text
@@ -590,7 +603,14 @@ router.post('/listings/bulk-upload', verifyAgencyToken, csvUpload.single('file')
 
 router.post('/listings', verifyAgencyToken, async (req, res) => {
     const b = req.body || {};
+    const parsedLoc = parseCityAndAddress(
+        b.city,
+        b.address_line || b.location || b.address || null,
+    );
+    const addressLine = parsedLoc.address_line || b.address_line || b.location || b.address || null;
+    const cityVal = parsedLoc.city || b.city || null;
     const client = await pool.connect();
+    let released = false;
     try {
         await client.query('BEGIN');
 
@@ -632,11 +652,13 @@ router.post('/listings', verifyAgencyToken, async (req, res) => {
                 req.agency.agency_id,
                 b.title || null,
                 normalizeListingType(b.type || b.transaction_type || null),
-                b.property_type ? normalizePropertyType(b.property_type) : null,
+                b.property_type || b.propertyType
+                    ? normalizePropertyType(b.property_type || b.propertyType)
+                    : null,
                 b.asking_price_ngn != null ? String(b.asking_price_ngn) : (b.price || null),
-                b.address_line || b.location || null,
-                b.neighborhood || b.neighbourhood || null,
-                b.city || null,
+                addressLine,
+                b.neighborhood || b.neighbourhood || parsedLoc.neighbourhood || null,
+                cityVal,
                 b.bedrooms != null ? String(b.bedrooms) : null,
                 b.bathrooms != null ? String(b.bathrooms) : null,
                 b.size_sqm != null ? String(b.size_sqm) : null,
@@ -699,20 +721,40 @@ router.post('/listings', verifyAgencyToken, async (req, res) => {
         }
 
         // 2. The verification record + anomaly checks.
-        const { verification: ver, findings } = await verification.createSubmission(client, {
+        const { verification: ver } = await verification.createSubmission(client, {
             listingId: String(listing.id),
             agencyId: req.agency.agency_id,
             userId: req.agency.user_id || null,
-            body: b,
+            body: { ...b, address_line: addressLine, city: cityVal, location: addressLine },
         });
 
         await client.query('COMMIT');
-        res.status(201).json({ listing, verification: ver, findings });
-    } catch (err) {
-        await client.query('ROLLBACK');
-        res.status(500).json({ error: err.message });
-    } finally {
         client.release();
+        released = true;
+
+        setImmediate(() => {
+            verification.runAnomalyChecks(pool, ver.id).catch((e) => {
+                console.warn('[agency listings] background anomaly checks failed:', e.message);
+            });
+            verification.queueListingAccuracy(pool, {
+                verificationId: ver.id,
+                listingId: String(listing.id),
+            });
+        });
+        res.status(201).json({ listing, verification: ver, findings: [], checks_queued: true });
+    } catch (err) {
+        if (!released) {
+            await client.query('ROLLBACK').catch(() => {});
+        }
+        const clientErr = verification.checkConstraintClientError(err) || err;
+        const status = clientErr.status || (err.code === '23514' ? 400 : 500);
+        res.status(status).json({
+            error: clientErr.message,
+            field: clientErr.field,
+            constraint: clientErr.constraint || err.constraint,
+        });
+    } finally {
+        if (!released) client.release();
     }
 });
 
@@ -1031,8 +1073,10 @@ router.patch('/listings/:id', verifyAgencyToken, async (req, res) => {
         }
 
         // 3. Update the verification record + re-run anomaly checks if any
-        //    verification-spec field changed.
+        //    verification-spec field changed. Enums are mapped to CHECK-safe
+        //    values (UI finished → completed, free-text utilities, etc.).
         let findings = [];
+        let accuracyVerificationId = null;
         if (touchedVerificationFields) {
             const { rows: vrows } = await client.query(
                 `SELECT id FROM listing_verifications WHERE listing_id::text = $1`,
@@ -1040,26 +1084,54 @@ router.patch('/listings/:id', verifyAgencyToken, async (req, res) => {
             );
             if (vrows.length > 0) {
                 const vid = vrows[0].id;
+                accuracyVerificationId = vid;
+                const { fields: sanitized } = verification.sanitizeVerificationPatch(b);
+                const ENUM_VERIFICATION_KEYS = new Set([
+                    'construction_status', 'condition', 'title_type', 'payment_plan',
+                    'selling_entity_type', 'power_supply', 'water_supply', 'sewage',
+                    'road_access', 'property_type', 'intent', 'currency',
+                ]);
                 const vsets = [];
                 const vvals = [];
                 let vi = 1;
                 for (const key of VERIFICATION_FIELDS) {
-                    if (b[key] !== undefined) {
+                    if (b[key] === undefined) continue;
+                    if (ENUM_VERIFICATION_KEYS.has(key)) {
+                        // Skip unmappable enum junk — never write raw UI values.
+                        if (!Object.prototype.hasOwnProperty.call(sanitized, key)) continue;
                         vsets.push(`${key} = $${vi++}`);
-                        vvals.push(b[key]);
+                        vvals.push(sanitized[key]);
+                        continue;
+                    }
+                    vsets.push(`${key} = $${vi++}`);
+                    vvals.push(b[key]);
+                }
+                if (vsets.length > 0) {
+                    vsets.push('updated_at = NOW()');
+                    vvals.push(vid);
+                    try {
+                        await client.query(
+                            `UPDATE listing_verifications SET ${vsets.join(', ')} WHERE id = $${vi}`,
+                            vvals
+                        );
+                    } catch (updErr) {
+                        const clientErr = verification.checkConstraintClientError(updErr);
+                        if (clientErr) throw clientErr;
+                        throw updErr;
                     }
                 }
-                vsets.push('updated_at = NOW()');
-                vvals.push(vid);
-                await client.query(
-                    `UPDATE listing_verifications SET ${vsets.join(', ')} WHERE id = $${vi}`,
-                    vvals
-                );
                 findings = await verification.runAnomalyChecks(client, vid);
             }
         }
 
         await client.query('COMMIT');
+
+        if (isMaterialEdit && accuracyVerificationId) {
+            verification.queueListingAccuracy(pool, {
+                verificationId: accuracyVerificationId,
+                listingId: req.params.id,
+            });
+        }
 
         const { rows: out } = await pool.query(
             `SELECT * FROM properties WHERE id::text = $1`,
@@ -1072,7 +1144,13 @@ router.patch('/listings/:id', verifyAgencyToken, async (req, res) => {
         });
     } catch (err) {
         await client.query('ROLLBACK');
-        res.status(500).json({ error: err.message });
+        const clientErr = verification.checkConstraintClientError(err) || err;
+        const status = clientErr.status || (err.code === '23514' ? 400 : 500);
+        res.status(status).json({
+            error: clientErr.message,
+            field: clientErr.field,
+            constraint: clientErr.constraint || err.constraint,
+        });
     } finally {
         client.release();
     }
@@ -1175,27 +1253,10 @@ router.get('/listings/:id/verification', verifyAgencyToken, async (req, res) => 
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Image upload (agency-scoped) — Google Cloud Storage
+// Image upload (agency-scoped) — listings bucket (S3 in prod)
 // ─────────────────────────────────────────────────────────────────────────────
-// One file per request, max 8MB. Stored in the same GCS bucket the ADK
-// uses (propabridge-listings-us) under agency-listings/{agency_id}/{uuid}.{ext}
+// One file per request, max 8MB. Stored under agency-listings/{agency_id}/{uuid}.{ext}
 // so the consumer site, ADK, and dashboard all serve images from one place.
-//
-// Auth: GCS client uses Application Default Credentials. On Cloud Run that
-// is the service account attached to the service. Locally, run:
-//   gcloud auth application-default login
-// Or set GOOGLE_APPLICATION_CREDENTIALS to a service-account key path.
-//
-// URLs: files are made public on upload so the consumer site can render
-// them with a stable URL — no signed-URL expiry to worry about.
-
-const GCS_BUCKET = process.env.GCS_BUCKET || 'propabridge-listings-us';
-
-let gcsClient = null;
-function getGcsBucket() {
-    if (!gcsClient) gcsClient = new Storage();
-    return gcsClient.bucket(GCS_BUCKET);
-}
 
 const imageUpload = multer({
     storage: multer.memoryStorage(),
@@ -1221,15 +1282,12 @@ router.post('/uploads/listing-image', verifyAgencyToken, uploadLimiter, (req, re
         if (!req.file) return res.status(400).json({ error: 'No file uploaded.' });
 
         try {
-            const uploaded = await uploadMediaFile({
-                buffer: req.file.buffer,
-                mimetype: req.file.mimetype,
-                originalname: req.file.originalname,
-                folder: `agency-listings/${req.agency.agency_id}`,
-                optimize: true,
-            });
-
-            res.status(201).json({ url: uploaded.url, path: uploaded.path });
+            const url = await uploadToCDN(
+                req.file.buffer,
+                req.file.mimetype,
+                `agency-listings/${req.agency.agency_id}/`,
+            );
+            res.status(201).json({ url, path: objectPathFromPublicUrl(url) });
         } catch (e) {
             console.error('[agency upload]', e.message);
             const detail = process.env.NODE_ENV === 'production' ? 'Upload failed' : e.message;
@@ -1239,7 +1297,7 @@ router.post('/uploads/listing-image', verifyAgencyToken, uploadLimiter, (req, re
 });
 
 // ── Plan upload (agency-scoped) ─────────────────────────────────────────────
-// Stored under agency-plans/{agency_id}/{uuid}.{ext}
+// Same listings bucket under agency-plans/{agency_id}/{uuid}.{ext}
 const planUpload = multer({
     storage: multer.memoryStorage(),
     limits: { fileSize: 20 * 1024 * 1024 },
@@ -1257,16 +1315,17 @@ router.post('/uploads/plan', verifyAgencyToken, uploadLimiter, (req, res) => {
         if (!req.file) return res.status(400).json({ error: 'No file uploaded.' });
 
         try {
-            const isImage = req.file.mimetype?.startsWith('image/');
-            const uploaded = await uploadMediaFile({
-                buffer: req.file.buffer,
-                mimetype: req.file.mimetype,
-                originalname: req.file.originalname,
-                folder: `agency-plans/${req.agency.agency_id}`,
-                optimize: Boolean(isImage),
-            });
+            const url = await uploadToCDN(
+                req.file.buffer,
+                req.file.mimetype,
+                `agency-plans/${req.agency.agency_id}/`,
+            );
 
-            res.status(201).json({ url: uploaded.url, path: uploaded.path, fileName: req.file.originalname });
+            res.status(201).json({
+                url,
+                path: objectPathFromPublicUrl(url),
+                fileName: req.file.originalname,
+            });
         } catch (e) {
             console.error('[agency plan upload]', e.message);
             const detail = process.env.NODE_ENV === 'production' ? 'Upload failed' : e.message;
@@ -1577,30 +1636,6 @@ router.post('/inspections', verifyAgencyToken, async (req, res) => {
             } catch (waErr) {
                 notification.agent = { ok: false, sid: null, mock: false, error: waErr.message };
                 console.warn('[agency/inspections] agent WhatsApp failed:', waErr.message);
-            }
-        }
-
-        // Affiliate CPA: auto-create pending reward if buyer phone has first-touch attribution.
-        // Non-fatal — never blocks inspection booking. Separate from agency fulfillment pay.
-        if (leadPhone && process.env.AFFILIATE_PORTAL_ENABLED !== 'false') {
-            try {
-                const { creditAffiliateReward } = require('../services/affiliate-attribution');
-                const credit = await creditAffiliateReward({
-                    phone: leadPhone,
-                    eventType: 'inspection',
-                    entityId: saved.id,
-                    notes: 'Auto: inspection booked via agency portal',
-                    autoCreate: true,
-                });
-                if (credit.created) {
-                    notification.affiliate_reward = {
-                        created: true,
-                        reward_id: credit.reward?.id,
-                        affiliate_code: credit.affiliate_code,
-                    };
-                }
-            } catch (credErr) {
-                console.warn('[agency/inspections] affiliate credit skipped:', credErr.message);
             }
         }
 

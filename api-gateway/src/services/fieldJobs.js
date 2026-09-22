@@ -3,18 +3,41 @@
  */
 
 const crypto = require('crypto');
-const { Storage } = require('@google-cloud/storage');
-const { v4: uuidv4 } = require('uuid');
 const { pool } = require('../config/database');
 const { sendWhatsApp, formatNigerianPhone } = require('./twilio');
+const { uploadToCDN } = require('./media/uploadToCDN');
 
-const GCS_BUCKET = process.env.GCS_BUCKET || 'propabridge-listings-us';
 const MAX_EVIDENCE_DATA_URL_BYTES = 3_500_000; // ~3.5MB base64 payload cap
 
-let _gcsClient = null;
-function getGcsBucket() {
-    if (!_gcsClient) _gcsClient = new Storage();
-    return _gcsClient.bucket(GCS_BUCKET);
+function voIdFromListingId(listingId) {
+    const m = String(listingId || '').match(/^vo:(VO-[0-9A-Fa-f]{8})$/i);
+    return m ? m[1].toUpperCase() : null;
+}
+
+function samePhone(a, b) {
+    const na = formatNigerianPhone(a) || String(a || '').replace(/\D/g, '');
+    const nb = formatNigerianPhone(b) || String(b || '').replace(/\D/g, '');
+    if (!na || !nb) return false;
+    const da = String(na).replace(/\D/g, '');
+    const db = String(nb).replace(/\D/g, '');
+    return Boolean(da && db && da === db);
+}
+
+async function buyerPhonesForVoListing(listingId) {
+    const voId = voIdFromListingId(listingId);
+    if (!voId) return [];
+    try {
+        const { rows } = await pool.query(
+            `SELECT contact_phone, whatsapp_from FROM verification_orders WHERE public_id = $1 LIMIT 1`,
+            [voId]
+        );
+        const row = rows[0];
+        if (!row) return [];
+        return [row.contact_phone, row.whatsapp_from].filter(Boolean);
+    } catch (err) {
+        console.warn('[fieldJobs] buyer phone lookup skipped:', err.message);
+        return [];
+    }
 }
 
 function newEvidenceToken() {
@@ -266,11 +289,15 @@ async function createJob({
     vendorName = null,
     vendorPhone = null,
     vendorId = null,
+    titleSnapshot = null,
+    addressSnapshot = null,
 } = {}) {
     const resolvedKind = kind === 'survey_legal' ? 'survey_legal' : 'looker';
     const tier = resolvedKind === 'survey_legal' ? 'L4' : 'L3';
     const snap = await resolveListingSnapshot(listingId);
     if (!snap) throw new Error('listingId required');
+    if (titleSnapshot) snap.titleSnapshot = String(titleSnapshot);
+    if (addressSnapshot) snap.addressSnapshot = String(addressSnapshot);
 
     const token = newEvidenceToken();
     const checklist = defaultChecklist(resolvedKind);
@@ -420,6 +447,18 @@ async function dispatchWhatsApp(job, { baseUrl } = {}) {
         return {
             ok: false,
             error: 'No vendor phone on job',
+            job,
+        };
+    }
+    const buyerPhones = await buyerPhonesForVoListing(job.listingId || job.listing_id);
+    if (buyerPhones.some((p) => samePhone(job.vendorPhone, p))) {
+        console.warn(
+            '[fieldJobs] refusing Looker field-job WhatsApp to verification buyer',
+            job.listingId || job.listing_id
+        );
+        return {
+            ok: false,
+            error: 'Refusing to send Looker field-job checklist to the buyer WhatsApp',
             job,
         };
     }
@@ -652,31 +691,21 @@ async function updateJobStatus(jobId, { status, notes, issueCertificate, overrid
     };
 }
 
-async function uploadEvidenceBuffer(buffer, contentType, extHint) {
+async function uploadEvidenceBuffer(buffer, contentType, _extHint) {
     if (!Buffer.isBuffer(buffer) || buffer.length < 1024) {
         throw new Error(`Evidence image too small (${buffer?.length || 0} bytes)`);
     }
-    const ext = (extHint || ((contentType || '').includes('png') ? 'png' : 'jpg'))
-        .replace(/[^a-z0-9]/gi, '') || 'jpg';
-    const objectName = `field-jobs/${uuidv4()}.${ext}`;
     try {
-        const file = getGcsBucket().file(objectName);
-        await file.save(buffer, {
-            metadata: { contentType: contentType || 'image/jpeg' },
-            resumable: false,
-            public: true,
-        });
-        return `https://storage.googleapis.com/${GCS_BUCKET}/${objectName}`;
+        return await uploadToCDN(buffer, contentType || 'image/jpeg', 'field-jobs/');
     } catch (err) {
-        // Bounded data-URL fallback when GCS unavailable (local / misconfigured)
         if (buffer.length > MAX_EVIDENCE_DATA_URL_BYTES) {
             throw new Error(
-                `Evidence upload failed (GCS: ${err.message}). Image too large for inline fallback.`,
+                `Evidence upload failed (${err.message}). Image too large for inline fallback.`,
             );
         }
         const b64 = buffer.toString('base64');
         const ct = contentType || 'image/jpeg';
-        console.warn('[fieldJobs] GCS upload failed, storing data URL fallback:', err.message);
+        console.warn('[fieldJobs] durable upload failed, storing data URL fallback:', err.message);
         return `data:${ct};base64,${b64}`;
     }
 }
@@ -814,6 +843,8 @@ module.exports = {
     createJob,
     assignJob,
     updateJobStatus,
+    voIdFromListingId,
+    samePhone,
     dispatchWhatsApp,
     addEvidence,
     updateChecklist,

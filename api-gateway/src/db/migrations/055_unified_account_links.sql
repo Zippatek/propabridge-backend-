@@ -1,16 +1,16 @@
--- Unified account: link affiliates + agency workspaces to customer users.
--- Additive only — existing affiliate/agency password logins keep working.
+-- Unified account: link partners + agency workspaces to customer users.
+-- Additive only — existing partner/agency password logins keep working.
 
--- Affiliate capability on a customer user (one active affiliate per user)
-ALTER TABLE affiliates
+-- Partner capability on a customer user (one active partner per user)
+ALTER TABLE partners
     ADD COLUMN IF NOT EXISTS user_id UUID REFERENCES users(id) ON DELETE SET NULL;
 
-CREATE UNIQUE INDEX IF NOT EXISTS idx_affiliates_user_id
-    ON affiliates (user_id)
+CREATE UNIQUE INDEX IF NOT EXISTS idx_partners_user_id
+    ON partners (user_id)
     WHERE user_id IS NOT NULL;
 
-CREATE INDEX IF NOT EXISTS idx_affiliates_email_lower
-    ON affiliates (LOWER(email))
+CREATE INDEX IF NOT EXISTS idx_partners_email_lower
+    ON partners (LOWER(email))
     WHERE email IS NOT NULL;
 
 -- Agency workspace memberships (same person, switchable org context)

@@ -3,14 +3,12 @@ const router = express.Router();
 const https = require('https');
 const multer = require('multer');
 const { v4: uuidv4 } = require('uuid');
-const { Storage } = require('@google-cloud/storage');
-const { GoogleGenerativeAI } = require('@google/generative-ai');
+const { uploadToCDN } = require('../services/media/uploadToCDN');
 const { pool } = require('../config/database');
 const { getProductionPool, isPromotionEnabled } = require('../config/productionPool');
 const { getProperties, getProperty, syncPropertyMedia, findOrCreateAgencyByName } = require('../services/db');
 const { promoteListing, promoteListings } = require('../services/listingPromotion');
-const { resolveCoverImageUrl, toPublicMediaUrl, gcsPublicUrl } = require('../services/media/publicMediaUrl');
-const { uploadMediaFile } = require('../services/media/storageAdapter');
+const { resolveCoverImageUrl, toPublicMediaUrl } = require('../services/media/publicMediaUrl');
 const { parseSearchQuery } = require('../services/gemini');
 const vertex = require('../services/vertex');
 const { normalizeListingType } = require('../utils/normalizeListingType');
@@ -30,6 +28,61 @@ function parseOptionalInt(v) {
     if (v === undefined || v === null || v === '') return null;
     const n = parseInt(String(v), 10);
     return Number.isFinite(n) ? n : null;
+}
+
+/** Slim list payload for marketplace cards — omit markdown, intel, and extra gallery. */
+function toMarketplaceCard(listing) {
+    const images = Array.isArray(listing.images) ? listing.images.slice(0, 2) : [];
+    const details = listing.details && typeof listing.details === 'object' && !Array.isArray(listing.details)
+        ? listing.details
+        : {};
+    return {
+        id: listing.id,
+        property_id: listing.property_id,
+        slug: listing.slug,
+        title: listing.title,
+        price: listing.price,
+        listing_type: listing.listing_type,
+        transaction_type: listing.transaction_type,
+        status: listing.status,
+        property_type: listing.property_type,
+        type: listing.type,
+        category: listing.category,
+        bedrooms: listing.bedrooms,
+        bathrooms: listing.bathrooms,
+        size_sqm: listing.size_sqm,
+        built_up_area_sqm: listing.built_up_area_sqm,
+        city: listing.city,
+        neighborhood: listing.neighborhood,
+        neighbourhood: listing.neighbourhood,
+        address: listing.address,
+        location: listing.location,
+        cover_image_url: listing.cover_image_url || images[0] || null,
+        images,
+        verified: listing.verified,
+        verification_status: listing.verification_status,
+        trust_score: listing.trust_score,
+        trust_score_band: listing.trust_score_band,
+        vos_tier: listing.vos_tier,
+        vos_badge: listing.vos_badge,
+        certificate_id: listing.certificate_id,
+        certificate_url: listing.certificate_url,
+        featured: listing.featured,
+        latitude: listing.latitude,
+        longitude: listing.longitude,
+        is_land: listing.is_land,
+        construction_status: listing.construction_status,
+        details: {
+            price_label: details.price_label,
+            pricing_unit: details.pricing_unit,
+            area_label: details.area_label,
+        },
+        price_label: listing.price_label || listing.priceLabel || details.price_label,
+        priceLabel: listing.priceLabel || listing.price_label || details.price_label,
+        areaLabel: listing.areaLabel || details.area_label,
+        created_at: listing.created_at,
+        updated_at: listing.updated_at,
+    };
 }
 
 function parseOptionalDate(v) {
@@ -90,31 +143,9 @@ function formatListingInsertError(err) {
 // Express best practice: static / literal segments before parametric routes).
 // ─────────────────────────────────────────────────────────────────────────────
 
-const GCS_BUCKET = process.env.GCS_BUCKET || 'propabridge-listings-us';
-
-let _gcsClient = null;
-function _getGcsBucket() {
-    if (!_gcsClient) _gcsClient = new Storage();
-    return _gcsClient.bucket(GCS_BUCKET);
-}
-
-/** Turn low-level GCS / gRPC errors into something operators can act on. */
-function formatGcsUploadError(err) {
+/** Format upload errors */
+function formatUploadError(err) {
     const m = err && err.message ? err.message : String(err);
-    const credHints =
-        /Could not load the default credentials|The file at .* does not exist, or it is not a file|Could not refresh access token|invalid_grant|Application Default Credentials|ENOENT.*\.json|metadata\.google\.internal|ENOTFOUND.*googleapis|GaxiosError: unable|does not have any credentials/i.test(
-            m,
-        );
-    const networkHints =
-        /system error occurred|uv_interface_addresses|EAI_AGAIN|socket hang up|ECONNRESET|UNAVAILABLE|14 UNAUTHENTICATED|ENOTFOUND/i.test(
-            m,
-        );
-    if (credHints) {
-        return `Listing uploads use Google Cloud Storage. For local dev, set GOOGLE_APPLICATION_CREDENTIALS to a service account JSON key with permission to create objects in bucket "${GCS_BUCKET}" (e.g. Storage Object Admin on that bucket). Original error: ${m}`;
-    }
-    if (networkHints) {
-        return `Google Cloud Storage request failed (${m}). Check network, VPN, firewall, and credentials.`;
-    }
     return process.env.NODE_ENV === 'production' ? 'Upload failed' : m;
 }
 
@@ -137,17 +168,12 @@ router.post('/uploads/image', (req, res) => {
         if (err) return res.status(400).json({ error: err.message });
         if (!req.file) return res.status(400).json({ error: 'No file uploaded.' });
         try {
-            const uploaded = await uploadMediaFile({
-                buffer: req.file.buffer,
-                mimetype: req.file.mimetype,
-                originalname: req.file.originalname,
-                folder: 'admin-listings',
-                optimize: true,
-            });
-            return res.status(201).json({ url: uploaded.url, path: uploaded.path });
+            const url = await uploadToCDN(req.file.buffer, req.file.mimetype, 'admin-listings/');
+            const objectName = url.split('/').slice(3).join('/'); // Approximate path for compat
+            return res.status(201).json({ url, path: objectName });
         } catch (e) {
             console.error('[admin upload]', e.message);
-            return res.status(500).json({ error: formatGcsUploadError(e) });
+            return res.status(500).json({ error: formatUploadError(e) });
         }
     });
 });
@@ -172,24 +198,19 @@ router.post('/uploads/plan', (req, res) => {
         if (!req.file) return res.status(400).json({ error: 'No file uploaded.' });
         try {
             const originalName = req.file.originalname || 'plan';
-            const isImage = req.file.mimetype?.startsWith('image/');
-            const uploaded = await uploadMediaFile({
-                buffer: req.file.buffer,
-                mimetype: req.file.mimetype,
-                originalname: originalName,
-                folder: 'admin-plans',
-                optimize: Boolean(isImage),
-            });
+            const url = await uploadToCDN(req.file.buffer, req.file.mimetype, 'admin-plans/');
+            const objectName = url.split('/').slice(3).join('/');
+            
             return res.status(201).json({
-                url: uploaded.url,
-                path: uploaded.path,
+                url,
+                path: objectName,
                 fileName: originalName,
-                contentType: uploaded.mimetype,
-                size: uploaded.size,
+                contentType: req.file.mimetype,
+                size: req.file.size,
             });
         } catch (e) {
             console.error('[admin plan upload]', e.message);
-            return res.status(500).json({ error: formatGcsUploadError(e) });
+            return res.status(500).json({ error: formatUploadError(e) });
         }
     });
 });
@@ -224,8 +245,11 @@ router.get('/', async (req, res) => {
         } catch (err) {
             console.error('[CDN Enforcement] Leak detected in /listings:', err.message);
         }
+
+        const view = String(req.query.view || '').toLowerCase();
+        const payload = view === 'card' ? listings.map(toMarketplaceCard) : listings;
         
-        res.json({ success: true, count: listings.length, data: listings });
+        res.json({ success: true, count: payload.length, data: payload });
     } catch (err) {
         console.error('GET /listings error:', err.message);
         res.status(500).json({ error: err.message });
@@ -278,7 +302,7 @@ router.get('/search', async (req, res) => {
                 const prop = await getProperty(resId);
                 if (prop) listings.push(prop);
             }
-            return res.json({ success: true, method: 'vertex_ai', count: listings.length, data: listings });
+            return res.json({ success: true, method: 'propa_ai', count: listings.length, data: listings });
         }
 
         // 2. Fallback: Parse query with Gemini and search DB
@@ -298,7 +322,7 @@ router.get('/search', async (req, res) => {
             console.error('[CDN Enforcement] Leak detected in /search:', err.message);
         }
 
-        res.json({ success: true, method: 'gemini_fallback', query: q, filters, count: listings.length, data: listings });
+        res.json({ success: true, method: 'propa_ai_fallback', query: q, filters, count: listings.length, data: listings });
     } catch (err) {
         console.error('GET /listings/search error:', err.message);
         res.status(500).json({ error: err.message });
@@ -1204,9 +1228,8 @@ router.get('/:id/satellite-analysis', requireAdmin, async (req, res) => {
             return res.status(400).json({ error: 'Listing has no coordinates for satellite analysis.' });
         }
 
-        // Resolve Google Maps key — try dedicated key first, then fall back to GEMINI_API_KEY
-        // (works when the GCP project has both Maps Static and Generative AI enabled)
-        const googleKey = process.env.GOOGLE_MAPS_KEY || process.env.GOOGLE_MAPS_API_KEY || process.env.GOOGLE_CLOUD_API_KEY || process.env.GEMINI_API_KEY || '';
+        // Maps Static still uses Google; do not use Gemini keys for Maps.
+        const googleKey = process.env.GOOGLE_MAPS_KEY || process.env.GOOGLE_MAPS_API_KEY || process.env.GOOGLE_CLOUD_API_KEY || '';
 
         if (!googleKey) {
             return res.status(503).json({ error: 'No Google API key configured for Maps Static API.' });
@@ -1242,18 +1265,16 @@ router.get('/:id/satellite-analysis', requireAdmin, async (req, res) => {
             return res.status(502).json({ error: `Google Maps returned non-image content-type: ${imgContentType}` });
         }
 
-        const base64Image = imageBuffer.toString('base64');
         const mimeType = imgContentType.split(';')[0].trim(); // e.g. "image/jpeg" or "image/png"
 
-        // 3. Send to Gemini Vision for deep analysis
-        const geminiKey = process.env.GEMINI_API_KEY;
-        if (!geminiKey) return res.status(503).json({ error: 'GEMINI_API_KEY not configured.' });
-
-        const genAI = new GoogleGenerativeAI(geminiKey);
-        const model = genAI.getGenerativeModel({ model: process.env.GEMINI_VISION_MODEL || 'gemini-3.5-flash' });
+        // 3. Amazon Nova Pro vision on the Maps Static chip (imagery still from Google Maps).
+        const { bedrockConfigured, converseJson } = require('../services/bedrock');
+        if (!bedrockConfigured()) {
+            return res.status(503).json({ error: 'Propa AI Vision is temporarily unavailable.' });
+        }
 
         const propertyType = l.property_type || 'property';
-        // Strip TEST / internal QA annotations from titles so Gemini does not
+        // Strip TEST / internal QA annotations from titles so the model does not
         // treat seed-script labels (e.g. "coords mismatch") as imagery anomalies.
         const rawTitle = String(l.title || '');
         const sanitizedTitle = rawTitle
@@ -1295,19 +1316,20 @@ Perform a comprehensive satellite analysis and return ONLY valid JSON with this 
 
 Be thorough but honest. If visibility is poor or you are uncertain, say so. Never fabricate details.`;
 
-        const result = await model.generateContent([
-            { inlineData: { data: base64Image, mimeType } },
-            { text: prompt },
-        ]);
-
-        const raw = result.response.text().trim();
-        // Strip markdown code fences if Gemini wraps in ```json
-        const jsonStr = raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
         let analysis;
         try {
-            analysis = JSON.parse(jsonStr);
-        } catch {
-            return res.status(500).json({ error: 'Gemini returned non-JSON response.', raw });
+            analysis = await converseJson({
+                prompt,
+                images: [{ bytes: imageBuffer, mimeType }],
+                tier: 'vision',
+                temperature: 0.1,
+                maxTokens: 2048,
+            });
+        } catch (e) {
+            return res.status(502).json({
+                error: 'AI Vision analysis failed. Try again shortly.',
+                detail: String(e.message || e).slice(0, 280),
+            });
         }
 
         // 4. Derive findings from analysis

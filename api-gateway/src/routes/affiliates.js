@@ -1,11 +1,13 @@
 /**
- * Propabridge Affiliate Network (growth IN)
+ * Propabridge Realtor Affiliate (5% closer)
  *
- * Public: resolve code, bind attribution click/WA
- * Affiliate portal: login, overview, funnel, earnings
- * Admin: CRUD affiliates, approve/pay rewards, credit affiliate
+ * Public: apply, resolve code
+ * Affiliate portal: login, overview (briefs/deals), earnings (5% close)
+ * Admin: CRUD affiliates, assign lead, close @ 5% of recorded transaction
  *
+ * Connector CPA (inspection/close/listing_live credit) is frozen.
  * Feature flag: AFFILIATE_PORTAL_ENABLED (default ON when unset)
+ * Do not set AFFILIATE_PORTAL_ENABLED=false to freeze CPA — that 503s this portal.
  */
 
 const router = require('express').Router();
@@ -26,8 +28,6 @@ const {
     renameAffiliateCode,
     bindAttribution,
     getActiveLock,
-    creditAffiliateReward,
-    REWARD_AMOUNTS,
     LOCK_DAYS,
 } = require('../services/affiliate-attribution');
 
@@ -179,7 +179,7 @@ router.post('/public/apply', requireAffiliatePortal, loginLimiter, upload.single
                 code, name, phone, email, password_hash, tier, status, notes, user_id,
                 agency_name, years_experience, coverage_areas, specialization, license_number
              )
-             VALUES ($1, $2, $3, $4, NULL, 't1', 'under_review', $5, $6, $7, $8, $9, $10, $11)
+             VALUES ($1, $2, $3, $4, NULL, 't1', 'pending', $5, $6, $7, $8, $9, $10, $11)
              RETURNING id, code, name, phone, email, tier, status, notes, created_at, user_id`,
             [
                 affiliateCode,
@@ -357,8 +357,7 @@ router.get('/me', requireAffiliatePortal, verifyAffiliateToken, async (req, res)
         res.json({
             affiliate: rows[0],
             referral_url: referralUrl(rows[0].code),
-            reward_amounts: REWARD_AMOUNTS,
-            lock_days: LOCK_DAYS,
+            commission_rate: 0.05,
         });
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -368,48 +367,46 @@ router.get('/me', requireAffiliatePortal, verifyAffiliateToken, async (req, res)
 router.get('/overview', requireAffiliatePortal, verifyAffiliateToken, async (req, res) => {
     try {
         const affiliateId = req.affiliate.id;
-        const { rows: funnel } = await pool.query(
-            `SELECT event_type, COUNT(*)::int AS count
-             FROM attribution_events
-             WHERE affiliate_id = $1
-             GROUP BY event_type`,
+        const { rows: dealCounts } = await pool.query(
+            `SELECT
+                COUNT(*) FILTER (WHERE status = 'assigned')::int AS assigned,
+                COUNT(*) FILTER (WHERE status = 'verifying')::int AS verifying,
+                COUNT(*) FILTER (WHERE status = 'closed')::int AS closed,
+                COALESCE(SUM(commission_amount) FILTER (WHERE status = 'closed'), 0)::numeric AS closed_commission_ngn
+             FROM affiliate_deals
+             WHERE affiliate_id = $1`,
             [affiliateId],
         );
-        const byType = Object.fromEntries(funnel.map((r) => [r.event_type, r.count]));
 
         const { rows: rewards } = await pool.query(
             `SELECT
-                COUNT(*) FILTER (WHERE status = 'pending')::int AS pending_count,
-                COALESCE(SUM(amount_ngn) FILTER (WHERE status = 'pending'), 0)::int AS pending_ngn,
-                COUNT(*) FILTER (WHERE status = 'approved')::int AS approved_count,
-                COALESCE(SUM(amount_ngn) FILTER (WHERE status = 'approved'), 0)::int AS approved_ngn,
-                COUNT(*) FILTER (WHERE status = 'paid')::int AS paid_count,
-                COALESCE(SUM(amount_ngn) FILTER (WHERE status = 'paid'), 0)::int AS paid_ngn
+                COUNT(*) FILTER (WHERE status = 'pending' AND event_type = 'deal_closed')::int AS pending_count,
+                COALESCE(SUM(amount_ngn) FILTER (WHERE status = 'pending' AND event_type = 'deal_closed'), 0)::int AS pending_ngn,
+                COUNT(*) FILTER (WHERE status = 'approved' AND event_type = 'deal_closed')::int AS approved_count,
+                COALESCE(SUM(amount_ngn) FILTER (WHERE status = 'approved' AND event_type = 'deal_closed'), 0)::int AS approved_ngn,
+                COUNT(*) FILTER (WHERE status = 'paid' AND event_type = 'deal_closed')::int AS paid_count,
+                COALESCE(SUM(amount_ngn) FILTER (WHERE status = 'paid' AND event_type = 'deal_closed'), 0)::int AS paid_ngn
              FROM affiliate_rewards
              WHERE affiliate_id = $1`,
             [affiliateId],
         );
 
-        const { rows: locks } = await pool.query(
-            `SELECT COUNT(*)::int AS active_locks
-             FROM attribution_locks
-             WHERE affiliate_id = $1 AND expires_at > NOW()`,
+        const { rows: deals } = await pool.query(
+            `SELECT id, lead_name, lead_phone, property_id, status, assigned_at, closed_at,
+                    commission_amount, transaction_amount, notes
+             FROM affiliate_deals
+             WHERE affiliate_id = $1
+             ORDER BY assigned_at DESC
+             LIMIT 50`,
             [affiliateId],
         );
 
         res.json({
-            funnel: {
-                click: byType.click || 0,
-                wa_start: byType.wa_start || 0,
-                signup: byType.signup || 0,
-                inspection: byType.inspection || 0,
-                close: byType.close || 0,
-                listing_live: byType.listing_live || 0,
-            },
-            rewards: rewards[0],
-            active_locks: locks[0]?.active_locks || 0,
-            referral_url: referralUrl(req.affiliate.code),
             code: req.affiliate.code,
+            commission_rate: 0.05,
+            deals: dealCounts[0] || { assigned: 0, verifying: 0, closed: 0, closed_commission_ngn: 0 },
+            items: deals,
+            rewards: rewards[0],
         });
     } catch (err) {
         console.error('[affiliates] overview', err.message);
@@ -418,22 +415,23 @@ router.get('/overview', requireAffiliatePortal, verifyAffiliateToken, async (req
 });
 
 router.get('/funnel', requireAffiliatePortal, verifyAffiliateToken, async (req, res) => {
+    res.status(410).json({
+        error: 'Connector funnel retired. Use /overview and /earnings for 5% closer deals.',
+        items: [],
+    });
+});
+
+router.get('/me/deals', requireAffiliatePortal, verifyAffiliateToken, async (req, res) => {
     try {
-        const limit = Math.min(Number(req.query.limit) || 100, 500);
         const { rows } = await pool.query(
-            `SELECT id, visitor_key, phone, event_type, entity_id, metadata, created_at
-             FROM attribution_events
+            `SELECT id, lead_name, lead_phone, property_id, status, assigned_at, closed_at,
+                    commission_amount, transaction_amount, notes
+             FROM affiliate_deals
              WHERE affiliate_id = $1
-             ORDER BY created_at DESC
-             LIMIT $2`,
-            [req.affiliate.id, limit],
+             ORDER BY assigned_at DESC`,
+            [req.affiliate.id],
         );
-        // Mask phone for affiliate self-view (last 4)
-        const items = rows.map((r) => ({
-            ...r,
-            phone: r.phone ? `***${String(r.phone).slice(-4)}` : null,
-        }));
-        res.json({ items });
+        res.json({ items: rows, commission_rate: 0.05 });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -450,7 +448,7 @@ router.get('/earnings', requireAffiliatePortal, verifyAffiliateToken, async (req
              LIMIT 200`,
             [req.affiliate.id],
         );
-        res.json({ items: rows, amounts: REWARD_AMOUNTS });
+        res.json({ items: rows, commission_rate: 0.05 });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -462,12 +460,13 @@ router.get('/admin', requireAffiliatePortal, verifyAdmin, async (req, res) => {
         const { rows } = await pool.query(
             `SELECT p.id, p.code, p.name, p.phone, p.email, p.tier, p.status, p.notes,
                     p.previous_codes, p.paystack_recipient_code, p.created_at,
-                    p.license_number, p.lead_count, p.deals_closed, p.total_earned_ngn
+                    p.license_number, p.lead_count, p.deals_closed, p.total_earned_ngn,
+                    p.coverage_areas
              FROM affiliates p
              ORDER BY p.created_at DESC
              LIMIT 200`,
         );
-        res.json({ items: rows, reward_amounts: REWARD_AMOUNTS, web_url: WEB_URL });
+        res.json({ items: rows, commission_rate: 0.05, web_url: WEB_URL });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -692,7 +691,7 @@ router.get('/admin/rewards', requireAffiliatePortal, verifyAdmin, async (req, re
              LIMIT 200`,
             [status],
         );
-        res.json({ items: rows, amounts: REWARD_AMOUNTS });
+        res.json({ items: rows, commission_rate: 0.05 });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -743,73 +742,18 @@ router.patch('/admin/rewards/:id', requireAffiliatePortal, verifyAdmin, async (r
 });
 
 /**
- * Admin: credit affiliate if attribution exists for phone / visitor.
- * Used from inspections / deals / waitlist "Credit affiliate" buttons.
+ * Connector CPA credit is frozen. Historical affiliate_rewards rows are unchanged.
+ * Closer pay is admin deal close @ 5% (POST /admin/deals/:id/close).
  */
 router.post('/admin/credit', requireAffiliatePortal, verifyAdmin, async (req, res) => {
-    try {
-        const {
-            phone,
-            visitor_key,
-            event_type = 'inspection',
-            entity_id,
-            notes,
-            amount_ngn,
-        } = req.body || {};
-
-        if (!phone && !visitor_key) {
-            return res.status(400).json({ error: 'phone or visitor_key required' });
-        }
-        if (!['inspection', 'close', 'listing_live'].includes(event_type)) {
-            return res.status(400).json({ error: 'event_type must be inspection|close|listing_live' });
-        }
-
-        const result = await creditAffiliateReward({
-            phone,
-            visitorKey: visitor_key,
-            eventType: event_type,
-            entityId: entity_id,
-            notes,
-            amountNgn: amount_ngn,
-            autoCreate: true,
-        });
-
-        if (!result.created && result.reason === 'no_attribution') {
-            return res.status(404).json({ error: 'No affiliate attribution for this phone/visitor', ...result });
-        }
-        res.json(result);
-    } catch (err) {
-        console.error('[affiliates] credit', err.message);
-        res.status(500).json({ error: err.message });
-    }
+    res.status(410).json({
+        error: 'Connector CPA credit is retired. Close assigned deals at 5% of recorded transaction_amount.',
+        reason: 'cpa_frozen',
+    });
 });
 
-/**
- * Internal hook: auto-create pending reward on inspection booked.
- * Called from scheduler/agency if easy — safe no-op when no attribution.
- */
 router.post('/internal/hook-inspection', requireAffiliatePortal, async (req, res) => {
-    // Allow admin token OR proxy secret for internal callers
-    const adminOk = req.headers['x-admin-token'] === ADMIN_TOKEN;
-    const proxySecret = process.env.PROXY_SECRET;
-    const proxyOk = proxySecret && req.headers['x-proxy-secret'] === proxySecret;
-    if (!adminOk && !proxyOk) {
-        return res.status(403).json({ error: 'Forbidden' });
-    }
-
-    try {
-        const result = await creditAffiliateReward({
-            phone: req.body?.phone,
-            visitorKey: req.body?.visitor_key,
-            eventType: 'inspection',
-            entityId: req.body?.appointment_id || req.body?.entity_id,
-            notes: req.body?.notes || 'Auto: inspection booked',
-            autoCreate: true,
-        });
-        res.json({ ok: true, ...result });
-    } catch (err) {
-        res.status(500).json({ error: err.message });
-    }
+    res.status(410).json({ ok: false, reason: 'cpa_frozen' });
 });
 
 // --- REALTOR AFFILIATE PROGRAM ROUTES ---
@@ -830,19 +774,76 @@ router.get('/admin/deals', requireAffiliatePortal, verifyAdmin, async (req, res)
 });
 
 // POST /affiliates/admin/deals
+// Allocate a real buyer brief to an approved realtor affiliate (5% closer path).
+// Not listing allocation. Not Inner Circle / ESV / agency assign.
 router.post('/admin/deals', requireAffiliatePortal, verifyAdmin, async (req, res) => {
     try {
-        const { affiliate_id, lead_name, lead_phone, lead_email, notes } = req.body;
-        if (!affiliate_id || !lead_name) return res.status(400).json({ error: 'affiliate_id and lead_name required' });
-        
-        const { rows } = await pool.query(
-            `INSERT INTO affiliate_deals (affiliate_id, lead_name, lead_phone, lead_email, notes, status)
-             VALUES ($1, $2, $3, $4, $5, 'assigned') RETURNING *`,
-            [affiliate_id, lead_name, lead_phone, lead_email, notes]
+        const { affiliate_id, lead_id, lead_name, lead_phone, lead_email, notes } = req.body || {};
+        if (!affiliate_id) return res.status(400).json({ error: 'affiliate_id required' });
+        const name = String(lead_name || '').trim();
+        const phone = String(lead_phone || '').trim() || null;
+        const email = String(lead_email || '').trim() || null;
+        const briefId = lead_id != null && String(lead_id).trim() ? String(lead_id).trim() : null;
+        if (!name) return res.status(400).json({ error: 'lead_name required' });
+        if (!briefId && !phone) {
+            return res.status(400).json({
+                error: 'Pick a real buyer brief (lead_id) or include the buyer phone. Do not type a fake listing.',
+            });
+        }
+
+        const { rows: affRows } = await pool.query(
+            `SELECT id, status, name FROM affiliates WHERE id = $1`,
+            [affiliate_id],
         );
-        // Increment lead count on affiliate
-        await pool.query(`UPDATE affiliates SET lead_count = lead_count + 1 WHERE id = $1`, [affiliate_id]);
+        const affiliate = affRows[0];
+        if (!affiliate) return res.status(404).json({ error: 'Affiliate not found' });
+        if (affiliate.status !== 'active') {
+            return res.status(400).json({
+                error: 'Only approved (active) realtor affiliates can receive buyer briefs',
+            });
+        }
+
+        if (briefId) {
+            const { rows: open } = await pool.query(
+                `SELECT id FROM affiliate_deals
+                 WHERE lead_id = $1 AND status IN ('assigned', 'verifying')
+                 LIMIT 1`,
+                [briefId],
+            );
+            if (open[0]) {
+                return res.status(409).json({
+                    error: 'This buyer already has an open affiliate brief',
+                    deal_id: open[0].id,
+                });
+            }
+        }
+
+        const { rows } = await pool.query(
+            `INSERT INTO affiliate_deals (affiliate_id, lead_id, lead_name, lead_phone, lead_email, notes, status)
+             VALUES ($1, $2, $3, $4, $5, $6, 'assigned') RETURNING *`,
+            [affiliate_id, briefId, name, phone, email, notes || null],
+        );
+        await pool.query(`UPDATE affiliates SET lead_count = COALESCE(lead_count, 0) + 1 WHERE id = $1`, [affiliate_id]);
         res.json({ deal: rows[0] });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// POST /affiliates/admin/deals/:dealId/match-property
+router.post('/admin/deals/:dealId/match-property', requireAffiliatePortal, verifyAdmin, async (req, res) => {
+    try {
+        const { property_id } = req.body || {};
+        if (!property_id) return res.status(400).json({ error: 'property_id required' });
+        const { rowCount } = await pool.query(
+            `UPDATE affiliate_deals
+             SET property_id = $1,
+                 status = CASE WHEN status = 'assigned' THEN 'verifying' ELSE status END
+             WHERE id = $2 AND status IN ('assigned', 'verifying')`,
+            [String(property_id).trim(), req.params.dealId],
+        );
+        if (rowCount === 0) return res.status(404).json({ error: 'Deal not found or already closed' });
+        res.json({ success: true });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -874,32 +875,31 @@ router.post('/admin/deals/:dealId/close', requireAffiliatePortal, verifyAdmin, a
         const { transaction_amount } = req.body;
         if (!transaction_amount) return res.status(400).json({ error: 'transaction_amount required' });
         
-        const commission_amount = transaction_amount * 0.05; // 5% commission
-        
-        // 1. Mark deal as closed
+        const commission_amount = Number(transaction_amount) * 0.05;
+
         const { rows } = await pool.query(
-            `UPDATE affiliate_deals SET status = 'closed', closed_at = NOW(), commission_amount = $1
-             WHERE id = $2 RETURNING affiliate_id`,
-            [commission_amount, dealId]
+            `UPDATE affiliate_deals
+             SET status = 'closed', closed_at = NOW(),
+                 commission_amount = $1, transaction_amount = $2
+             WHERE id = $3 RETURNING affiliate_id`,
+            [commission_amount, transaction_amount, dealId]
         );
         if (rows.length === 0) return res.status(404).json({ error: 'Deal not found' });
-        
+
         const affiliate_id = rows[0].affiliate_id;
-        
-        // 2. Add reward to affiliate_rewards
+
         await pool.query(
-            `INSERT INTO affiliate_rewards (id, affiliate_id, event_type, amount_ngn, status, deal_id, deal_status)
-             VALUES (gen_random_uuid(), $1, 'deal_closed', $2, 'pending', $3, 'closed')`,
-            [affiliate_id, commission_amount, dealId]
+            `INSERT INTO affiliate_rewards (id, affiliate_id, event_type, amount_ngn, status, deal_id, deal_status, notes)
+             VALUES (gen_random_uuid(), $1, 'deal_closed', $2, 'pending', $3, 'closed', $4)`,
+            [affiliate_id, commission_amount, dealId, `5% of recorded ${transaction_amount}`]
         );
-        
-        // 3. Update affiliate stats
+
         await pool.query(
             `UPDATE affiliates SET deals_closed = deals_closed + 1, total_earned_ngn = total_earned_ngn + $1 WHERE id = $2`,
             [commission_amount, affiliate_id]
         );
-        
-        res.json({ success: true, commission_amount });
+
+        res.json({ success: true, commission_amount, transaction_amount, commission_rate: 0.05 });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }

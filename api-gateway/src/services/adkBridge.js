@@ -7,7 +7,7 @@
 const ADK_BASE = (
     process.env.PROPA_ADK_BASE ||
     process.env.ADK_BASE_URL ||
-    'https://propabridge-adk-480235407496.us-central1.run.app'
+    'https://adk.propabridge.com'
 ).replace(/\/+$/, '');
 
 const ADK_SECRET =
@@ -72,7 +72,69 @@ async function recordOpsOutboundInAdkSession({
     }
 }
 
+/**
+ * Soft-send Needs info / Rejected WhatsApp via ADK (From memory + Twilio).
+ * Returns ADK JSON; never throws.
+ */
+async function sendListingDecisionNotifyViaAdk({
+    phone,
+    decision,
+    reason,
+    title = null,
+    area = null,
+    captureUrl = null,
+    nextAction = null,
+    allowRelist = null,
+} = {}) {
+    if (!phone || !reason || !decision) {
+        return { ok: false, skipped: true, reason: 'missing_phone_decision_or_reason' };
+    }
+    const url = `${ADK_BASE}/api/internal/listing-decision/notify`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    try {
+        const res = await fetch(url, {
+            method: 'POST',
+            headers: {
+                'content-type': 'application/json',
+                'x-adk-secret': ADK_SECRET,
+            },
+            body: JSON.stringify({
+                phone,
+                decision,
+                reason,
+                title: title || undefined,
+                area: area || undefined,
+                capture_url: captureUrl || undefined,
+                next_action: nextAction || undefined,
+                allow_relist: allowRelist == null ? undefined : Boolean(allowRelist),
+            }),
+            signal: controller.signal,
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+            console.warn(
+                '[adkBridge] listing-decision/notify failed',
+                res.status,
+                data?.error || data?.detail || '',
+            );
+            return {
+                ok: false,
+                status: res.status,
+                error: data?.error || data?.detail || res.statusText,
+            };
+        }
+        return { ok: Boolean(data?.ok), ...data };
+    } catch (err) {
+        console.warn('[adkBridge] listing-decision/notify error:', err.message || err);
+        return { ok: false, error: err.message || 'listing-decision notify failed' };
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
 module.exports = {
     ADK_BASE,
     recordOpsOutboundInAdkSession,
+    sendListingDecisionNotifyViaAdk,
 };

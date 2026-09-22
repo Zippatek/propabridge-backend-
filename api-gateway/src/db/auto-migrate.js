@@ -713,27 +713,55 @@ async function ensurePaymentInfra() {
  * allow the GCS bucket host, the canonical CDN host, and Unsplash. Additive +
  * idempotent — safe on every boot. NOT VALID so legacy rows are never rejected.
  */
+/**
+ * The allowlist above predates the move to CloudFront. It was written for the
+ * GCS era and never learned about the active CDN, so every insert of a
+ * CloudFront URL failed with a check-constraint violation — which is why
+ * capture photos never reached the gallery on any listing: the capture sync
+ * only warns when its insert throws. The constraint is rebuilt on every boot
+ * from the hosts the app is actually configured to serve.
+ */
+function mediaUrlPrefixes() {
+    const prefixes = [
+        'https://storage.googleapis.com/',
+        'https://cdn.propabridge.com/',
+        'https://images.unsplash.com/',
+    ];
+    const add = (value) => {
+        const raw = String(value || '').trim();
+        if (!raw) return;
+        const host = raw.replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
+        // Hostnames only — anything else would be going straight into DDL.
+        if (!/^[a-z0-9.-]+$/i.test(host)) return;
+        const prefix = `https://${host}/`;
+        if (!prefixes.includes(prefix)) prefixes.push(prefix);
+    };
+    add(process.env.CDN_DOMAIN);
+    add(process.env.S3_PUBLIC_BASE);
+    add(process.env.MEDIA_PUBLIC_BASE);
+    if (process.env.S3_BUCKET && process.env.AWS_REGION) {
+        add(`${process.env.S3_BUCKET}.s3.${process.env.AWS_REGION}.amazonaws.com`);
+    }
+    return prefixes;
+}
+
 async function ensurePropertyMediaUrlConstraint() {
     const client = await pool.connect();
     try {
         await client.query(
             `ALTER TABLE IF EXISTS property_media DROP CONSTRAINT IF EXISTS cdn_url_only;`
         ).catch(() => {});
+        const check = mediaUrlPrefixes()
+            .map((p) => `url LIKE '${p}%'`)
+            .join(' OR ');
         await client.query(`
             DO $$
             BEGIN
-                IF to_regclass('public.property_media') IS NOT NULL
-                   AND NOT EXISTS (
-                       SELECT 1 FROM pg_constraint
-                       WHERE conname = 'property_media_public_url'
-                         AND conrelid = 'public.property_media'::regclass
-                   ) THEN
+                IF to_regclass('public.property_media') IS NOT NULL THEN
+                    ALTER TABLE property_media
+                        DROP CONSTRAINT IF EXISTS property_media_public_url;
                     ALTER TABLE property_media ADD CONSTRAINT property_media_public_url
-                        CHECK (
-                            url LIKE 'https://storage.googleapis.com/%'
-                            OR url LIKE 'https://cdn.propabridge.com/%'
-                            OR url LIKE 'https://images.unsplash.com/%'
-                        ) NOT VALID;
+                        CHECK (${check}) NOT VALID;
                 END IF;
             END $$;
         `).catch((e) => console.error('[Startup] property_media url constraint add skipped (non-fatal):', e.message));
@@ -916,6 +944,41 @@ async function ensureListingVerificationImagerySource() {
                 );
         `).catch((e) =>
             console.error('[Startup] listing_verifications imagery_source_check skipped (non-fatal):', e.message)
+        );
+    } finally {
+        client.release();
+    }
+}
+
+/**
+ * Agency / WhatsApp UI taxonomy (finished, semi_finished, …) must not 500 when a
+ * write path forgets to map to physical stages. Accept both sets; app code still
+ * maps UI → physical for fraud / geospatial consumers.
+ */
+async function ensureListingVerificationConstructionStatus() {
+    const client = await pool.connect();
+    try {
+        await client.query(
+            `ALTER TABLE IF EXISTS listing_verifications
+                DROP CONSTRAINT IF EXISTS listing_verifications_construction_status_check;`
+        ).catch(() => {});
+
+        await client.query(`
+            ALTER TABLE IF EXISTS listing_verifications
+                ADD CONSTRAINT listing_verifications_construction_status_check
+                CHECK (
+                    construction_status IS NULL OR construction_status IN (
+                        'bare_land', 'excavation', 'foundation', 'walling',
+                        'roofing', 'finishing', 'completed',
+                        'finished', 'semi_finished', 'under_construction',
+                        'off_plan', 'plots'
+                    )
+                );
+        `).catch((e) =>
+            console.error(
+                '[Startup] listing_verifications construction_status_check skipped (non-fatal):',
+                e.message,
+            )
         );
     } finally {
         client.release();
@@ -1114,7 +1177,9 @@ async function ensureAuthenticatedCapturesInfra() {
             ALTER TABLE authenticated_captures
                 ADD COLUMN IF NOT EXISTS invite_sent_at TIMESTAMPTZ,
                 ADD COLUMN IF NOT EXISTS nudge_sent_at TIMESTAMPTZ,
-                ADD COLUMN IF NOT EXISTS seller_phone VARCHAR;
+                ADD COLUMN IF NOT EXISTS seller_phone VARCHAR,
+                ADD COLUMN IF NOT EXISTS requested_items JSONB,
+                ADD COLUMN IF NOT EXISTS collected_fields JSONB NOT NULL DEFAULT '{}'::jsonb;
         `);
         await client.query(`
             CREATE INDEX IF NOT EXISTS idx_auth_captures_nudge
@@ -1200,6 +1265,27 @@ async function ensureIntakeOutreachInfra() {
             CREATE INDEX IF NOT EXISTS idx_wa_inbound_receipts_received
                 ON wa_inbound_receipts (last_received_at DESC);
         `).catch(() => {});
+        // Widen kind CHECK for VOS decision + AI auto-notify (idempotent).
+        await client.query(`
+            ALTER TABLE intake_outreach_events
+                DROP CONSTRAINT IF EXISTS intake_outreach_events_kind_check;
+        `).catch(() => {});
+        await client.query(`
+            ALTER TABLE intake_outreach_events
+                ADD CONSTRAINT intake_outreach_events_kind_check
+                CHECK (kind IN (
+                    'capture_request',
+                    'missing_info',
+                    'capture_nudge',
+                    'price_suggest',
+                    'agency_invite',
+                    'needs_info_decision',
+                    'rejected_decision',
+                    'ai_needs_info'
+                ));
+        `).catch((e) => {
+            console.warn('[Startup] outreach kind CHECK widen skipped:', e.message);
+        });
         await client.query('COMMIT');
     } catch (e) {
         await client.query('ROLLBACK').catch(() => {});
@@ -1210,11 +1296,11 @@ async function ensureIntakeOutreachInfra() {
 }
 
 /**
- * Affiliate Network + Demand Desk drift healer (additive only).
- * Full schema lives in 050_affiliate_demand_os.sql; this covers the hot columns
+ * Partner Network + Demand Desk drift healer (additive only).
+ * Full schema lives in 050_partner_demand_os.sql; this covers the hot columns
  * if an earlier migration abort skipped 050.
  */
-async function ensureAffiliateDemandOs() {
+async function ensurePartnerDemandOs() {
     const client = await pool.connect();
     try {
         await client.query('BEGIN');
@@ -1226,7 +1312,7 @@ async function ensureAffiliateDemandOs() {
             ALTER TABLE IF EXISTS agencies
                 ADD COLUMN IF NOT EXISTS service_areas JSONB NOT NULL DEFAULT '[]'::jsonb;
         `);
-        // pending status for public affiliate applications (idempotent)
+        // pending status for public partner applications (idempotent)
         await client.query(`
             DO $$ BEGIN
                 ALTER TABLE affiliates DROP CONSTRAINT IF EXISTS affiliates_status_check;
@@ -1248,7 +1334,67 @@ async function ensureAffiliateDemandOs() {
         await client.query('COMMIT');
     } catch (e) {
         await client.query('ROLLBACK').catch(() => {});
-        console.error('[Startup] affiliate/demand OS safeguard skipped (non-fatal):', e.message);
+        console.error('[Startup] partner/demand OS safeguard skipped (non-fatal):', e.message);
+    } finally {
+        client.release();
+    }
+}
+
+/**
+ * Closer 5% ledger: widen affiliate_rewards.event_type for deal_closed,
+ * store recorded consideration on affiliate_deals. Does not drop CPA history.
+ */
+async function ensureAffiliateCloserLedger() {
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        await client.query(`
+            ALTER TABLE IF EXISTS affiliate_deals
+                ADD COLUMN IF NOT EXISTS transaction_amount DECIMAL(15,2);
+        `);
+        await client.query(`
+            ALTER TABLE IF EXISTS affiliate_deals
+                ADD COLUMN IF NOT EXISTS lead_id VARCHAR(80);
+        `);
+        await client.query(`
+            ALTER TABLE IF EXISTS affiliates
+                ADD COLUMN IF NOT EXISTS coverage_areas TEXT[];
+        `);
+        await client.query(`
+            CREATE INDEX IF NOT EXISTS idx_affiliate_deals_lead_id
+                ON affiliate_deals (lead_id)
+                WHERE lead_id IS NOT NULL;
+        `);
+        await client.query(`
+            DO $$
+            DECLARE
+                r RECORD;
+            BEGIN
+                IF to_regclass('public.affiliate_rewards') IS NULL THEN
+                    RETURN;
+                END IF;
+                FOR r IN
+                    SELECT c.conname
+                    FROM pg_constraint c
+                    JOIN pg_class t ON c.conrelid = t.oid
+                    WHERE t.relname = 'affiliate_rewards'
+                      AND c.contype = 'c'
+                      AND pg_get_constraintdef(c.oid) ILIKE '%event_type%'
+                LOOP
+                    EXECUTE format('ALTER TABLE affiliate_rewards DROP CONSTRAINT IF EXISTS %I', r.conname);
+                END LOOP;
+                ALTER TABLE affiliate_rewards
+                    ADD CONSTRAINT affiliate_rewards_event_type_check
+                    CHECK (event_type IN (
+                        'click', 'wa_start', 'signup', 'inspection', 'close',
+                        'listing_live', 'deal_closed'
+                    ));
+            END $$;
+        `);
+        await client.query('COMMIT');
+    } catch (e) {
+        await client.query('ROLLBACK').catch(() => {});
+        console.error('[Startup] affiliate closer ledger safeguard skipped (non-fatal):', e.message);
     } finally {
         client.release();
     }
@@ -1260,6 +1406,29 @@ async function ensureAffiliateDemandOs() {
  * columns; admin /scheduler/remind then failed with "no lead_phone".
  * Idempotent — safe on every boot. Returns { healed }.
  */
+
+async function ensurePageEventsTable() {
+    const client = await pool.connect();
+    try {
+        await client.query(`
+            CREATE TABLE IF NOT EXISTS page_events (
+                id SERIAL PRIMARY KEY,
+                event VARCHAR(255) NOT NULL,
+                session_id VARCHAR(255),
+                properties JSONB DEFAULT '{}'::jsonb,
+                created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+            );
+        `);
+        await client.query(`CREATE INDEX IF NOT EXISTS idx_page_events_event ON page_events(event);`).catch(()=>{});
+        await client.query(`CREATE INDEX IF NOT EXISTS idx_page_events_created_at ON page_events(created_at);`).catch(()=>{});
+        await client.query(`CREATE INDEX IF NOT EXISTS idx_page_events_session_id ON page_events(session_id);`).catch(()=>{});
+    } catch (e) {
+        console.warn('[Migrate] ensurePageEventsTable failed (pg-mem?):', e.message);
+    } finally {
+        client.release();
+    }
+}
+
 async function healAppointmentLeadPhones() {
     const client = await pool.connect();
     try {
@@ -1318,13 +1487,27 @@ async function ensureSatelliteVisionCacheColumns() {
                 ADD COLUMN IF NOT EXISTS satellite_vision_result JSONB,
                 ADD COLUMN IF NOT EXISTS satellite_vision_at TIMESTAMPTZ,
                 ADD COLUMN IF NOT EXISTS footprint_check_result JSONB,
-                ADD COLUMN IF NOT EXISTS footprint_check_at TIMESTAMPTZ;
+                ADD COLUMN IF NOT EXISTS footprint_check_at TIMESTAMPTZ,
+                ADD COLUMN IF NOT EXISTS sentinel_temporal_result JSONB,
+                ADD COLUMN IF NOT EXISTS sentinel_temporal_at TIMESTAMPTZ,
+                ADD COLUMN IF NOT EXISTS anomaly_checks_at TIMESTAMPTZ,
+                ADD COLUMN IF NOT EXISTS location_accuracy JSONB,
+                ADD COLUMN IF NOT EXISTS location_accuracy_at TIMESTAMPTZ;
         `);
     } catch (e) {
         console.error('[Startup] satellite vision cache columns skipped (non-fatal):', e.message);
     } finally {
         client.release();
     }
+}
+
+/**
+ * Admin-togglable feature flags (Earth Engine cost control, etc.).
+ * Additive only — empty table means env defaults apply.
+ */
+async function ensurePlatformSettingsTable() {
+    const { ensurePlatformSettingsTable: ensure } = require('../services/platformSettings');
+    return ensure();
 }
 
 /**
@@ -1350,7 +1533,7 @@ async function ensureLocationIntelColumn() {
     }
 }
 
-/** Unified account: affiliates.user_id + agency_members (migration 055). */
+/** Unified account: partners.user_id + agency_members (migration 055). */
 /**
  * Ensure users.status exists (active | unsubscribed).
  * schema.sql defines it, but older prod DBs never received the column —
@@ -1393,7 +1576,7 @@ async function ensureUnifiedAccountLinks() {
                 ADD COLUMN IF NOT EXISTS user_id UUID REFERENCES users(id) ON DELETE SET NULL;
         `);
         await client.query(`
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_affiliates_user_id
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_partners_user_id
                 ON affiliates (user_id) WHERE user_id IS NOT NULL;
         `).catch(() => {});
         await client.query(`
@@ -1423,12 +1606,12 @@ async function ensureUnifiedAccountLinks() {
                 ON agency_members (agency_id) WHERE status = 'active';
         `).catch(() => {});
 
-        // Staged account upgrades (Affiliate reuse affiliates.status; Agency uses this table)
+        // Staged account upgrades (Partner reuse partners.status; Agency uses this table)
         await client.query(`
             CREATE TABLE IF NOT EXISTS account_upgrade_requests (
                 id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 user_id       UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                stage         TEXT NOT NULL CHECK (stage IN ('affiliate', 'agency')),
+                stage         TEXT NOT NULL CHECK (stage IN ('partner', 'agency')),
                 status        TEXT NOT NULL DEFAULT 'pending'
                                   CHECK (status IN ('pending', 'approved', 'rejected')),
                 company_name  TEXT,
@@ -1451,7 +1634,7 @@ async function ensureUnifiedAccountLinks() {
                 WHERE status = 'pending';
         `).catch(() => {});
 
-        // Legacy backfill: link active affiliates → users by email when free
+        // Legacy backfill: link active partners → users by email when free
         await client.query(`
             UPDATE affiliates p
             SET user_id = u.id, updated_at = NOW()
@@ -1461,9 +1644,9 @@ async function ensureUnifiedAccountLinks() {
               AND LOWER(p.email) = LOWER(u.email)
               AND p.status IN ('pending', 'invited', 'active')
               AND NOT EXISTS (
-                SELECT 1 FROM affiliates p2 WHERE p2.user_id = u.id
+                SELECT 1 FROM partners p2 WHERE p2.user_id = u.id
               );
-        `).catch((e) => console.warn('[Startup] affiliate user_id backfill:', e.message));
+        `).catch((e) => console.warn('[Startup] partner user_id backfill:', e.message));
 
         // Legacy backfill: agency owners by matching login email (active)
         await client.query(`
@@ -1863,16 +2046,88 @@ async function verificationCoverageSnapshot() {
     }
 }
 
+/**
+ * Media provenance hash table + capture gallery confirm columns (migration 063).
+ */
+async function ensureMediaProvenanceAndGallery() {
+    const client = await pool.connect();
+    try {
+        await client.query(`
+            CREATE TABLE IF NOT EXISTS media_content_hashes (
+                content_hash     TEXT PRIMARY KEY,
+                perceptual_hash  TEXT,
+                listing_id       TEXT,
+                url              TEXT,
+                capture_id       UUID,
+                shot_kind        TEXT,
+                exif_gps_lat     DOUBLE PRECISION,
+                exif_gps_lng     DOUBLE PRECISION,
+                created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+        `);
+        await client.query(`
+            CREATE INDEX IF NOT EXISTS idx_mch_perceptual
+                ON media_content_hashes (perceptual_hash)
+                WHERE perceptual_hash IS NOT NULL;
+        `).catch(() => {});
+        await client.query(`
+            CREATE INDEX IF NOT EXISTS idx_mch_listing
+                ON media_content_hashes (listing_id)
+                WHERE listing_id IS NOT NULL;
+        `).catch(() => {});
+
+        await client.query(`
+            ALTER TABLE IF EXISTS property_media
+                ADD COLUMN IF NOT EXISTS source VARCHAR(32),
+                ADD COLUMN IF NOT EXISTS capture_id UUID,
+                ADD COLUMN IF NOT EXISTS content_hash TEXT,
+                ADD COLUMN IF NOT EXISTS perceptual_hash TEXT,
+                ADD COLUMN IF NOT EXISTS public_ok BOOLEAN DEFAULT TRUE,
+                ADD COLUMN IF NOT EXISTS gallery_confirmed_at TIMESTAMPTZ,
+                ADD COLUMN IF NOT EXISTS gallery_confirmed_by TEXT;
+        `);
+        await client.query(`
+            UPDATE property_media
+               SET source = COALESCE(source, 'legacy'),
+                   public_ok = COALESCE(public_ok, TRUE)
+             WHERE source IS NULL OR public_ok IS NULL;
+        `).catch(() => {});
+
+        await client.query(`
+            ALTER TABLE IF EXISTS authenticated_captures
+                ADD COLUMN IF NOT EXISTS challenge_nonce TEXT,
+                ADD COLUMN IF NOT EXISTS challenge_expires_at TIMESTAMPTZ,
+                ADD COLUMN IF NOT EXISTS used_nonces JSONB DEFAULT '[]'::jsonb;
+        `);
+
+        await client.query(`
+            ALTER TABLE IF EXISTS verification_documents
+                ADD COLUMN IF NOT EXISTS ocr_result JSONB,
+                ADD COLUMN IF NOT EXISTS ocr_at TIMESTAMPTZ,
+                ADD COLUMN IF NOT EXISTS document_kind TEXT;
+        `).catch(() => {});
+
+        return { ok: true };
+    } catch (e) {
+        console.error('[Startup] media provenance safeguard skipped (non-fatal):', e.message);
+        return { ok: false, error: e.message };
+    } finally {
+        client.release();
+    }
+}
+
 module.exports = {
     runStartupMigrations,
     ensurePinProvenance,
     ensureFieldJobQaGate,
     ensureVerificationOutcomes,
     ensureAppointmentNoShowStatus,
+    ensureMediaProvenanceAndGallery,
     verificationCoverageSnapshot,
     ensurePropertyTypeTaxonomy,
     ensureListingVerificationPropertyType,
     ensureListingVerificationImagerySource,
+    ensureListingVerificationConstructionStatus,
     ensureNeighborhoodVerification,
     ensurePropertiesPropertyIdColumn,
     ensureAgencyIdentityColumns,
@@ -1889,11 +2144,14 @@ module.exports = {
     ensureFieldJobsInfra,
     ensureAuthenticatedCapturesInfra,
     ensureIntakeOutreachInfra,
-    ensureAffiliateDemandOs,
+    ensurePartnerDemandOs,
+    ensureAffiliateCloserLedger,
     ensureLocationIntelColumn,
     ensureSatelliteVisionCacheColumns,
+    ensurePlatformSettingsTable,
     ensureUsersStatusColumn,
     ensureUnifiedAccountLinks,
     ensureListingPricingDetails,
+    ensurePageEventsTable,
     healAppointmentLeadPhones,
 };

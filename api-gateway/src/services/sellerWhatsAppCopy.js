@@ -44,6 +44,60 @@ function buildMissingInfoMessage({ listingTitle, location, missingLines, capture
     return body.join('\n');
 }
 
+function _decisionHeadline(listingTitle, location) {
+    const t = String(listingTitle || '').trim();
+    const a = String(location || '').trim();
+    if (t && a && !t.toLowerCase().includes(a.toLowerCase())) return `${t} — ${a}`;
+    return t || a || 'your listing';
+}
+
+/** Short VOS Needs-info WhatsApp: title · reason · next action. */
+function buildNeedsInfoDecisionMessage({
+    listingTitle,
+    location,
+    reason,
+    captureUrl,
+    nextAction,
+}) {
+    const why = String(reason || '').trim();
+    if (!why) throw new Error('reason required');
+    let action = String(nextAction || '').trim();
+    if (!action) {
+        action = captureUrl
+            ? 'Open your link and send only what’s missing.'
+            : 'Reply on WhatsApp with the missing detail, or update the listing and tell us when done.';
+    }
+    const lines = [
+        _decisionHeadline(listingTitle, location),
+        `Needs info: ${why}`,
+        `Next: ${action}`,
+    ];
+    if (captureUrl) lines.push(String(captureUrl));
+    lines.push('— Propabridge Ops (notification only; not Propa AI)');
+    return lines.join('\n');
+}
+
+/** Short VOS Rejected WhatsApp: title · reason · closed (+ optional list-again). */
+function buildRejectedDecisionMessage({
+    listingTitle,
+    location,
+    reason,
+    allowRelist = true,
+}) {
+    const why = String(reason || '').trim();
+    if (!why) throw new Error('reason required');
+    const lines = [
+        _decisionHeadline(listingTitle, location),
+        `Not approved: ${why}`,
+        'This listing is closed.',
+    ];
+    if (allowRelist) {
+        lines.push('Want to list again with corrected details? Reply on WhatsApp.');
+    }
+    lines.push('— Propabridge Ops (notification only; not Propa AI)');
+    return lines.join('\n');
+}
+
 function buildCaptureReminderMessage({ listingTitle, location, captureUrl }) {
     const where = listingTitle || location || 'your property';
     return [
@@ -79,8 +133,9 @@ function buildAgencyInviteMessage({ agencyName, listingCount, inviteUrl }) {
 }
 
 /**
- * Non-accusatory market-price suggestion for sellers.
+ * Non-accusatory Propabridge Price Opinion for sellers.
  * Admin-triggered only — never auto-spam.
+ * Includes band + plain-English reason (comps), never claims Red Book status.
  */
 function buildPriceSuggestionMessage({
     listingTitle,
@@ -89,23 +144,44 @@ function buildPriceSuggestionMessage({
     suggestedRangeLabel,
     sampleSize,
     periodHint,
+    reasonLine,
+    gapPct,
+    direction,
+    confidence,
 }) {
     const where = listingTitle || location || 'your listing';
     const ask = askingLabel || 'your current ask';
     const range = suggestedRangeLabel || 'a tighter band for that area';
     const sampleBit =
         sampleSize != null && Number(sampleSize) > 0
-            ? ` (based on ${sampleSize} similar listing${Number(sampleSize) === 1 ? '' : 's'} on Propabridge)`
+            ? ` (${sampleSize} similar listing${Number(sampleSize) === 1 ? '' : 's'} on Propabridge)`
             : '';
     const period = periodHint ? ` ${periodHint}` : '';
+    const confBit =
+        confidence && confidence !== 'unmeasured'
+            ? ` Our confidence in this read is ${confidence}.`
+            : '';
+    const gapBit =
+        gapPct != null && direction === 'above'
+            ? ` That puts the ask about ${Math.abs(gapPct)}% above our mid comps.`
+            : gapPct != null && direction === 'below'
+              ? ` That puts the ask about ${Math.abs(gapPct)}% below our mid comps.`
+              : '';
+    const reason =
+        reasonLine ||
+        `Similar homes in this area typically ask around ${range}${period}${sampleBit}.`;
+
     return [
-        'Propabridge — quick price check',
+        'Propabridge — price opinion',
         '',
-        `For ${where}, buyers in this area are usually looking around ${range}${period}${sampleBit}.`,
+        `For ${where}:`,
+        reason,
         '',
-        `Your current ask is ${ask}. If you can adjust closer to that range, the listing tends to get more serious enquiries.`,
+        `Our read: ${range}${period}.${confBit}${gapBit}`,
         '',
-        'No pressure — reply with a new ask if you want us to update it, or tell us if the price is firm (e.g. unit rate, short-let, or special terms).',
+        `Your current ask is ${ask}. If you can move closer to that band, listings tend to get more serious enquiries.`,
+        '',
+        'This is a Propabridge Price Opinion (comparable-based), not a formal surveyor valuation. Reply with a new ask if you want us to update it, or tell us if the price is firm (unit rate, short-let, or special terms).',
         '',
         '— Propabridge Ops (notification only; not Propa AI)',
     ].join('\n');
@@ -117,4 +193,6 @@ module.exports = {
     buildCaptureReminderMessage,
     buildAgencyInviteMessage,
     buildPriceSuggestionMessage,
+    buildNeedsInfoDecisionMessage,
+    buildRejectedDecisionMessage,
 };

@@ -49,9 +49,15 @@ app.use(express.urlencoded({ extended: true, limit: '15mb' }));
 // Prevent HTTP Param Pollution
 app.use(hpp());
 
-// Enforce HTTPS
+// Enforce HTTPS (Cloud Run terminates TLS). Behind AWS ALB :80 the load balancer
+// overwrites X-Forwarded-Proto to "http" even when CloudFront viewers use HTTPS,
+// so skip this redirect when DISABLE_HTTPS_REDIRECT=true (ECS dual-run).
 app.use((req, res, next) => {
-  if (process.env.NODE_ENV === 'production' && req.headers['x-forwarded-proto'] !== 'https') {
+  if (
+    process.env.NODE_ENV === 'production' &&
+    process.env.DISABLE_HTTPS_REDIRECT !== 'true' &&
+    req.headers['x-forwarded-proto'] !== 'https'
+  ) {
     return res.redirect(`https://${req.get('host')}${req.url}`);
   }
   next();
@@ -61,7 +67,7 @@ app.use((req, res, next) => {
 //
 // Cloud Run dashboard Route Handlers share one egress IP. The old global
 // 100/15min IP bucket returned 429 across ALL proxied traffic at once
-// (admin pages, /api/account/capabilities, upgrade/affiliate|agency, settings).
+// (admin pages, /api/account/capabilities, upgrade/partner|agency, settings).
 //
 // Trusted dashboard hops (valid x-admin-token or x-proxy-secret) SKIP the
 // IP limiter entirely — auth already gates those routes. Public anonymous
@@ -91,18 +97,22 @@ const publicLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'Too many requests, please try again later.' },
+  // Cloud Run / Express 5: disable IPv6 keyGenerator validation that aborts boot
+  // on express-rate-limit ≥8.2 when using a custom req.ip key.
   validate: { xForwardedForHeader: false, trustProxy: false, keyGeneratorIpFallback: false },
   keyGenerator: (req) => req.ip || 'anonymous',
 });
 
 app.use((req, res, next) => {
   const p = req.path || '';
-  // Skip health + public affiliate attribution so Cloud Run SSR (shared egress)
+  // Skip health + public partner attribution so Cloud Run SSR (shared egress)
   // cannot silently drop /r/{code} click events.
   if (
     p === '/health' ||
     p.startsWith('/health/') ||
-    p.startsWith('/affiliates/public/')
+    p.startsWith('/partners/public/') ||
+    p.startsWith('/affiliates/public/') ||
+    p.startsWith('/verification-orders')
   ) {
     return next();
   }
@@ -156,6 +166,8 @@ app.use('/contact-messages', require('./routes/contact-messages'));
 app.use('/events', require('./routes/events'));
 app.use('/pending-listings', require('./routes/pending-listings'));
 app.use('/internal/wa-inbound-receipt', require('./routes/wa-inbound-receipt'));
+app.use('/internal/seller-pin', require('./routes/seller-pin'));
+app.use('/feedbacks', require('./routes/feedback'));
 
 // —— ADMIN / AGENCY routes —— (own separate token schemes, unaffected by proxy secret)
 app.use('/admin', require('./routes/admin'));
@@ -187,8 +199,15 @@ app.use('/admin/intake', require('./routes/intake-seller-ops'));
   });
   app.use('/admin/pending-listings', enqueueRouter);
 }
-// Affiliate Network + Inner Circle Demand Desk (mount /agency/demand-desk BEFORE /agency)
+// Realtor Affiliate Program (primary) + legacy /partners alias for older clients
 app.use('/affiliates', require('./routes/affiliates'));
+app.use('/partners', (req, _res, next) => {
+  // Legacy partner token header → affiliate token
+  if (req.headers['x-partner-token'] && !req.headers['x-affiliate-token']) {
+    req.headers['x-affiliate-token'] = req.headers['x-partner-token'];
+  }
+  next();
+}, require('./routes/affiliates'));
 {
   const demandDesk = require('./routes/demand-desk');
   app.use('/demand-desk', demandDesk);
@@ -201,6 +220,11 @@ app.use('/api',           verifyTrustedProxy, require('./routes/api'));
 app.use('/leads',         require('./routes/leads'));
 app.use('/landmap',       require('./routes/landmap'));
 app.use('/payments',      require('./routes/payments'));
+{
+  const verificationOrders = require('./routes/verification-orders');
+  app.use('/verification-orders', verificationOrders.publicRouter);
+  app.use('/admin/verification-orders', verificationOrders.adminRouter);
+}
 app.use('/upload',        verifyTrustedProxy, require('./routes/upload'));
 app.use('/notifications', verifyTrustedProxy, require('./routes/notifications'));
 app.use('/call-recordings', verifyTrustedProxy, require('./routes/call-recordings'));
@@ -226,7 +250,7 @@ app.get('/api-status', async (req, res) => {
     status: 'running',
     databaseMode: dbConfig.isMock ? 'pg-mem (mock)' : 'postgres (real)',
     databaseVersion: dbVersion,
-    ai: process.env.GEMINI_API_KEY ? 'Gemini connected' : 'Gemini key not set',
+    ai: process.env.AWS_BEARER_TOKEN_BEDROCK ? 'Propa AI connected' : 'Propa AI not configured',
     whatsapp: (() => {
       try {
         const { getWhatsAppStatus } = require('./services/twilio');
@@ -250,7 +274,7 @@ app.get('/api-status', async (req, res) => {
     paystack: (() => {
       const key = process.env.PAYSTACK_SECRET_KEY || '';
       if (key && !key.includes('mock')) return 'configured';
-      return 'missing — PAYSTACK_SECRET_KEY required for plot payments';
+      return 'missing — PAYSTACK_SECRET_KEY required for Verify and plot payments';
     })(),
     calendar: (() => {
       const hasRefresh = Boolean(process.env.GOOGLE_CALENDAR_REFRESH_TOKEN);
@@ -301,7 +325,7 @@ server.listen(PORT, async () => {
     console.error('[Startup] Database connection failed:', e.message);
   }
   try {
-    const { runStartupMigrations, ensurePropertiesPropertyIdColumn, ensureAgencyIdentityColumns, ensureDeveloperConsolidation, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns, ensurePropertyTextMetadataAndAuditTables, ensureOpenBuildingsInfra, ensureLandMapInfra, ensurePaymentInfra, ensurePropertyMediaUrlConstraint, ensurePropertyTypeTaxonomy, ensureListingVerificationPropertyType, ensureListingVerificationImagerySource, ensureNeighborhoodVerification, ensureListingPublishLog, ensureFieldJobsInfra, ensureAuthenticatedCapturesInfra, ensureIntakeOutreachInfra, ensureAffiliateDemandOs, ensureLocationIntelColumn, ensureSatelliteVisionCacheColumns, ensureUsersStatusColumn, ensureUnifiedAccountLinks, ensureListingPricingDetails, healAppointmentLeadPhones, ensurePinProvenance, ensureFieldJobQaGate, ensureVerificationOutcomes, ensureAppointmentNoShowStatus, verificationCoverageSnapshot } = require('./db/auto-migrate');
+    const { runStartupMigrations, ensurePropertiesPropertyIdColumn, ensureAgencyIdentityColumns, ensureDeveloperConsolidation, ensureAppointmentsUpdatedAtColumn, ensureAppointmentSchedulingColumns, ensurePropertyTextMetadataAndAuditTables, ensureOpenBuildingsInfra, ensureLandMapInfra, ensurePaymentInfra, ensurePropertyMediaUrlConstraint, ensurePropertyTypeTaxonomy, ensureListingVerificationPropertyType, ensureListingVerificationImagerySource, ensureListingVerificationConstructionStatus, ensureNeighborhoodVerification, ensureListingPublishLog, ensureFieldJobsInfra, ensureAuthenticatedCapturesInfra, ensureIntakeOutreachInfra, ensurePartnerDemandOs, ensureAffiliateCloserLedger, ensureLocationIntelColumn, ensureSatelliteVisionCacheColumns, ensurePlatformSettingsTable, ensureUsersStatusColumn, ensureUnifiedAccountLinks, ensureListingPricingDetails, ensurePageEventsTable, healAppointmentLeadPhones, ensurePinProvenance, ensureFieldJobQaGate, ensureVerificationOutcomes, ensureAppointmentNoShowStatus, ensureMediaProvenanceAndGallery, verificationCoverageSnapshot } = require('./db/auto-migrate');
     try {
       const r = await runStartupMigrations();
       if (r.applied > 0) {
@@ -345,6 +369,9 @@ server.listen(PORT, async () => {
     await ensureListingVerificationImagerySource().catch(e =>
       console.error('[Startup] listing_verifications imagery_source safeguard failed (non-fatal):', e.message)
     );
+    await ensureListingVerificationConstructionStatus().catch(e =>
+      console.error('[Startup] listing_verifications construction_status safeguard failed (non-fatal):', e.message)
+    );
     await ensureNeighborhoodVerification().catch(e =>
       console.error('[Startup] neighborhood verification safeguard failed (non-fatal):', e.message)
     );
@@ -360,14 +387,20 @@ server.listen(PORT, async () => {
     await ensureIntakeOutreachInfra().catch(e =>
       console.error('[Startup] intake_outreach infra safeguard failed (non-fatal):', e.message)
     );
-    await ensureAffiliateDemandOs().catch(e =>
-      console.error('[Startup] affiliate/demand OS safeguard failed (non-fatal):', e.message)
+    await ensurePartnerDemandOs().catch(e =>
+      console.error('[Startup] partner/demand OS safeguard failed (non-fatal):', e.message)
+    );
+    await ensureAffiliateCloserLedger().catch(e =>
+      console.error('[Startup] affiliate closer ledger safeguard failed (non-fatal):', e.message)
     );
     await ensureLocationIntelColumn().catch(e =>
       console.error('[Startup] location_intel column safeguard failed (non-fatal):', e.message)
     );
     await ensureSatelliteVisionCacheColumns().catch(e =>
       console.error('[Startup] satellite vision cache columns safeguard failed (non-fatal):', e.message)
+    );
+    await ensurePlatformSettingsTable().catch(e =>
+      console.error('[Startup] platform_settings table safeguard failed (non-fatal):', e.message)
     );
     await ensureUsersStatusColumn().catch(e =>
       console.error('[Startup] users.status column safeguard failed (non-fatal):', e.message)
@@ -378,6 +411,7 @@ server.listen(PORT, async () => {
     await ensureListingPricingDetails().catch(e =>
       console.error('[Startup] listing pricing details safeguard failed (non-fatal):', e.message)
     );
+    await ensurePageEventsTable().catch(e => console.error("[Startup] ensurePageEventsTable failed:", e.message));
     await healAppointmentLeadPhones().catch(e =>
       console.error('[Startup] Appointment lead_phone heal failed (non-fatal):', e.message)
     );
@@ -400,6 +434,19 @@ server.listen(PORT, async () => {
     await ensureAppointmentNoShowStatus().catch(e =>
       console.error('[Startup] appointment no_show safeguard failed (non-fatal):', e.message)
     );
+    await ensureMediaProvenanceAndGallery().catch(e =>
+      console.error('[Startup] media provenance safeguard failed (non-fatal):', e.message)
+    );
+
+    // Capture evidence → public gallery. Idempotent; runs after the provenance
+    // columns exist so `source` is always writable.
+    try {
+      const { backfillCaptureMedia } = require('./db/backfill-capture-media');
+      const capMedia = await backfillCaptureMedia();
+      console.log('[CaptureMedia] backfill:', JSON.stringify(capMedia));
+    } catch (e) {
+      console.error('[Startup] capture media backfill failed (non-fatal):', e.message);
+    }
 
     const coverageAfter = await verificationCoverageSnapshot();
     console.log('[Coverage] verification coverage AFTER pin backfill:', JSON.stringify(coverageAfter));
@@ -413,6 +460,15 @@ server.listen(PORT, async () => {
       console.log('[Outcomes] label sweep:', JSON.stringify(swept));
     } catch (e) {
       console.error('[Startup] outcome label sweep failed (non-fatal):', e.message);
+    }
+
+    // Heal polluted properties.city (full address → city token) for comps.
+    try {
+      const { healPropertyCities } = require('./services/normalizeLocation');
+      const healed = await healPropertyCities(dbConfig.pool, { limit: 400 });
+      console.log('[Location] city heal:', JSON.stringify(healed));
+    } catch (e) {
+      console.error('[Startup] city heal failed (non-fatal):', e.message);
     }
   } catch (e) {
     console.error('[Startup] Database safeguard failed:', e.message);
@@ -505,6 +561,47 @@ server.listen(PORT, async () => {
     }
   };
   setTimeout(runNudgeSweep, 5 * 60 * 1000); // first pass 5m after boot
+
+  // Provisional geo batch: pinned listings missing spatial coverage.
+  // Rate-limited; skips if a batch is already running on this instance.
+  const GEO_BATCH_INTERVAL_MS = Number(process.env.GEO_BATCH_INTERVAL_MS || 60 * 60 * 1000);
+  const runGeoBatch = async (reason = 'scheduled') => {
+    try {
+      if (process.env.GEO_BATCH_DISABLED === '1') return;
+      const { runProvisionalGeoBatch } = require('./services/geoRecheckBatch');
+      const result = await runProvisionalGeoBatch(dbConfig.pool, {
+        limit: Number(process.env.GEO_BATCH_LIMIT) || 8,
+        concurrency: 1,
+        gapMs: Number(process.env.GEO_BATCH_GAP_MS) || 2000,
+      });
+      console.log(`[Scheduler] geo batch (${reason}):`, JSON.stringify({
+        status: result.status,
+        candidates: result.candidates,
+        processed: result.processed,
+        scored: result.scored,
+        elapsed_ms: result.elapsed_ms,
+      }));
+    } catch (e) {
+      console.error('[Scheduler] geo batch failed:', e.message);
+    }
+  };
+  // First batch ~8m after boot (after pin backfill + EE warmup), then hourly.
+  setTimeout(() => runGeoBatch('boot'), 8 * 60 * 1000);
+  setInterval(() => runGeoBatch('hourly'), GEO_BATCH_INTERVAL_MS);
+  logger.info(`[Scheduler] Provisional geo batch active (every ${Math.round(GEO_BATCH_INTERVAL_MS / 60000)}m)`);
+  setInterval(async () => {
+    try {
+      const { pool } = require('./config/database');
+      const { sweepExpiredGooglePins } = require('./services/googlePinCache');
+      const swept = await sweepExpiredGooglePins(pool);
+      if (swept && (swept.expired || swept.cleared || swept.processed)) {
+        console.log('[Scheduler] Google pin cache sweep', swept);
+      }
+    } catch (e) {
+      console.error('[Scheduler] Google pin cache sweep failed:', e.message);
+    }
+  }, GEO_BATCH_INTERVAL_MS);
+  logger.info('[Scheduler] Google pin 30-day cache sweep active (hourly)');
   setInterval(runNudgeSweep, NUDGE_INTERVAL_MS);
   logger.info(`[Scheduler] Capture nudge sweep active (every ${Math.round(NUDGE_INTERVAL_MS / 60000)}m, ${process.env.CAPTURE_NUDGE_HOURS || 48}h delay)`);
 });

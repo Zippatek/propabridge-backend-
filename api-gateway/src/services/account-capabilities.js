@@ -1,21 +1,21 @@
 /**
- * Unified account capabilities — buyer identity + affiliate + agency workspaces.
+ * Unified account capabilities — buyer identity + partner + agency workspaces.
  *
- * Non-destructive: keeps affiliates / agencies password auth; links by email/phone
- * so one NextAuth session can mint affiliate/agency opaque tokens.
+ * Non-destructive: keeps partners / agencies password auth; links by email/phone
+ * so one NextAuth session can mint partner/agency opaque tokens.
  */
 
 const { v4: uuidv4 } = require('uuid');
 const bcrypt = require('bcryptjs');
 const { pool } = require('../config/database');
 const { normalizePhone } = require('./affiliate-attribution');
-const affiliateAuth = require('./affiliate-auth');
+const partnerAuth = require('./affiliate-auth');
 const agencyAuth = require('./agency-auth');
 
 function splitName(name) {
     const parts = String(name || '').trim().split(/\s+/).filter(Boolean);
     return {
-        firstName: parts[0] || 'Affiliate',
+        firstName: parts[0] || 'Partner',
         lastName: parts.slice(1).join(' ') || '',
     };
 }
@@ -32,11 +32,11 @@ function publicUser(row) {
 }
 
 /**
- * Attach a affiliate row (pending | invited | active) to a user when email or
- * phone matches and the affiliate is not already linked to someone else.
+ * Attach a partner row (pending | invited | active) to a user when email or
+ * phone matches and the partner is not already linked to someone else.
  * Idempotent — safe on every login / capabilities refresh (legacy backfill).
  */
-async function linkAffiliateByContact(userId, email, phone) {
+async function linkPartnerByContact(userId, email, phone) {
     const emailLower = email ? String(email).toLowerCase().trim() : null;
     const phoneNorm = phone ? normalizePhone(phone) : null;
     if (!emailLower && !phoneNorm) return null;
@@ -80,14 +80,14 @@ async function linkAffiliateByContact(userId, email, phone) {
          LIMIT 1`,
         params,
     );
-    const affiliate = rows[0];
-    if (!affiliate) return null;
+    const partner = rows[0];
+    if (!partner) return null;
 
     await pool.query(
         `UPDATE affiliates SET user_id = $1, updated_at = NOW() WHERE id = $2 AND user_id IS NULL`,
-        [userId, affiliate.id],
+        [userId, partner.id],
     );
-    return { ...affiliate, user_id: userId };
+    return { ...partner, user_id: userId };
 }
 
 /**
@@ -197,7 +197,7 @@ async function linkAgenciesByEmail(userId, email) {
     }));
 }
 
-async function getLinkedAffiliate(userId) {
+async function getLinkedPartner(userId) {
     const { rows } = await pool.query(
         `SELECT id, code, name, email, phone, tier, status
          FROM affiliates
@@ -208,8 +208,8 @@ async function getLinkedAffiliate(userId) {
     return rows[0] || null;
 }
 
-/** Any affiliate row on this user (for stage UI — includes pending). */
-async function getAffiliateRowForUser(userId) {
+/** Any partner row on this user (for stage UI — includes pending). */
+async function getPartnerRowForUser(userId) {
     const { rows } = await pool.query(
         `SELECT id, code, name, email, phone, tier, status, created_at
          FROM affiliates
@@ -263,7 +263,7 @@ async function getAgencyMemberships(userId) {
     }));
 }
 
-function affiliatePublic(row) {
+function partnerPublic(row) {
     if (!row) return null;
     return {
         id: row.id,
@@ -277,33 +277,33 @@ function affiliatePublic(row) {
 }
 
 /**
- * Auto-link legacy affiliate/agency rows by email/phone, then return capability
+ * Auto-link legacy partner/agency rows by email/phone, then return capability
  * snapshot including staged upgrade status for Account UI.
  */
 async function resolveCapabilities(user) {
     if (!user?.id) {
         return {
             buyer: true,
-            affiliate: null,
+            partner: null,
             agencies: [],
             stages: {
                 home: { status: 'active' },
-                affiliate: { status: 'not_applied' },
+                partner: { status: 'not_applied' },
                 agency: { status: 'not_applied' },
             },
         };
     }
 
-    let affiliateRow = null;
-    let activeAffiliate = null;
+    let partnerRow = null;
+    let activePartner = null;
     try {
-        // Idempotent legacy backfill: attach affiliates.user_id when email/phone match
-        affiliateRow = await linkAffiliateByContact(user.id, user.email, user.phone);
-        if (!affiliateRow) affiliateRow = await getAffiliateRowForUser(user.id);
-        activeAffiliate = affiliateRow?.status === 'active' ? affiliateRow : await getLinkedAffiliate(user.id);
+        // Idempotent legacy backfill: attach partners.user_id when email/phone match
+        partnerRow = await linkPartnerByContact(user.id, user.email, user.phone);
+        if (!partnerRow) partnerRow = await getPartnerRowForUser(user.id);
+        activePartner = partnerRow?.status === 'active' ? partnerRow : await getLinkedPartner(user.id);
     } catch (err) {
         if (!/user_id|agency_members/i.test(err.message)) {
-            console.error('[account-capabilities] affiliate link', err.message);
+            console.error('[account-capabilities] partner link', err.message);
         }
     }
 
@@ -324,9 +324,9 @@ async function resolveCapabilities(user) {
         console.error('[account-capabilities] agency request', err.message);
     }
 
-    let affiliateStage = 'not_applied';
-    if (activeAffiliate || affiliateRow?.status === 'active') affiliateStage = 'active';
-    else if (affiliateRow && ['pending', 'invited'].includes(affiliateRow.status)) affiliateStage = 'pending';
+    let partnerStage = 'not_applied';
+    if (activePartner || partnerRow?.status === 'active') partnerStage = 'active';
+    else if (partnerRow && ['pending', 'invited'].includes(partnerRow.status)) partnerStage = 'pending';
 
     let agencyStage = 'not_applied';
     if (agencies.length > 0) agencyStage = 'active';
@@ -335,13 +335,13 @@ async function resolveCapabilities(user) {
 
     return {
         buyer: true,
-        affiliate: activeAffiliate ? affiliatePublic(activeAffiliate) : null,
+        partner: activePartner ? partnerPublic(activePartner) : null,
         agencies,
         stages: {
             home: { status: 'active' },
-            affiliate: {
-                status: affiliateStage,
-                affiliate: affiliatePublic(affiliateRow || activeAffiliate),
+            partner: {
+                status: partnerStage,
+                partner: partnerPublic(partnerRow || activePartner),
             },
             agency: {
                 status: agencyStage,
@@ -359,13 +359,13 @@ async function resolveCapabilities(user) {
 }
 
 /**
- * Create or find a buyer user for a affiliate row (first unified sign-in).
+ * Create or find a buyer user for a partner row (first unified sign-in).
  * Copies password_hash so the same password works at /login.
  */
-async function ensureUserFromAffiliate(affiliate) {
-    const email = affiliate.email ? String(affiliate.email).toLowerCase().trim() : null;
+async function ensureUserFromPartner(partner) {
+    const email = partner.email ? String(partner.email).toLowerCase().trim() : null;
     if (!email) {
-        throw new Error('Affiliate has no email — cannot create unified account');
+        throw new Error('Partner has no email — cannot create unified account');
     }
 
     const { rows: existing } = await pool.query(
@@ -377,22 +377,22 @@ async function ensureUserFromAffiliate(affiliate) {
     let user;
     if (existing[0]) {
         user = existing[0];
-        // If user has no password yet, adopt affiliate password so login unifies
-        if (!user.password_hash && affiliate.password_hash) {
+        // If user has no password yet, adopt partner password so login unifies
+        if (!user.password_hash && partner.password_hash) {
             await pool.query(
                 `UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2`,
-                [affiliate.password_hash, user.id],
+                [partner.password_hash, user.id],
             );
         }
-        if (!user.phone && affiliate.phone) {
+        if (!user.phone && partner.phone) {
             await pool.query(
                 `UPDATE users SET phone = $1, updated_at = NOW() WHERE id = $2`,
-                [affiliate.phone, user.id],
+                [partner.phone, user.id],
             );
-            user.phone = affiliate.phone;
+            user.phone = partner.phone;
         }
     } else {
-        const { firstName, lastName } = splitName(affiliate.name);
+        const { firstName, lastName } = splitName(partner.name);
         const userId = uuidv4();
         const { rows } = await pool.query(
             `INSERT INTO users (
@@ -405,18 +405,18 @@ async function ensureUserFromAffiliate(affiliate) {
                 firstName,
                 lastName,
                 email,
-                affiliate.phone || null,
-                affiliate.password_hash || null,
+                partner.phone || null,
+                partner.password_hash || null,
             ],
         );
         user = rows[0];
     }
 
-    if (!affiliate.user_id || affiliate.user_id !== user.id) {
+    if (!partner.user_id || partner.user_id !== user.id) {
         await pool.query(
             `UPDATE affiliates SET user_id = $1, updated_at = NOW()
              WHERE id = $2 AND (user_id IS NULL OR user_id = $1)`,
-            [user.id, affiliate.id],
+            [user.id, partner.id],
         );
     }
 
@@ -485,7 +485,7 @@ async function ensureUserFromAgency(agency) {
 }
 
 /**
- * Unified credential check: users → affiliates → agencies (same email+password).
+ * Unified credential check: users → partners → agencies (same email+password).
  */
 async function authenticateUnified(email, password) {
     const emailLower = String(email || '').toLowerCase().trim();
@@ -505,17 +505,17 @@ async function authenticateUnified(email, password) {
         }
     }
 
-    // 2) Affiliate portal password (create/link buyer account)
-    const { rows: affiliates } = await pool.query(
+    // 2) Partner portal password (create/link buyer account)
+    const { rows: partners } = await pool.query(
         `SELECT * FROM affiliates WHERE LOWER(email) = $1 AND status = 'active' LIMIT 1`,
         [emailLower],
     );
-    if (affiliates[0]?.password_hash) {
-        const ok = await bcrypt.compare(String(password), affiliates[0].password_hash);
+    if (partners[0]?.password_hash) {
+        const ok = await bcrypt.compare(String(password), partners[0].password_hash);
         if (ok) {
-            const userRow = await ensureUserFromAffiliate(affiliates[0]);
+            const userRow = await ensureUserFromPartner(partners[0]);
             const capabilities = await resolveCapabilities(userRow);
-            return { user: publicUser(userRow), capabilities, source: 'affiliate' };
+            return { user: publicUser(userRow), capabilities, source: 'partner' };
         }
     }
 
@@ -536,31 +536,33 @@ async function authenticateUnified(email, password) {
     return null;
 }
 
-async function mintAffiliateSession(userId, userAgent) {
-    const affiliate = await getLinkedAffiliate(userId);
-    if (!affiliate) {
+async function mintPartnerSession(userId, userAgent) {
+    const partner = await getLinkedPartner(userId);
+    if (!partner) {
         // Try one more auto-link via user email/phone
         const { rows } = await pool.query(
             `SELECT id, email, phone FROM users WHERE id = $1`,
             [userId],
         );
         if (rows[0]) {
-            await linkAffiliateByContact(userId, rows[0].email, rows[0].phone);
+            await linkPartnerByContact(userId, rows[0].email, rows[0].phone);
         }
     }
-    const linked = (await getLinkedAffiliate(userId)) || affiliate;
+    const linked = (await getLinkedPartner(userId)) || partner;
     if (!linked) return null;
-    const session = await affiliateAuth.createSession(linked.id, userAgent);
-    return {
-        token: session.token,
-        expires_at: session.expiresAt,
-        affiliate: {
+    const session = await partnerAuth.createSession(linked.id, userAgent);
+    const identity = {
             id: linked.id,
             code: linked.code,
             name: linked.name,
             email: linked.email,
             tier: linked.tier,
-        },
+        };
+    return {
+        token: session.token,
+        expires_at: session.expiresAt,
+        partner: identity,
+        affiliate: identity,
     };
 }
 
@@ -590,19 +592,19 @@ async function mintAgencySession(userId, agencyId, userAgent) {
 }
 
 /**
- * Authenticated Affiliate upgrade apply — same email as buyer account, status=pending.
+ * Authenticated Partner upgrade apply — same email as buyer account, status=pending.
  * Idempotent if already pending/active on this user.
  */
-async function applyAffiliateUpgrade(user, body = {}) {
+async function applyPartnerUpgrade(user, body = {}) {
     const email = user.email ? String(user.email).toLowerCase().trim() : null;
     if (!email) throw Object.assign(new Error('Account email required'), { status: 400 });
 
-    const existing = await getAffiliateRowForUser(user.id);
+    const existing = await getPartnerRowForUser(user.id);
     if (existing?.status === 'active') {
-        return { already: true, affiliate: affiliatePublic(existing), stage: 'active' };
+        return { already: true, partner: partnerPublic(existing), stage: 'active' };
     }
     if (existing && ['pending', 'invited'].includes(existing.status)) {
-        return { already: true, affiliate: affiliatePublic(existing), stage: 'pending' };
+        return { already: true, partner: partnerPublic(existing), stage: 'pending' };
     }
 
     // Also block duplicate pending by email (legacy unlinked apply)
@@ -616,7 +618,7 @@ async function applyAffiliateUpgrade(user, body = {}) {
     if (byEmail[0]) {
         if (byEmail[0].user_id && byEmail[0].user_id !== user.id) {
             throw Object.assign(
-                new Error('This email is already linked to another Affiliate application'),
+                new Error('This email is already linked to another Partner application'),
                 { status: 409 },
             );
         }
@@ -626,7 +628,7 @@ async function applyAffiliateUpgrade(user, body = {}) {
             [user.id, byEmail[0].id],
         );
         const stage = byEmail[0].status === 'active' ? 'active' : 'pending';
-        return { already: true, affiliate: affiliatePublic(byEmail[0]), stage };
+        return { already: true, partner: partnerPublic(byEmail[0]), stage };
     }
 
     const phoneRaw = body.phone || user.phone;
@@ -646,7 +648,7 @@ async function applyAffiliateUpgrade(user, body = {}) {
         String(body.name || '').trim() ||
         `${user.first_name || ''} ${user.last_name || ''}`.trim() ||
         email.split('@')[0];
-    const affiliateCode = await allocateAffiliateCode(name, body.code);
+    const partnerCode = await allocateAffiliateCode(name, body.code);
     const notes = [
         'Account upgrade apply',
         `user_id: ${user.id}`,
@@ -658,9 +660,9 @@ async function applyAffiliateUpgrade(user, body = {}) {
         `INSERT INTO affiliates (code, name, phone, email, password_hash, tier, status, notes, user_id)
          VALUES ($1, $2, $3, $4, NULL, 't1', 'pending', $5, $6)
          RETURNING id, code, name, phone, email, tier, status`,
-        [affiliateCode, name, phoneNorm, email, notes, user.id],
+        [partnerCode, name, phoneNorm, email, notes, user.id],
     );
-    return { already: false, affiliate: affiliatePublic(rows[0]), stage: 'pending' };
+    return { already: false, partner: partnerPublic(rows[0]), stage: 'pending' };
 }
 
 /**
@@ -718,14 +720,14 @@ function emailSafe(email) {
     return String(email || '').toLowerCase().trim();
 }
 
-/** After admin approves a affiliate — link matching customer user if present. */
-async function linkAffiliateOnApprove(affiliateId) {
-    const { rows } = await pool.query(`SELECT * FROM affiliates WHERE id = $1`, [affiliateId]);
-    const affiliate = rows[0];
-    if (!affiliate || affiliate.status !== 'active') return null;
-    if (affiliate.user_id) return affiliate.user_id;
+/** After admin approves a partner — link matching customer user if present. */
+async function linkPartnerOnApprove(partnerId) {
+    const { rows } = await pool.query(`SELECT * FROM affiliates WHERE id = $1`, [partnerId]);
+    const partner = rows[0];
+    if (!partner || partner.status !== 'active') return null;
+    if (partner.user_id) return partner.user_id;
 
-    const emailLower = affiliate.email ? String(affiliate.email).toLowerCase().trim() : null;
+    const emailLower = partner.email ? String(partner.email).toLowerCase().trim() : null;
     if (!emailLower) return null;
 
     const { rows: users } = await pool.query(
@@ -736,7 +738,7 @@ async function linkAffiliateOnApprove(affiliateId) {
 
     await pool.query(
         `UPDATE affiliates SET user_id = $1, updated_at = NOW() WHERE id = $2 AND user_id IS NULL`,
-        [users[0].id, affiliateId],
+        [users[0].id, partnerId],
     );
     return users[0].id;
 }
@@ -757,19 +759,19 @@ async function linkAgencyOnActivate(agencyId, passwordHash) {
 module.exports = {
     resolveCapabilities,
     authenticateUnified,
-    ensureUserFromAffiliate,
+    ensureUserFromPartner,
     ensureUserFromAgency,
-    linkAffiliateByContact,
+    linkPartnerByContact,
     linkAgenciesByEmail,
-    linkAffiliateOnApprove,
+    linkPartnerOnApprove,
     linkAgencyOnActivate,
-    mintAffiliateSession,
+    mintPartnerSession,
     mintAgencySession,
-    getLinkedAffiliate,
+    getLinkedPartner,
     getAgencyMemberships,
-    getAffiliateRowForUser,
+    getPartnerRowForUser,
     getAgencyUpgradeRequest,
-    applyAffiliateUpgrade,
+    applyPartnerUpgrade,
     requestAgencyUpgrade,
     publicUser,
 };

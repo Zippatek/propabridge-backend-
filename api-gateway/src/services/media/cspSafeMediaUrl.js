@@ -1,9 +1,14 @@
 /**
  * URLs safe to return to the admin dashboard (must match dashboard CSP img-src).
  */
-const { toPublicMediaUrl, CDN_DOMAIN, gcsPublicUrl } = require('./publicMediaUrl');
+const { toPublicMediaUrl, cdnPublicUrl } = require('./publicMediaUrl');
 
-const EXACT_HOSTS = new Set(['storage.googleapis.com', 'cdn.propabridge.com', 'images.unsplash.com']);
+const EXACT_HOSTS = new Set([
+    'storage.googleapis.com',
+    'cdn.propabridge.com',
+    'd1gp8s6tkqu5j3.cloudfront.net',
+    'images.unsplash.com',
+]);
 
 const HOST_SUFFIXES = [
     '.googleapis.com',
@@ -11,6 +16,8 @@ const HOST_SUFFIXES = [
     '.google.com',
     '.googleusercontent.com',
     '.ggpht.com',
+    '.cloudfront.net',
+    '.amazonaws.com',
 ];
 
 function isCspLoadableUrl(url) {
@@ -34,9 +41,9 @@ function toCspSafePublicUrl(url) {
     if (!resolved) return null;
     try {
         const host = new URL(resolved).hostname.toLowerCase();
-        if (host === CDN_DOMAIN) {
+        if (host === 'cdn.propabridge.com') {
             const path = new URL(resolved).pathname.replace(/^\/+/, '');
-            if (path) resolved = gcsPublicUrl(path);
+            if (path) resolved = cdnPublicUrl(path);
         }
     } catch {
         /* keep resolved */

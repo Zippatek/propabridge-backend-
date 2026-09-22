@@ -9,20 +9,27 @@
 
 const crypto = require('crypto');
 const { pool } = require('../config/database');
-const { formatNigerianPhone, sendWhatsApp } = require('./twilio');
+const { formatNigerianPhone, sendWhatsApp, sendSellerWhatsApp } = require('./twilio');
 const captures = require('./authenticatedCaptures');
 const { acquireWhatsAppSlot } = require('./waRateLimit');
-const { buildAgencyInviteMessage, buildMissingInfoMessage, buildPriceSuggestionMessage } = require('./sellerWhatsAppCopy');
+const {
+    buildAgencyInviteMessage,
+    buildMissingInfoMessage,
+    buildPriceSuggestionMessage,
+    buildNeedsInfoDecisionMessage,
+    buildRejectedDecisionMessage,
+} = require('./sellerWhatsAppCopy');
 const { resolvePublicBase } = require('./fieldJobs');
 const { normalizePropertyType } = require('../utils/normalizePropertyType');
 const { normalizeImage } = require('./media/normalizeImage');
 const { toPublicMediaUrl, isCanonicalMediaUrl } = require('./media/publicMediaUrl');
 const {
-    evaluateAskingPrice,
+    computePriceOpinion,
+    persistPriceOpinion,
     formatNairaCompact,
-    formatNairaRange,
     parsePriceNg,
 } = require('./priceIntelligence');
+const { normalizeSubjectLocation } = require('./normalizeLocation');
 const outreach = require('./intakeOutreach');
 
 const AGENCY_THRESHOLD = Number(process.env.INTAKE_AGENCY_THRESHOLD || 3);
@@ -561,6 +568,7 @@ async function requestCapture({
 
     const created = await captures.createSession({
         listingId,
+        propertyType: pending.property_type || null,
         geofence,
         createdBy: 'intake-request-capture',
         forceNew: !!forceNew,
@@ -640,9 +648,11 @@ async function requestMissingInfo({
 
     if (includeCaptureLink) {
         try {
+            // Always mint a fresh open session — never resend a spent complete URL.
             const cap = await requestCapture({
                 pendingId,
                 publicBaseUrl,
+                forceNew: true,
                 skipWhatsApp: true,
                 promoteAgency: true,
             });
@@ -669,10 +679,55 @@ async function requestMissingInfo({
     await acquireWhatsAppSlot();
     const formatted = formatNigerianPhone(pending.submitter_phone) || pending.submitter_phone;
     try {
-        const wa = await sendWhatsApp(formatted, message, { opsChannel: true });
-        const sid =
-            typeof wa === 'string' ? wa : wa && wa.sid ? String(wa.sid) : null;
-        const isMock = Boolean(wa && wa.mock) || (sid && String(sid).startsWith('mock_'));
+        // Seller-facing: same Propa chat From (not OPS/UK). Poll delivery so UI doesn't lie.
+        const missingSummary = missingLines.slice(0, 4).join('; ').slice(0, 200) || 'more details';
+        const nextStep = captureUrl
+            ? `Open your capture link at the property: ${captureUrl}`
+            : 'Reply on WhatsApp with the missing detail.';
+        const wa = await sendSellerWhatsApp(formatted, message, {
+            templateContentSid: process.env.TWILIO_TEMPLATE_SELLER_NEEDS_INFO || null,
+            templateVariables: {
+                1: listingTitle.slice(0, 120),
+                2: missingSummary,
+                3: nextStep.slice(0, 900),
+            },
+        });
+        const sid = wa?.sid ? String(wa.sid) : null;
+        const isMock = Boolean(wa?.mock) || (sid && String(sid).startsWith('mock_'));
+        if (!wa?.ok) {
+            await outreach.recordOutreachEvent({
+                pendingListingId: String(pending.id),
+                listingId: pending.enqueued_listing_id || null,
+                phone: formatted,
+                kind: 'missing_info',
+                status: 'failed',
+                messageSid: sid,
+                messagePreview: message,
+                metadata: {
+                    missing: missingLines,
+                    captureUrl,
+                    error: wa?.error || 'WhatsApp undelivered',
+                    errorCode: wa?.errorCode || null,
+                    from: wa?.from || null,
+                    opsHint: wa?.opsHint || null,
+                },
+            });
+            return {
+                ok: false,
+                pendingId: String(pending.id),
+                missing: missingLines,
+                captureUrl,
+                whatsapp: {
+                    ok: false,
+                    error: wa?.error || 'WhatsApp undelivered',
+                    errorCode: wa?.errorCode || null,
+                    messageId: sid,
+                    phone: formatted,
+                    opsHint: wa?.opsHint || null,
+                    captureUrl,
+                },
+            };
+        }
         await outreach.recordOutreachEvent({
             pendingListingId: String(pending.id),
             listingId: pending.enqueued_listing_id || null,
@@ -681,7 +736,7 @@ async function requestMissingInfo({
             status: isMock ? 'mock' : 'sent',
             messageSid: sid,
             messagePreview: message,
-            metadata: { missing: missingLines, captureUrl, agencyEditUrl },
+            metadata: { missing: missingLines, captureUrl, agencyEditUrl, from: wa.from || null },
         });
         try {
             const { recordOpsOutboundInAdkSession } = require('./adkBridge');
@@ -692,6 +747,7 @@ async function requestMissingInfo({
                 captureUrl,
                 pendingListingId: String(pending.id),
                 listingId: pending.enqueued_listing_id || null,
+                metadata: { messageId: sid, from: wa.from || null },
             });
         } catch (e) {
             console.warn('[intakeSellerOps] ADK transcript persist failed:', e.message);
@@ -747,10 +803,10 @@ function inferMissingFields(pending) {
  * Computes comps from live inventory; if insufficient, still sends a gentle
  * "we may need to review price" note with whatever range we have.
  */
-async function suggestMarketPrice({ pendingId } = {}) {
+async function suggestMarketPrice({ pendingId, dryRun = false, messageOverride = null, send = true } = {}) {
     const pending = await getPending(pendingId);
     if (!pending) throw Object.assign(new Error('Pending listing not found'), { status: 404 });
-    if (!pending.submitter_phone) {
+    if (!dryRun && !pending.submitter_phone) {
         throw Object.assign(new Error('No submitter_phone on intake'), { status: 400 });
     }
 
@@ -759,73 +815,152 @@ async function suggestMarketPrice({ pendingId } = {}) {
         throw Object.assign(new Error('No asking price on intake — request missing info first'), { status: 400 });
     }
 
-    // City is often embedded in location ("Gwarinpa, Abuja") — best-effort parse.
-    const loc = String(pending.location || '').trim();
-    let city = null;
-    let neighborhood = loc || null;
-    if (loc.includes(',')) {
-        const parts = loc.split(',').map((s) => s.trim()).filter(Boolean);
-        city = parts[parts.length - 1] || null;
-        neighborhood = parts.slice(0, -1).join(', ') || loc;
-    }
-    // Common Nigerian cities as last token fallback
+    const loc = normalizeSubjectLocation({
+        city: null,
+        location: pending.location,
+        address: pending.location,
+    });
+    // Fallback: last comma token / known city / Abuja only if still empty
+    let city = loc.city;
     if (!city) {
-        const known = ['Abuja', 'Kaduna', 'Minna', 'Lagos', 'Kano', 'Port Harcourt', 'Ibadan'];
-        const hit = known.find((c) => loc.toLowerCase().includes(c.toLowerCase()));
-        city = hit || 'Abuja';
+        const raw = String(pending.location || '').trim();
+        if (raw.includes(',')) {
+            city = raw.split(',').map((s) => s.trim()).filter(Boolean).pop() || null;
+        }
+        city = city || 'Abuja';
     }
 
-    const finding = await evaluateAskingPrice(pool, {
+    const opinion = await computePriceOpinion(pool, {
         asking_price_ngn: asking,
         city,
-        neighborhood,
+        neighborhood: loc.neighborhood || pending.location,
         property_type: pending.property_type,
         bedrooms: pending.bedrooms,
-        intent: pending.intent === 'sell' || pending.intent === 'sale' ? 'for_sale' : pending.intent === 'rent' ? 'for_rent' : pending.intent,
+        bathrooms: pending.bathrooms,
+        intent:
+            pending.intent === 'sell' || pending.intent === 'sale'
+                ? 'for_sale'
+                : pending.intent === 'rent'
+                  ? 'for_rent'
+                  : pending.intent,
         listing_id: pending.enqueued_listing_id || null,
+        pending_listing_id: String(pending.id),
+    });
+    await persistPriceOpinion(pool, opinion, {
+        listing_id: pending.enqueued_listing_id || null,
+        pending_listing_id: String(pending.id),
+        computed_by: 'intake_suggest',
     });
 
-    const payload = finding?.payload || {};
-    const suggestedRangeLabel =
-        payload.suggested_range_label ||
-        (payload.suggested_low_ngn != null && payload.suggested_high_ngn != null
-            ? formatNairaRange(
-                payload.suggested_low_ngn,
-                payload.suggested_high_ngn,
-                payload.listing_type === 'rent' ? 'yr' : null,
-            )
-            : null);
-
+    const suggestedRangeLabel = opinion.range_label;
     const listingTitle = `${pending.property_type || 'Property'} — ${pending.location || 'Nigeria'}`;
-    const periodHint = payload.listing_type === 'rent' ? '(yearly rent)' : null;
+    const periodHint = opinion.listing_intent === 'rent' ? '(yearly rent)' : null;
 
-    // If we have no range at all, still send a soft review note (admin already clicked).
-    const message = suggestedRangeLabel
-        ? buildPriceSuggestionMessage({
-            listingTitle,
-            location: pending.location,
-            askingLabel: formatNairaCompact(asking),
-            suggestedRangeLabel,
-            sampleSize: payload.sample_size,
-            periodHint,
-        })
-        : [
-            'Propabridge — quick price check',
-            '',
-            `For ${listingTitle}, we do not have enough similar live listings yet to suggest a firm range.`,
-            '',
-            `Your current ask is ${formatNairaCompact(asking)}. Our team will review it before publish — reply if the price is firm or if it is a unit rate / short-let.`,
-            '',
-            '— Propabridge Ops (notification only; not Propa AI)',
-        ].join('\n');
+    const topComp = (opinion.comps || [])[0];
+    const reasonLine = suggestedRangeLabel
+        ? topComp?.area
+            ? `Similar ${pending.bedrooms || ''}`.trim() +
+              `-bed ${pending.property_type || 'homes'} around ${topComp.area}${city ? `, ${city}` : ''} close between ${suggestedRangeLabel}.`
+            : `Similar ${pending.property_type || 'homes'} in ${loc.neighborhood || city} typically ask around ${suggestedRangeLabel}.`
+        : null;
+
+    const message =
+        messageOverride ||
+        (suggestedRangeLabel
+            ? buildPriceSuggestionMessage({
+                listingTitle,
+                location: pending.location,
+                askingLabel: formatNairaCompact(asking),
+                suggestedRangeLabel,
+                sampleSize: opinion.sample_size,
+                periodHint,
+                reasonLine,
+                gapPct: opinion.vs_asking?.gap_pct,
+                direction: opinion.vs_asking?.direction,
+                confidence: opinion.confidence,
+            })
+            : [
+                'Propabridge — price opinion',
+                '',
+                `For ${listingTitle}, we do not have enough similar listings yet for a firm Propabridge Price Opinion.`,
+                '',
+                `Your current ask is ${formatNairaCompact(asking)}. Our team will review it before publish — reply if the price is firm or if it is a unit rate / short-let.`,
+                '',
+                '— Propabridge Ops (notification only; not Propa AI)',
+            ].join('\n'));
+
+    const finding = opinion.finding;
+    const baseResult = {
+        ok: true,
+        pendingId: String(pending.id),
+        opinion: {
+            label: opinion.label,
+            confidence: opinion.confidence,
+            range_label: opinion.range_label,
+            low_ngn: opinion.low_ngn,
+            mid_ngn: opinion.mid_ngn,
+            high_ngn: opinion.high_ngn,
+            mom_summary: opinion.mom_summary,
+            sample_size: opinion.sample_size,
+            comps: opinion.comps,
+            vs_asking: opinion.vs_asking,
+            method_notes: opinion.method_notes,
+            disclaimer: opinion.disclaimer,
+        },
+        finding: finding
+            ? { code: finding.code, severity: finding.severity, message: finding.message, payload: finding.payload }
+            : null,
+        suggestedRangeLabel,
+        asking: formatNairaCompact(asking),
+        preview: message,
+    };
+
+    if (dryRun || send === false) {
+        return { ...baseResult, whatsapp: { ok: false, skipped: true, reason: 'dry_run' } };
+    }
 
     await acquireWhatsAppSlot();
     const formatted = formatNigerianPhone(pending.submitter_phone) || pending.submitter_phone;
     try {
-        const wa = await sendWhatsApp(formatted, message, { opsChannel: true });
-        const sid =
-            typeof wa === 'string' ? wa : wa && wa.sid ? String(wa.sid) : null;
-        const isMock = Boolean(wa && wa.mock) || (sid && String(sid).startsWith('mock_'));
+        // Seller-facing price opinion must use the Propa consumer From (not OPS/UK).
+        const wa = await sendSellerWhatsApp(formatted, message, {
+            templateContentSid: process.env.TWILIO_TEMPLATE_SELLER_PRICE || null,
+            templateVariables: {
+                1: listingTitle.slice(0, 120),
+                2: formatNairaCompact(asking),
+                3: suggestedRangeLabel || 'under review',
+            },
+        });
+        const sid = wa?.sid ? String(wa.sid) : null;
+        const isMock = Boolean(wa?.mock) || (sid && String(sid).startsWith('mock_'));
+        if (!wa?.ok) {
+            await outreach.recordOutreachEvent({
+                pendingListingId: String(pending.id),
+                listingId: pending.enqueued_listing_id || null,
+                phone: formatted,
+                kind: 'price_suggest',
+                status: 'failed',
+                messageSid: sid,
+                messagePreview: message,
+                metadata: {
+                    error: wa?.error || 'WhatsApp undelivered',
+                    errorCode: wa?.errorCode || null,
+                    findingCode: finding?.code || null,
+                    from: wa?.from || null,
+                },
+            });
+            return {
+                ...baseResult,
+                ok: false,
+                whatsapp: {
+                    ok: false,
+                    error: wa?.error || 'WhatsApp undelivered',
+                    errorCode: wa?.errorCode || null,
+                    messageId: sid,
+                    phone: formatted,
+                },
+            };
+        }
         await outreach.recordOutreachEvent({
             pendingListingId: String(pending.id),
             listingId: pending.enqueued_listing_id || null,
@@ -838,18 +973,28 @@ async function suggestMarketPrice({ pendingId } = {}) {
                 findingCode: finding?.code || null,
                 suggestedRangeLabel,
                 asking: formatNairaCompact(asking),
+                confidence: opinion.confidence,
+                gapPct: opinion.vs_asking?.gap_pct,
+                from: wa.from || null,
+                usedTemplate: Boolean(wa.usedTemplate),
             },
         });
+        try {
+            const { recordOpsOutboundInAdkSession } = require('./adkBridge');
+            await recordOpsOutboundInAdkSession({
+                phone: formatted,
+                message,
+                kind: 'price_suggest',
+                pendingListingId: String(pending.id),
+                listingId: pending.enqueued_listing_id || null,
+                metadata: { messageId: sid, from: wa.from || null },
+            });
+        } catch (e) {
+            console.warn('[intakeSellerOps] ADK transcript persist failed:', e.message);
+        }
         return {
-            ok: true,
-            pendingId: String(pending.id),
-            finding: finding
-                ? { code: finding.code, severity: finding.severity, message: finding.message, payload: finding.payload }
-                : null,
-            suggestedRangeLabel,
-            asking: formatNairaCompact(asking),
+            ...baseResult,
             whatsapp: { ok: true, mock: isMock, messageId: sid, phone: formatted },
-            preview: message,
         };
     } catch (err) {
         await outreach.recordOutreachEvent({
@@ -862,24 +1007,23 @@ async function suggestMarketPrice({ pendingId } = {}) {
             metadata: { error: err.message, findingCode: finding?.code || null },
         });
         return {
+            ...baseResult,
             ok: false,
-            pendingId: String(pending.id),
-            finding: finding
-                ? { code: finding.code, severity: finding.severity, message: finding.message, payload: finding.payload }
-                : null,
-            suggestedRangeLabel,
-            asking: formatNairaCompact(asking),
             whatsapp: { ok: false, error: err.message, phone: formatted },
-            preview: message,
         };
     }
 }
 
 /**
  * Suggest market price for an enqueued listing (Verification Queue detail).
- * Uses property + open PRICE_* finding when present.
+ * Supports dryRun + messageOverride for ops edit-before-send.
  */
-async function suggestMarketPriceForListing({ listingId } = {}) {
+async function suggestMarketPriceForListing({
+    listingId,
+    dryRun = false,
+    messageOverride = null,
+    send = true,
+} = {}) {
     const lid = String(listingId || '').trim();
     if (!lid) throw Object.assign(new Error('listingId required'), { status: 400 });
 
@@ -894,7 +1038,6 @@ async function suggestMarketPriceForListing({ listingId } = {}) {
     const p = rows[0];
     if (!p) throw Object.assign(new Error('Listing not found'), { status: 404 });
 
-    // Prefer seller phone from linked pending intake, else agency phone.
     let phone = null;
     try {
         const { rows: pend } = await pool.query(
@@ -910,7 +1053,7 @@ async function suggestMarketPriceForListing({ listingId } = {}) {
         /* column may be missing on old DBs */
     }
     if (!phone) phone = p.agency_phone;
-    if (!phone) {
+    if (!dryRun && !phone) {
         throw Object.assign(new Error('No seller/agency phone to WhatsApp'), { status: 400 });
     }
 
@@ -919,57 +1062,139 @@ async function suggestMarketPriceForListing({ listingId } = {}) {
         throw Object.assign(new Error('Listing has no asking price'), { status: 400 });
     }
 
-    const finding = await evaluateAskingPrice(pool, {
+    const opinion = await computePriceOpinion(pool, {
         asking_price_ngn: asking,
         city: p.city,
-        neighborhood: p.neighborhood || p.neighbourhood || p.location,
+        neighborhood: p.neighborhood || p.area || p.location,
         property_type: p.property_type,
         bedrooms: p.bedrooms,
+        bathrooms: p.bathrooms,
         intent: p.intent,
         listing_type: p.listing_type,
         listing_id: String(p.id),
         property_id: p.property_id,
+        latitude: p.latitude,
+        longitude: p.longitude,
+        size_sqm: p.size_sqm,
+        built_up_area_sqm: p.built_up_area_sqm,
+        is_estate_unit: p.is_estate_unit,
+        estate_name: p.estate_name,
+        address: p.address || p.location,
+    });
+    await persistPriceOpinion(pool, opinion, {
+        listing_id: String(p.id),
+        computed_by: 'intake_suggest_listing',
     });
 
-    const payload = finding?.payload || {};
-    const suggestedRangeLabel =
-        payload.suggested_range_label ||
-        (payload.suggested_low_ngn != null && payload.suggested_high_ngn != null
-            ? formatNairaRange(
-                payload.suggested_low_ngn,
-                payload.suggested_high_ngn,
-                payload.listing_type === 'rent' ? 'yr' : null,
-            )
-            : null);
-
+    const suggestedRangeLabel = opinion.range_label;
     const listingTitle = p.title || `${p.property_type || 'Property'} — ${p.city || 'Nigeria'}`;
-    const message = suggestedRangeLabel
-        ? buildPriceSuggestionMessage({
-            listingTitle,
-            location: p.location || p.city,
-            askingLabel: formatNairaCompact(asking),
-            suggestedRangeLabel,
-            sampleSize: payload.sample_size,
-            periodHint: payload.listing_type === 'rent' ? '(yearly rent)' : null,
-        })
-        : [
-            'Propabridge — quick price check',
-            '',
-            `For ${listingTitle}, we do not have enough similar live listings yet to suggest a firm range.`,
-            '',
-            `Your current ask is ${formatNairaCompact(asking)}. Our team will review it before publish — reply if the price is firm.`,
-            '',
-            '— Propabridge Ops (notification only; not Propa AI)',
-        ].join('\n');
+    const periodHint = opinion.listing_intent === 'rent' ? '(yearly rent)' : null;
+    const areaHint = opinion.subject?.neighborhood || p.location || p.city;
+    const reasonLine = suggestedRangeLabel
+        ? `Similar ${p.bedrooms || ''}-bed ${p.property_type || 'homes'} in ${areaHint} close between ${suggestedRangeLabel}.`.replace(
+            /-bed/,
+            p.bedrooms ? '-bed' : ' ',
+        )
+        : null;
+
+    const message =
+        messageOverride ||
+        (suggestedRangeLabel
+            ? buildPriceSuggestionMessage({
+                listingTitle,
+                location: p.location || p.city,
+                askingLabel: formatNairaCompact(asking),
+                suggestedRangeLabel,
+                sampleSize: opinion.sample_size,
+                periodHint,
+                reasonLine,
+                gapPct: opinion.vs_asking?.gap_pct,
+                direction: opinion.vs_asking?.direction,
+                confidence: opinion.confidence,
+            })
+            : [
+                'Propabridge — price opinion',
+                '',
+                `For ${listingTitle}, we do not have enough similar listings yet for a firm Propabridge Price Opinion.`,
+                '',
+                `Your current ask is ${formatNairaCompact(asking)}. Our team will review it before publish — reply if the price is firm.`,
+                '',
+                '— Propabridge Ops (notification only; not Propa AI)',
+            ].join('\n'));
+
+    const finding = opinion.finding;
+    const baseResult = {
+        ok: true,
+        listingId: String(p.id),
+        opinion: {
+            label: opinion.label,
+            confidence: opinion.confidence,
+            range_label: opinion.range_label,
+            low_ngn: opinion.low_ngn,
+            mid_ngn: opinion.mid_ngn,
+            high_ngn: opinion.high_ngn,
+            mom_summary: opinion.mom_summary,
+            sample_size: opinion.sample_size,
+            comps: opinion.comps,
+            vs_asking: opinion.vs_asking,
+            method_notes: opinion.method_notes,
+            disclaimer: opinion.disclaimer,
+        },
+        finding: finding
+            ? { code: finding.code, severity: finding.severity, message: finding.message, payload: finding.payload }
+            : null,
+        suggestedRangeLabel,
+        asking: formatNairaCompact(asking),
+        preview: message,
+    };
+
+    if (dryRun || send === false) {
+        return { ...baseResult, whatsapp: { ok: false, skipped: true, reason: 'dry_run' } };
+    }
 
     await acquireWhatsAppSlot();
     const formatted = formatNigerianPhone(phone) || phone;
     const pendingIdForListing = await outreach.resolvePendingIdForListing(String(p.id));
     try {
-        const wa = await sendWhatsApp(formatted, message, { opsChannel: true });
-        const sid =
-            typeof wa === 'string' ? wa : wa && wa.sid ? String(wa.sid) : null;
-        const isMock = Boolean(wa && wa.mock) || (sid && String(sid).startsWith('mock_'));
+        const wa = await sendSellerWhatsApp(formatted, message, {
+            templateContentSid: process.env.TWILIO_TEMPLATE_SELLER_PRICE || null,
+            templateVariables: {
+                1: listingTitle.slice(0, 120),
+                2: formatNairaCompact(asking),
+                3: suggestedRangeLabel || 'under review',
+            },
+        });
+        const sid = wa?.sid ? String(wa.sid) : null;
+        const isMock = Boolean(wa?.mock) || (sid && String(sid).startsWith('mock_'));
+        if (!wa?.ok) {
+            await outreach.recordOutreachEvent({
+                pendingListingId: pendingIdForListing,
+                listingId: String(p.id),
+                phone: formatted,
+                kind: 'price_suggest',
+                status: 'failed',
+                messageSid: sid,
+                messagePreview: message,
+                metadata: {
+                    error: wa?.error || 'WhatsApp undelivered',
+                    errorCode: wa?.errorCode || null,
+                    findingCode: finding?.code || null,
+                    source: 'listing',
+                    from: wa?.from || null,
+                },
+            });
+            return {
+                ...baseResult,
+                ok: false,
+                whatsapp: {
+                    ok: false,
+                    error: wa?.error || 'WhatsApp undelivered',
+                    errorCode: wa?.errorCode || null,
+                    messageId: sid,
+                    phone: formatted,
+                },
+            };
+        }
         await outreach.recordOutreachEvent({
             pendingListingId: pendingIdForListing,
             listingId: String(p.id),
@@ -982,19 +1207,28 @@ async function suggestMarketPriceForListing({ listingId } = {}) {
                 findingCode: finding?.code || null,
                 suggestedRangeLabel,
                 asking: formatNairaCompact(asking),
+                confidence: opinion.confidence,
                 source: 'listing',
+                from: wa.from || null,
+                usedTemplate: Boolean(wa.usedTemplate),
             },
         });
+        try {
+            const { recordOpsOutboundInAdkSession } = require('./adkBridge');
+            await recordOpsOutboundInAdkSession({
+                phone: formatted,
+                message,
+                kind: 'price_suggest',
+                pendingListingId: pendingIdForListing,
+                listingId: String(p.id),
+                metadata: { messageId: sid, from: wa.from || null },
+            });
+        } catch (e) {
+            console.warn('[intakeSellerOps] ADK transcript persist failed:', e.message);
+        }
         return {
-            ok: true,
-            listingId: String(p.id),
-            finding: finding
-                ? { code: finding.code, severity: finding.severity, message: finding.message, payload: finding.payload }
-                : null,
-            suggestedRangeLabel,
-            asking: formatNairaCompact(asking),
+            ...baseResult,
             whatsapp: { ok: true, mock: isMock, messageId: sid, phone: formatted },
-            preview: message,
         };
     } catch (err) {
         await outreach.recordOutreachEvent({
@@ -1007,15 +1241,9 @@ async function suggestMarketPriceForListing({ listingId } = {}) {
             metadata: { error: err.message, findingCode: finding?.code || null, source: 'listing' },
         });
         return {
+            ...baseResult,
             ok: false,
-            listingId: String(p.id),
-            finding: finding
-                ? { code: finding.code, severity: finding.severity, message: finding.message, payload: finding.payload }
-                : null,
-            suggestedRangeLabel,
-            asking: formatNairaCompact(asking),
             whatsapp: { ok: false, error: err.message, phone: formatted },
-            preview: message,
         };
     }
 }
@@ -1150,6 +1378,540 @@ async function runCaptureNudges({ olderThanHours = 48, limit = 30, publicBaseUrl
     };
 }
 
+const {
+    parseNeedsInfoRequest,
+    requestSuggestsWebForm,
+} = require('./needsInfoRequest');
+
+const PHOTO_LOC_RE =
+    /photo|image|picture|location|gps|pin|map|capture|geofenc|exterior|interior|shot|selfie|screen|laptop|junk|retake|content.?qa|area.?pin|city.?pin/i;
+const NO_RELIST_RE = /fraud|scam|fake|stolen|blacklist|\bban\b/i;
+const AUTO_NOTIFY_COOLDOWN_HOURS = Math.max(
+    1,
+    Number(process.env.VOS_AUTO_NOTIFY_COOLDOWN_HOURS) || 24,
+);
+
+function reasonSuggestsCapture(reason) {
+    return PHOTO_LOC_RE.test(String(reason || '')) || requestSuggestsWebForm(reason);
+}
+
+function reasonAllowsRelist(reason) {
+    return !NO_RELIST_RE.test(String(reason || ''));
+}
+
+function reasonFingerprint(reason) {
+    const norm = String(reason || '')
+        .toLowerCase()
+        .replace(/\s+/g, ' ')
+        .trim();
+    if (!norm) return null;
+    return crypto.createHash('sha1').update(norm).digest('hex').slice(0, 16);
+}
+
+async function wasRecentlyNotifiedEpisode(listingId, fingerprint, { hours = AUTO_NOTIFY_COOLDOWN_HOURS } = {}) {
+    if (!listingId || !fingerprint) return false;
+    const windowHours = Math.max(1, Number(hours) || 24);
+    try {
+        const { rows } = await pool.query(
+            `SELECT 1 FROM intake_outreach_events
+             WHERE listing_id = $1
+               AND kind IN ('needs_info_decision', 'rejected_decision', 'ai_needs_info', 'missing_info')
+               AND status IN ('sent', 'mock')
+               AND COALESCE(metadata->>'reason_fingerprint', '') = $2
+               AND sent_at >= NOW() - ($3::int * INTERVAL '1 hour')
+             LIMIT 1`,
+            [String(listingId), String(fingerprint), windowHours],
+        );
+        return rows.length > 0;
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * Soft WhatsApp to the lister when VOS Sets Needs info / Rejected (or AI auto).
+ * Prefers ADK listing-decision/notify (From memory); falls back to local Twilio.
+ * Never throws for Twilio failures — returns { ok:false, ... }.
+ */
+async function notifyListingDecisionWhatsApp({
+    listingId,
+    decision,
+    reason,
+    publicBaseUrl,
+    includeCaptureLink,
+    source = 'ops',
+    skipDedupe = false,
+} = {}) {
+    const lid = String(listingId || '').trim();
+    const decisionN = String(decision || '').trim().toLowerCase();
+    const why = String(reason || '').trim();
+    const src = String(source || 'ops').trim().toLowerCase() === 'ai_auto' ? 'ai_auto' : 'ops';
+    if (!lid) {
+        console.info('[listing-decision-wa] skip listingId_required');
+        return { ok: false, error: 'listingId required', skipped: true, skip_reason: 'listingId_required' };
+    }
+    if (!why) {
+        console.info('[listing-decision-wa] skip no_reason listing=%s', lid);
+        return { ok: false, error: 'reason required', skipped: true, skip_reason: 'no_reason' };
+    }
+    if (!['needs_info', 'rejected'].includes(decisionN)) {
+        return {
+            ok: false,
+            error: 'decision must be needs_info or rejected',
+            skipped: true,
+            skip_reason: 'bad_decision',
+        };
+    }
+
+    const fingerprint = reasonFingerprint(why);
+
+    const { rows } = await pool.query(
+        `SELECT p.id, p.property_id, p.title, p.city, p.neighborhood, p.area, p.location,
+                p.agency_id, p.property_type, a.phone AS agency_phone
+         FROM properties p
+         LEFT JOIN agencies a ON a.id = p.agency_id
+         WHERE p.id::text = $1 OR p.property_id = $1
+         LIMIT 1`,
+        [lid],
+    );
+    const p = rows[0];
+    if (!p) {
+        console.info('[listing-decision-wa] skip listing_not_found id=%s', lid);
+        return { ok: false, error: 'Listing not found', skipped: true, skip_reason: 'listing_not_found' };
+    }
+
+    if (!skipDedupe && fingerprint && (await wasRecentlyNotifiedEpisode(String(p.id), fingerprint))) {
+        console.info(
+            '[listing-decision-wa] skip already_notified listing=%s fp=%s source=%s',
+            p.id,
+            fingerprint,
+            src,
+        );
+        return {
+            ok: false,
+            skipped: true,
+            skip_reason: 'already_notified',
+            reason_fingerprint: fingerprint,
+            listingId: String(p.id),
+        };
+    }
+
+    let phone = null;
+    let pendingId = null;
+    try {
+        const { rows: pend } = await pool.query(
+            `SELECT id, submitter_phone FROM pending_listings
+             WHERE enqueued_listing_id::text = $1
+                OR enqueued_listing_id::text = $2
+             ORDER BY updated_at DESC NULLS LAST
+             LIMIT 1`,
+            [String(p.id), p.property_id || ''],
+        );
+        if (pend[0]?.submitter_phone) {
+            phone = pend[0].submitter_phone;
+            pendingId = pend[0].id != null ? String(pend[0].id) : null;
+        }
+    } catch {
+        /* ignore */
+    }
+    if (!phone) {
+        try {
+            const { rows: cap } = await pool.query(
+                `SELECT seller_phone FROM authenticated_captures
+                 WHERE (listing_id = $1 OR listing_id = $2)
+                   AND seller_phone IS NOT NULL AND TRIM(seller_phone) <> ''
+                 ORDER BY updated_at DESC NULLS LAST, created_at DESC
+                 LIMIT 1`,
+                [String(p.id), p.property_id || ''],
+            );
+            if (cap[0]?.seller_phone) phone = cap[0].seller_phone;
+        } catch {
+            /* ignore */
+        }
+    }
+    if (!phone) phone = p.agency_phone;
+    if (!phone) {
+        console.info('[listing-decision-wa] skip no_phone listing=%s source=%s', p.id, src);
+        return {
+            ok: false,
+            error: 'No seller/agency phone to WhatsApp',
+            skipped: true,
+            skip_reason: 'no_phone',
+            listingId: String(p.id),
+        };
+    }
+
+    const listingTitle =
+        p.title ||
+        [p.property_type, p.city || p.location].filter(Boolean).join(' — ') ||
+        'your listing';
+    const area = p.neighborhood || p.area || p.location || p.city || null;
+    const base = resolvePublicBase(publicBaseUrl);
+
+    let captureUrl = null;
+    let needsParsed = null;
+    const wantCapture =
+        decisionN === 'needs_info' &&
+        (includeCaptureLink === true ||
+            (includeCaptureLink !== false && reasonSuggestsCapture(why)));
+    if (wantCapture) {
+        try {
+            const junkShotKinds = await captures.junkShotKindsForListing(String(p.id));
+            needsParsed = parseNeedsInfoRequest(why, { junkShotKinds });
+            // Needs info: fresh token + ONLY requested items (not full type checklist).
+            const created = await captures.createSession({
+                listingId: String(p.id),
+                propertyType: p.property_type || null,
+                requiredShots: needsParsed.requiredShots,
+                requestedItems: needsParsed,
+                createdBy: src === 'ai_auto' ? 'vos-ai-needs-info-notify' : 'vos-needs-info-notify',
+                forceNew: true,
+            });
+            captureUrl = captures.publicCaptureUrl(created.session.token, base);
+        } catch (e) {
+            console.warn('[intakeSellerOps] capture link for needs_info skipped:', e.message);
+        }
+    }
+
+    let message;
+    try {
+        if (decisionN === 'needs_info') {
+            const nextAction = captureUrl
+                ? needsParsed && !needsParsed.atProperty
+                    ? `Open the link and enter what’s missing (${needsParsed.summary}).`
+                    : needsParsed?.summary
+                      ? `Open your link and send only what’s missing (${needsParsed.summary}).`
+                      : 'Open your link and send only what’s missing.'
+                : undefined;
+            message = buildNeedsInfoDecisionMessage({
+                listingTitle,
+                location: area,
+                reason: why,
+                captureUrl,
+                nextAction,
+            });
+        } else {
+            message = buildRejectedDecisionMessage({
+                listingTitle,
+                location: area,
+                reason: why,
+                allowRelist: reasonAllowsRelist(why),
+            });
+        }
+    } catch (e) {
+        return { ok: false, error: e.message || 'message_build_failed', skipped: true, skip_reason: 'message_build_failed' };
+    }
+
+    const formatted = formatNigerianPhone(phone) || phone;
+    const kind =
+        src === 'ai_auto'
+            ? 'ai_needs_info'
+            : decisionN === 'needs_info'
+              ? 'needs_info_decision'
+              : 'rejected_decision';
+
+    let waOk = false;
+    let sid = null;
+    let isMock = false;
+    let waError = null;
+    let waErrorCode = null;
+    let waFrom = null;
+    let via = 'adk';
+
+    try {
+        await acquireWhatsAppSlot();
+        const { sendListingDecisionNotifyViaAdk, recordOpsOutboundInAdkSession } = require('./adkBridge');
+        const adkRes = await sendListingDecisionNotifyViaAdk({
+            phone: formatted,
+            decision: decisionN,
+            reason: why,
+            title: listingTitle,
+            area,
+            captureUrl,
+            allowRelist: decisionN === 'rejected' ? reasonAllowsRelist(why) : null,
+        });
+
+        if (adkRes?.ok) {
+            waOk = true;
+            sid = adkRes.message_sid || adkRes.messageSid || null;
+            isMock = Boolean(sid && String(sid).startsWith('mock_'));
+            message = adkRes.message || message;
+            via = 'adk';
+        } else {
+            // Fallback: local seller Twilio (same From memory) if ADK unreachable.
+            via = 'local_fallback';
+            try {
+                const nextStep = captureUrl
+                    ? `Open your capture link at the property: ${captureUrl}`
+                    : 'Reply on WhatsApp with the missing detail, or update the listing and tell us when done.';
+                const wa = await sendSellerWhatsApp(formatted, message, {
+                    templateContentSid:
+                        decisionN === 'needs_info'
+                            ? process.env.TWILIO_TEMPLATE_SELLER_NEEDS_INFO || null
+                            : null,
+                    templateVariables:
+                        decisionN === 'needs_info'
+                            ? {
+                                  1: String(listingTitle || 'your listing').slice(0, 120),
+                                  2: String(why || '').slice(0, 200),
+                                  3: nextStep.slice(0, 900),
+                              }
+                            : undefined,
+                });
+                sid = wa?.sid ? String(wa.sid) : null;
+                isMock = Boolean(wa?.mock) || (sid && String(sid).startsWith('mock_'));
+                waOk = Boolean(wa?.ok);
+                waError = waOk ? null : wa?.error || adkRes?.error || 'WhatsApp undelivered';
+                waErrorCode = wa?.errorCode || null;
+                waFrom = wa?.from || null;
+            } catch (localErr) {
+                waOk = false;
+                waError = localErr.message || adkRes?.error || 'send_failed';
+            }
+            if (!waOk && !waError) waError = adkRes?.error || 'ADK notify failed';
+        }
+
+        try {
+            await outreach.recordOutreachEvent({
+                pendingListingId: pendingId,
+                listingId: String(p.id),
+                phone: formatted,
+                kind,
+                status: waOk ? (isMock ? 'mock' : 'sent') : 'failed',
+                messageSid: sid,
+                messagePreview: message,
+                metadata: {
+                    decision: decisionN,
+                    reason: why,
+                    reason_fingerprint: fingerprint,
+                    source: src,
+                    captureUrl,
+                    via,
+                    error: waOk ? null : waError,
+                    errorCode: waErrorCode,
+                    from: waFrom,
+                },
+            });
+        } catch (e) {
+            console.warn('[intakeSellerOps] outreach record failed:', e.message);
+        }
+
+        if (waOk && via === 'local_fallback') {
+            try {
+                await recordOpsOutboundInAdkSession({
+                    phone: formatted,
+                    message,
+                    kind,
+                    captureUrl,
+                    pendingListingId: pendingId,
+                    listingId: String(p.id),
+                    metadata: {
+                        messageId: sid,
+                        from: waFrom,
+                        decision: decisionN,
+                        source: src,
+                    },
+                });
+            } catch (e) {
+                console.warn('[intakeSellerOps] ADK transcript persist failed:', e.message);
+            }
+        }
+
+        console.info(
+            '[listing-decision-wa] %s listing=%s decision=%s source=%s via=%s',
+            waOk ? 'sent' : 'failed',
+            p.id,
+            decisionN,
+            src,
+            via,
+        );
+
+        return {
+            ok: waOk,
+            skipped: false,
+            decision: decisionN,
+            source: src,
+            phone: formatted,
+            message,
+            captureUrl,
+            reason_fingerprint: fingerprint,
+            via,
+            whatsapp: {
+                ok: waOk,
+                mock: isMock,
+                messageId: sid,
+                phone: formatted,
+                error: waOk ? null : waError,
+                errorCode: waErrorCode,
+                from: waFrom,
+            },
+        };
+    } catch (err) {
+        console.warn('[intakeSellerOps] decision WhatsApp soft-fail:', err.message);
+        try {
+            await outreach.recordOutreachEvent({
+                pendingListingId: pendingId,
+                listingId: String(p.id),
+                phone: formatted,
+                kind,
+                status: 'failed',
+                messagePreview: message,
+                metadata: {
+                    decision: decisionN,
+                    reason: why,
+                    reason_fingerprint: fingerprint,
+                    source: src,
+                    error: err.message,
+                },
+            });
+        } catch {
+            /* ignore */
+        }
+        return {
+            ok: false,
+            skipped: false,
+            decision: decisionN,
+            source: src,
+            phone: formatted,
+            message,
+            captureUrl,
+            reason_fingerprint: fingerprint,
+            whatsapp: {
+                ok: false,
+                error: err.message || 'send_failed',
+                phone: formatted,
+            },
+        };
+    }
+}
+
+/**
+ * After Recheck / geo-checks: if open blocks (or clear low-trust flags) exist,
+ * soft Needs-info WhatsApp once per problem episode (24h + reason fingerprint).
+ * Does not flip verification_status and never blocks the pipeline.
+ */
+async function maybeAutoNotifyVerificationProblems({
+    listingId,
+    verificationId = null,
+    trigger = 'recheck',
+} = {}) {
+    const lid = String(listingId || '').trim();
+    if (!lid) {
+        console.info('[vos-auto-wa] skip listingId_required');
+        return { ok: false, skipped: true, skip_reason: 'listingId_required' };
+    }
+
+    let vid = verificationId;
+    if (!vid) {
+        try {
+            const { rows } = await pool.query(
+                `SELECT lv.id
+                 FROM listing_verifications lv
+                 JOIN properties p ON p.id::text = lv.listing_id::text
+                    OR p.property_id = lv.listing_id
+                 WHERE p.id::text = $1 OR p.property_id = $1
+                 ORDER BY lv.updated_at DESC NULLS LAST
+                 LIMIT 1`,
+                [lid],
+            );
+            vid = rows[0]?.id || null;
+        } catch {
+            vid = null;
+        }
+    }
+    if (!vid) {
+        console.info('[vos-auto-wa] skip no_verification listing=%s', lid);
+        return { ok: false, skipped: true, skip_reason: 'no_verification', listingId: lid };
+    }
+
+    let findings = [];
+    let trustBand = null;
+    try {
+        const { rows: frows } = await pool.query(
+            `SELECT code, message, severity, state
+             FROM verification_findings
+             WHERE verification_id = $1 AND state = 'open'
+               AND severity IN ('block', 'flag')
+             ORDER BY CASE severity WHEN 'block' THEN 0 ELSE 1 END, created_at ASC
+             LIMIT 8`,
+            [vid],
+        );
+        findings = frows || [];
+        const { rows: trows } = await pool.query(
+            `SELECT trust_score_band FROM listing_verifications WHERE id = $1`,
+            [vid],
+        );
+        trustBand = trows[0]?.trust_score_band || null;
+    } catch (e) {
+        console.warn('[vos-auto-wa] findings load failed:', e.message);
+        return { ok: false, skipped: true, skip_reason: 'findings_load_failed', error: e.message };
+    }
+
+    const blocks = findings.filter((f) => f.severity === 'block');
+    const flags = findings.filter((f) => f.severity === 'flag');
+    const actionable = blocks.length
+        ? blocks
+        : trustBand === 'low' && flags.length
+          ? flags.slice(0, 2)
+          : [];
+
+    if (!actionable.length) {
+        console.info(
+            '[vos-auto-wa] skip no_clear_problem listing=%s blocks=%s flags=%s band=%s trigger=%s',
+            lid,
+            blocks.length,
+            flags.length,
+            trustBand,
+            trigger,
+        );
+        return {
+            ok: false,
+            skipped: true,
+            skip_reason: 'no_clear_problem',
+            listingId: lid,
+            open_blocks: blocks.length,
+            open_flags: flags.length,
+            trust_band: trustBand,
+        };
+    }
+
+    const lines = actionable
+        .map((f) => String(f.message || f.code || '').trim())
+        .filter(Boolean);
+    if (!lines.length) {
+        console.info('[vos-auto-wa] skip no_reason listing=%s trigger=%s', lid, trigger);
+        return { ok: false, skipped: true, skip_reason: 'no_reason', listingId: lid };
+    }
+
+    const reason = lines.slice(0, 2).join('; ').slice(0, 280);
+    const result = await notifyListingDecisionWhatsApp({
+        listingId: lid,
+        decision: 'needs_info',
+        reason,
+        source: 'ai_auto',
+        includeCaptureLink: reasonSuggestsCapture(reason) ? true : undefined,
+    });
+
+    console.info(
+        '[vos-auto-wa] %s listing=%s trigger=%s skip=%s ok=%s',
+        result.skipped ? 'skipped' : result.ok ? 'fired' : 'failed',
+        lid,
+        trigger,
+        result.skip_reason || null,
+        result.ok,
+    );
+
+    return {
+        ...result,
+        trigger,
+        auto: true,
+        open_blocks: blocks.length,
+        open_flags: flags.length,
+        trust_band: trustBand,
+        reason,
+    };
+}
+
 module.exports = {
     AGENCY_THRESHOLD,
     phoneVariants,
@@ -1167,4 +1929,9 @@ module.exports = {
     bulkRequestCapture,
     runCaptureNudges,
     inferMissingFields,
+    notifyListingDecisionWhatsApp,
+    maybeAutoNotifyVerificationProblems,
+    reasonSuggestsCapture,
+    reasonAllowsRelist,
+    reasonFingerprint,
 };

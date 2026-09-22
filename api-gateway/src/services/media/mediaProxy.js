@@ -1,23 +1,10 @@
 /**
  * Authenticated media proxy for admin UI.
- * Streams Twilio Media (Basic auth) and private/public GCS objects from our listings bucket.
+ * Streams Twilio Media (Basic auth) and listings-bucket objects (S3 / GCS).
  */
 
-const { Storage } = require('@google-cloud/storage');
-const { objectPathFromUrl, GCS_BUCKET } = require('./publicMediaUrl');
-
-const storageConfig = {
-    projectId: process.env.FIREBASE_PROJECT_ID,
-    credentials: {
-        client_email: process.env.FIREBASE_CLIENT_EMAIL,
-        private_key: process.env.FIREBASE_PRIVATE_KEY?.replace(/\\n/g, '\n'),
-    },
-};
-
-const storage =
-    storageConfig.projectId && storageConfig.credentials.client_email
-        ? new Storage(storageConfig)
-        : new Storage();
+const { objectPathFromUrl } = require('./publicMediaUrl');
+const { getObject } = require('./objectStore');
 
 function isTwilioMediaUrl(url) {
     try {
@@ -28,7 +15,7 @@ function isTwilioMediaUrl(url) {
     }
 }
 
-function isOurGcsUrl(url) {
+function isOurMediaUrl(url) {
     return Boolean(objectPathFromUrl(url));
 }
 
@@ -73,24 +60,15 @@ async function fetchProxiedMedia(url) {
         return { buffer, contentType };
     }
 
-    if (isOurGcsUrl(trimmed)) {
+    if (isOurMediaUrl(trimmed)) {
         const objectPath = objectPathFromUrl(trimmed);
-        const file = storage.bucket(GCS_BUCKET).file(objectPath);
-        const [exists] = await file.exists();
-        if (!exists) {
-            const err = new Error('GCS object not found');
-            err.status = 404;
-            throw err;
-        }
-        const [metadata] = await file.getMetadata();
-        const [buffer] = await file.download();
+        const { buffer, contentType } = await getObject(objectPath);
         if (!buffer || buffer.length < 32) {
-            const err = new Error('GCS object too small or corrupt');
+            const err = new Error('Media object too small or corrupt');
             err.status = 502;
             throw err;
         }
-        const contentType = metadata.contentType || 'image/jpeg';
-        return { buffer, contentType };
+        return { buffer, contentType: contentType || 'image/jpeg' };
     }
 
     const err = new Error('URL host not allowed for media proxy');
@@ -104,7 +82,6 @@ function needsAdminMediaProxy(url) {
     if (isTwilioMediaUrl(trimmed)) return true;
     const path = objectPathFromUrl(trimmed);
     if (!path) return false;
-    // Private-ish prefixes — always proxy so ACL changes don't break Queue.
     return (
         path.startsWith('authenticated-captures/') ||
         path.startsWith('field-jobs/') ||
@@ -117,5 +94,6 @@ module.exports = {
     fetchProxiedMedia,
     needsAdminMediaProxy,
     isTwilioMediaUrl,
-    isOurGcsUrl,
+    isOurGcsUrl: isOurMediaUrl,
+    isOurMediaUrl,
 };

@@ -12,11 +12,11 @@ The application now listens for `SIGTERM` and `SIGINT` signals. When received (e
 4. Exits cleanly after cleanup.
 
 ### Enhanced Health Checks
-The `/health` endpoint now verifies connectivity to:
-- **PostgreSQL Database**: Performs a `SELECT 1` query.
-- **Firebase Admin SDK**: Checks if the SDK is initialized.
+The `/health` endpoint uses a **dedicated 2-connection pool** and a **2-second timeout** (`SELECT 1`). It does not borrow from the main application pool (default `DB_POOL_MAX=25`), so long listing transactions cannot stall Cloud Run / load-balancer probes into 503/504s.
 
-If any critical dependency is down, the endpoint returns a `503 Service Unavailable` status, allowing Cloud Run to restart the instance or redirect traffic.
+If the database is unreachable within 2 seconds, the endpoint returns `503 Service Unavailable`.
+
+Listing creation (`POST /agency/listings`) commits the property + verification row first, then runs anomaly checks in the background so those queries do not hold a transaction open.
 
 ### Structured Logging
 Logs are now outputted in JSON format (via `src/utils/logger.js`). This allows Google Cloud Logging to parse severity levels, metadata, and error stacks automatically, making debugging much easier.

@@ -1,0 +1,66 @@
+{
+  "_readme": [
+    "Hand-labelled calibration fixtures for pin resolution.",
+    "",
+    "GROUND TRUTH RULES — read before adding a row:",
+    "  • truth_lat/truth_lng must come from a human on the ground: a capture GPS",
+    "    reading, an ops visit, a field job, or a surveyed corner.",
+    "  • A geocode is NEVER ground truth. Neither is another model's output.",
+    "  • If you do not have a real on-site coordinate, do not add the row. An",
+    "    invented label is worse than a missing one because it looks like evidence.",
+    "",
+    "The rows below are marked pending_ground_truth: the adverts are real inputs",
+    "we want scored, but the on-site coordinates have NOT been collected yet, so",
+    "they carry no truth_lat/truth_lng and the harness will skip them until an",
+    "ops visit fills them in. This is deliberately a handful of honest stubs",
+    "rather than two hundred fabricated labels.",
+    "",
+    "Run: node api-gateway/scripts/pin-calibration.js --file data/calibration/durumi.json"
+  ],
+  "labels": [
+    {
+      "label_ref": "durumi-ais-01",
+      "advert_text": "Durumi, Along American International School, Abuja",
+      "district": "Durumi",
+      "state": "FCT",
+      "pending_ground_truth": true,
+      "truth_source": null,
+      "truth_lat": null,
+      "truth_lng": null,
+      "truth_note": "Needs an ops visit or a capture-GPS reading at the gate before this row can score."
+    },
+    {
+      "label_ref": "durumi-ais-02",
+      "advert_text": "4 bedroom terrace duplex for sale, Durumi District Abuja, opposite the filling station on American International School road, 400sqm plot",
+      "district": "Durumi",
+      "state": "FCT",
+      "pending_ground_truth": true,
+      "truth_source": null,
+      "truth_lat": null,
+      "truth_lng": null,
+      "truth_note": "Two-landmark case — the intersection region is what we most want to measure."
+    },
+    {
+      "label_ref": "durumi-market-01",
+      "advert_text": "5 bedroom fully detached duplex behind Durumi Market, Abuja, 650sqm",
+      "district": "Durumi",
+      "state": "FCT",
+      "pending_ground_truth": true,
+      "truth_source": null,
+      "truth_lat": null,
+      "truth_lng": null,
+      "truth_note": "Tests the 'behind' annulus against a real market frontage."
+    },
+    {
+      "label_ref": "durumi-near-01",
+      "advert_text": "3 bedroom flat near Durumi Market Abuja",
+      "district": "Durumi",
+      "state": "FCT",
+      "pending_ground_truth": true,
+      "truth_source": null,
+      "truth_lat": null,
+      "truth_lng": null,
+      "truth_note": "'near' must stay capped at block however well everything else scores."
+    }
+  ]
+}

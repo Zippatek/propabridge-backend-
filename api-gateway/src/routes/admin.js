@@ -1,20 +1,41 @@
 const express = require('express');
 const https = require('https');
 const router = express.Router();
-const { Storage } = require('@google-cloud/storage');
-const { GoogleGenerativeAI } = require('@google/generative-ai');
 const { pool } = require('../config/database');
 const { normalizeListingType } = require('../utils/normalizeListingType');
 const { normalizePropertyType } = require('../utils/normalizePropertyType');
 const verification = require('../services/verification');
-const { CDN_DOMAIN } = require('../services/media/uploadToCDN');
+const { CDN_DOMAIN, uploadToCDN } = require('../services/media/uploadToCDN');
 const { toPublicMediaUrl } = require('../services/media/publicMediaUrl');
+const { listKeys, deleteObject, listingsBucket, publicUrlForKey } = require('../services/media/objectStore');
 const { fetchOsmBuildings, mergeFootprints } = require('../services/overpass');
 const { generatePropertyId, getCityCode } = require('../utils/propertyId');
 const multer = require('multer');
 const csv = require('csv-parser');
 const fs = require('fs');
 const upload = multer({ dest: '/tmp/csv-uploads/' });
+const uploadMem = multer({ storage: multer.memoryStorage() });
+
+// POST /admin/upload-image
+// General-purpose image upload for the admin dashboard (e.g., properties)
+router.post('/upload-image', verifyAdminRole, uploadMem.single('file'), async (req, res) => {
+    try {
+        if (!req.file) {
+            return res.status(400).json({ detail: 'No file uploaded' });
+        }
+        
+        // Determine object prefix based on query param (e.g. ?folder=properties)
+        const folder = req.query.folder || 'misc';
+        const prefix = `${folder}/`;
+        
+        const publicUrl = await uploadToCDN(req.file.buffer, req.file.mimetype, prefix);
+        
+        res.json({ url: publicUrl });
+    } catch (err) {
+        console.error('[Admin Upload Image Error]', err.message);
+        res.status(500).json({ detail: 'Upload failed: ' + err.message });
+    }
+});
 /** Accepts property id (including PB- prefixed) or listing_verifications.id UUID in the URL. */
 async function resolveListingIdForVerificationParam(db, rawParam) {
     const id = rawParam == null ? '' : String(rawParam).trim();
@@ -72,13 +93,198 @@ async function withSavepoint(client, name, fn) {
 // Falls back to 'supersecret-admin-token' so the service still works locally without a .env.
 const ADMIN_TOKEN = process.env.ADMIN_BACKEND_TOKEN || 'supersecret-admin-token';
 
-const verifyAdminRole = (req, res, next) => {
+function verifyAdminRole(req, res, next) {
     const adminToken = req.headers['x-admin-token'];
     if (!adminToken || adminToken !== ADMIN_TOKEN) {
         return res.status(403).json({ success: false, message: 'Forbidden. Admin role required.' });
     }
     next();
 };
+
+
+// ── GET/PUT /admin/settings/twilio/:key ─────────────────────────────────
+router.get('/settings/twilio/:key', verifyAdminRole, async (req, res) => {
+    try {
+        const { getTwilioMarketingSetting, TWILIO_COST_NOTE, publicSource } = require('../services/platformSettings');
+        const key = req.params.key;
+        const setting = await getTwilioMarketingSetting(key);
+        res.json({
+            key: key,
+            label: 'Twilio Option',
+            enabled: setting.enabled,
+            source: publicSource(setting.source),
+            updated_at: setting.updated_at || null,
+            note: TWILIO_COST_NOTE
+        });
+    } catch (e) {
+        console.error('Failed to get Twilio setting:', e);
+        res.status(500).json({ error: e.message });
+    }
+});
+
+router.put('/settings/twilio/:key', verifyAdminRole, async (req, res) => {
+    try {
+        if (typeof req.body?.enabled !== 'boolean') {
+            return res.status(400).json({ error: 'Body must include boolean enabled' });
+        }
+        const { setTwilioMarketingSetting, TWILIO_COST_NOTE, publicSource } = require('../services/platformSettings');
+        const updatedBy = (req.headers['x-admin-actor'] && String(req.headers['x-admin-actor']).slice(0, 120)) || 'admin';
+        const key = req.params.key;
+        const setting = await setTwilioMarketingSetting(key, !!req.body.enabled, updatedBy);
+        res.json({
+            ok: true,
+            key: key,
+            enabled: setting.enabled,
+            source: publicSource(setting.source),
+            updated_at: setting.updated_at || null,
+            note: TWILIO_COST_NOTE
+        });
+    } catch (e) {
+        console.error('Failed to update Twilio setting:', e);
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// ── GET/PUT /admin/settings/earth-engine ─────────────────────────────────────
+// Persistent cost-control toggle for Google Earth Engine (Sentinel temporal).
+// Default ON. Off skips EE init/spawn and returns last cached result when present.
+router.get('/settings/earth-engine', verifyAdminRole, async (_req, res) => {
+    try {
+        const {
+            getEarthEngineSetting,
+            envEarthEngineDefault,
+            EE_COST_NOTE,
+            KEY_EARTH_ENGINE,
+            publicSource,
+        } = require('../services/platformSettings');
+        const setting = await getEarthEngineSetting();
+        res.json({
+            key: KEY_EARTH_ENGINE,
+            label: 'Earth Engine / satellite analysis',
+            enabled: setting.enabled,
+            source: publicSource(setting.source),
+            env_default: envEarthEngineDefault(),
+            updated_at: setting.updated_at || null,
+            updated_by: setting.updated_by || null,
+            note: EE_COST_NOTE,
+        });
+    } catch (err) {
+        console.error('[settings/earth-engine GET]', err.message);
+        res.status(500).json({ error: err.message || 'Failed to read Earth Engine setting' });
+    }
+});
+
+router.put('/settings/earth-engine', verifyAdminRole, async (req, res) => {
+    try {
+        if (typeof req.body?.enabled !== 'boolean') {
+            return res.status(400).json({ error: 'Body must include boolean enabled' });
+        }
+        const {
+            setEarthEngineEnabled,
+            EE_COST_NOTE,
+            KEY_EARTH_ENGINE,
+            publicSource,
+        } = require('../services/platformSettings');
+        const updatedBy =
+            (req.headers['x-admin-actor'] && String(req.headers['x-admin-actor']).slice(0, 120)) ||
+            'admin';
+        const setting = await setEarthEngineEnabled(!!req.body.enabled, updatedBy);
+        console.log(
+            `[settings/earth-engine] set enabled=${setting.enabled} by=${updatedBy}`,
+        );
+        res.json({
+            ok: true,
+            key: KEY_EARTH_ENGINE,
+            label: 'Earth Engine / satellite analysis',
+            enabled: setting.enabled,
+            source: publicSource(setting.source),
+            updated_at: setting.updated_at || null,
+            updated_by: setting.updated_by || null,
+            note: EE_COST_NOTE,
+        });
+    } catch (err) {
+        console.error('[settings/earth-engine PUT]', err.message);
+        res.status(500).json({ error: err.message || 'Failed to update Earth Engine setting' });
+    }
+});
+
+// ── GET/PUT /admin/settings/radar-prospecting ────────────────────────────────
+// Persistent cost-control toggle for Radar / Serper lead-finding.
+// Default ON. Off skips new prospecting calls; last cached leads stay visible.
+// Does NOT gate Serper used by paid L1 verification reports (webSearch.js).
+router.get('/settings/radar-prospecting', verifyAdminRole, async (_req, res) => {
+    try {
+        const {
+            getRadarProspectingSetting,
+            envRadarProspectingDefault,
+            RADAR_COST_NOTE,
+            KEY_RADAR_PROSPECTING,
+            publicSource,
+        } = require('../services/platformSettings');
+        const setting = await getRadarProspectingSetting();
+        res.json({
+            key: KEY_RADAR_PROSPECTING,
+            label: 'Radar prospect / lead-finding',
+            enabled: setting.enabled,
+            source: publicSource(setting.source),
+            env_default: envRadarProspectingDefault(),
+            updated_at: setting.updated_at || null,
+            updated_by: setting.updated_by || null,
+            note: RADAR_COST_NOTE,
+        });
+    } catch (err) {
+        console.error('[settings/radar-prospecting GET]', err.message);
+        res.status(500).json({ error: err.message || 'Failed to read Radar prospecting setting' });
+    }
+});
+
+router.put('/settings/radar-prospecting', verifyAdminRole, async (req, res) => {
+    try {
+        if (typeof req.body?.enabled !== 'boolean') {
+            return res.status(400).json({ error: 'Body must include boolean enabled' });
+        }
+        const {
+            setRadarProspectingEnabled,
+            RADAR_COST_NOTE,
+            KEY_RADAR_PROSPECTING,
+            publicSource,
+        } = require('../services/platformSettings');
+        const updatedBy =
+            (req.headers['x-admin-actor'] && String(req.headers['x-admin-actor']).slice(0, 120)) ||
+            'admin';
+        const setting = await setRadarProspectingEnabled(!!req.body.enabled, updatedBy);
+        console.log(
+            `[settings/radar-prospecting] set enabled=${setting.enabled} by=${updatedBy}`,
+        );
+        res.json({
+            ok: true,
+            key: KEY_RADAR_PROSPECTING,
+            label: 'Radar prospect / lead-finding',
+            enabled: setting.enabled,
+            source: publicSource(setting.source),
+            updated_at: setting.updated_at || null,
+            updated_by: setting.updated_by || null,
+            note: RADAR_COST_NOTE,
+        });
+    } catch (err) {
+        console.error('[settings/radar-prospecting PUT]', err.message);
+        res.status(500).json({ error: err.message || 'Failed to update Radar prospecting setting' });
+    }
+});
+
+router.get('/ops/errors', verifyAdminRole, async (req, res) => {
+    try {
+        const { fetchOpsErrors } = require('../services/opsErrors');
+        const window = String(req.query.window || '1h');
+        const rawLimit = parseInt(String(req.query.limit || '80'), 10);
+        const limit = Math.min(Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : 80, 200);
+        const errors = await fetchOpsErrors({ window, limit });
+        res.json({ ok: true, window, count: errors.length, errors });
+    } catch (err) {
+        console.error('[ops/errors GET]', err.message);
+        res.status(500).json({ error: err.message || 'Failed to read ops errors' });
+    }
+});
 
 /** Upcoming / all appointments (agency + consumer scheduler rows), soonest first. */
 router.get('/appointments', verifyAdminRole, async (req, res) => {
@@ -291,6 +497,7 @@ const ADMIN_LISTING_SELECT = `
     l.created_at,
     l.updated_at,
     a.name AS agency_name,
+    a.phone AS agency_phone,
     a.id   AS agency_id,
     (dup.slug IS NOT NULL) AS duplicate_slug`;
 
@@ -675,6 +882,167 @@ router.post('/verifications-coverage/sweep-outcomes', verifyAdminRole, async (re
     }
 });
 
+// Bulk geo recheck for pinned provisional / missing-coverage listings.
+// Safe rate limits; also runs on an hourly scheduler + boot delay.
+router.post('/verifications/geo-checks/batch', verifyAdminRole, async (req, res) => {
+    try {
+        const { runProvisionalGeoBatch, isBatchRunning } = require('../services/geoRecheckBatch');
+        if (isBatchRunning()) {
+            return res.status(409).json({ error: 'A geo batch is already running' });
+        }
+        const limit = Math.min(50, Math.max(1, parseInt(req.body?.limit, 10) || 12));
+        const result = await runProvisionalGeoBatch(pool, {
+            limit,
+            concurrency: 1,
+            gapMs: Number(req.body?.gap_ms) || 1500,
+        });
+        res.json(result);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// Heal polluted properties.city values (full address → known city token).
+router.post('/verifications/heal-cities', verifyAdminRole, async (req, res) => {
+    try {
+        const { healPropertyCities } = require('../services/normalizeLocation');
+        const result = await healPropertyCities(pool, {
+            limit: Math.min(2000, Math.max(1, parseInt(req.body?.limit, 10) || 500)),
+        });
+        res.json(result);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+/**
+ * Propabridge Price Opinion — run evaluator on a listing or ad-hoc subject.
+ * POST /admin/price-opinion
+ * Body: { listingId } OR subject fields (city, property_type, bedrooms, asking_price_ngn, …)
+ */
+router.post('/price-opinion', verifyAdminRole, async (req, res) => {
+    try {
+        const {
+            computePriceOpinion,
+            persistPriceOpinion,
+        } = require('../services/priceIntelligence');
+        const body = req.body || {};
+        let input = { ...body, computed_by: 'admin_tools' };
+
+        if (body.listingId || body.listing_id) {
+            const lid = await resolveListingIdForVerificationParam(
+                pool,
+                body.listingId || body.listing_id,
+            );
+            if (!lid) return res.status(404).json({ error: 'Listing not found' });
+            const { rows } = await pool.query(
+                `SELECT id::text AS id, property_id, city, neighborhood, area,
+                        location, address, property_type, bedrooms, bathrooms, listing_type,
+                        intent, price, latitude, longitude, size_sqm, built_up_area_sqm,
+                        is_estate_unit, estate_name
+                   FROM properties
+                  WHERE id::text = $1
+                  LIMIT 1`,
+                [lid],
+            );
+            const p = rows[0];
+            if (!p) return res.status(404).json({ error: 'Listing not found' });
+            input = {
+                asking_price_ngn: body.asking_price_ngn ?? p.price,
+                city: body.city ?? p.city,
+                neighborhood: body.neighborhood ?? p.neighborhood ?? p.area ?? p.location,
+                property_type: body.property_type ?? p.property_type,
+                bedrooms: body.bedrooms ?? p.bedrooms,
+                bathrooms: body.bathrooms ?? p.bathrooms,
+                listing_type: body.listing_type ?? p.listing_type,
+                intent: body.intent ?? p.intent,
+                listing_id: p.id,
+                property_id: p.property_id,
+                latitude: body.latitude ?? body.lat ?? p.latitude,
+                longitude: body.longitude ?? body.lng ?? p.longitude,
+                size_sqm: body.size_sqm ?? p.size_sqm,
+                built_up_area_sqm: body.built_up_area_sqm ?? p.built_up_area_sqm,
+                is_estate_unit: body.is_estate_unit ?? p.is_estate_unit,
+                estate_name: body.estate_name ?? p.estate_name,
+                address: p.address || p.location,
+                computed_by: 'admin_tools',
+            };
+        }
+
+        const opinion = await computePriceOpinion(pool, input);
+        const saved = await persistPriceOpinion(pool, opinion, {
+            listing_id: input.listing_id || null,
+            computed_by: 'admin_tools',
+        });
+        res.json({ ok: true, opinion, saved });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+/** Latest persisted opinion for a listing. */
+router.get('/price-opinion/:listingId', verifyAdminRole, async (req, res) => {
+    try {
+        const { getLatestPriceOpinion } = require('../services/priceIntelligence');
+        const lid = await resolveListingIdForVerificationParam(pool, req.params.listingId);
+        if (!lid) return res.status(404).json({ error: 'Listing not found' });
+        const row = await getLatestPriceOpinion(pool, lid);
+        res.json({ ok: true, listingId: lid, opinion: row });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// Document OCR → findings (no government registry claim).
+router.post('/verifications/:listingId/documents/ocr', verifyAdminRole, async (req, res) => {
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        const listingId = await resolveListingIdForVerificationParam(client, req.params.listingId);
+        if (!listingId) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ error: 'Property not found' });
+        }
+        const verificationId = await verification.ensureVerificationRow(client, listingId);
+        const documentUrl = req.body?.document_url || req.body?.url;
+        if (!documentUrl) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({ error: 'document_url required' });
+        }
+        const { runDocumentOcrCheck } = require('../services/documentOcr');
+        const result = await runDocumentOcrCheck(client, verificationId, {
+            documentUrl,
+            documentKind: req.body?.document_kind || req.body?.kind || null,
+            uploadedBy: req.body?.uploaded_by || 'admin',
+        });
+        const trust = await verification.computeTrustScore(client, verificationId);
+        await client.query('COMMIT');
+        res.json({ ...result, trust });
+    } catch (err) {
+        try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+        res.status(500).json({ error: err.message });
+    } finally {
+        client.release();
+    }
+});
+
+// Confirm staged capture media into the public listing gallery.
+router.post('/verifications/:listingId/capture-gallery/confirm', verifyAdminRole, async (req, res) => {
+    try {
+        const captures = require('../services/authenticatedCaptures');
+        const listingId = req.params.listingId;
+        const result = await captures.confirmCaptureGallery(listingId, {
+            captureId: req.body?.capture_id || null,
+            urls: Array.isArray(req.body?.urls) ? req.body.urls : null,
+            setCover: !!req.body?.set_cover,
+            confirmedBy: req.body?.confirmed_by || 'ops',
+        });
+        res.json(result);
+    } catch (err) {
+        res.status(err.status || 500).json({ error: err.message });
+    }
+});
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Verification queue
 // ─────────────────────────────────────────────────────────────────────────────
@@ -696,6 +1064,7 @@ router.get('/verifications', verifyAdminRole, async (req, res) => {
                 l.verification_status,
                 l.created_at,
                 a.name            AS agency_name,
+                a.phone           AS agency_phone,
                 lv.id             AS verification_id,
                 lv.cadastral_zone,
                 lv.plot_number,
@@ -707,6 +1076,7 @@ router.get('/verifications', verifyAdminRole, async (req, res) => {
                 COUNT(vf.id) FILTER (WHERE vf.state = 'open' AND vf.severity = 'flag')  AS open_flags,
                 (
                   SELECT json_build_object(
+                    'id', pf.id,
                     'code', pf.code,
                     'severity', pf.severity,
                     'message', pf.message,
@@ -738,7 +1108,7 @@ router.get('/verifications', verifyAdminRole, async (req, res) => {
                OR (l.property_id IS NOT NULL AND lv.listing_id::text = l.property_id)
              LEFT JOIN verification_findings vf ON vf.verification_id::text = lv.id::text
              WHERE l.verification_status = ANY($1::varchar[])
-             GROUP BY l.id, a.name, lv.id
+             GROUP BY l.id, a.name, a.phone, lv.id
              ORDER BY l.created_at DESC
              LIMIT $2`,
             [statuses, limit]
@@ -756,7 +1126,7 @@ router.get('/verifications/:listingId', verifyAdminRole, async (req, res) => {
         if (!listingId) return res.status(404).json({ error: 'Property not found' });
 
         const { rows: lrows } = await pool.query(
-            `SELECT l.*, a.name AS agency_name
+            `SELECT l.*, a.name AS agency_name, a.phone AS agency_phone
              FROM properties l LEFT JOIN agencies a ON a.id = l.agency_id
              WHERE l.id::text = $1`,
             [listingId]
@@ -856,15 +1226,23 @@ router.get('/verifications/:listingId', verifyAdminRole, async (req, res) => {
             documents = dr.rows;
         }
 
-        res.json({ listing, verification: verificationRow, findings, documents });
+        let price_opinion = null;
+        try {
+            const { getLatestPriceOpinion } = require('../services/priceIntelligence');
+            price_opinion = await getLatestPriceOpinion(pool, listingId);
+        } catch {
+            /* table may not exist pre-migration */
+        }
+
+        res.json({ listing, verification: verificationRow, findings, documents, price_opinion });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
 });
 
-// Run the §10 geospatial cross-check (U-Net + Sentinel-2). Returns the model
-// output and writes findings. If the model isn't deployed, returns
-// {status:'unavailable'} — by design, never fabricated.
+// Run the §10 geospatial cross-check (legacy fraud-service U-Net stub).
+// Production existence uses PostGIS multi-source footprints, not U-Net.
+// Stub correctly returns {status:'unavailable'} — by design, never fabricated.
 router.post('/verifications/:listingId/geospatial-recheck', verifyAdminRole, async (req, res) => {
     const client = await pool.connect();
     try {
@@ -960,13 +1338,76 @@ router.post('/verifications/:listingId/recheck', verifyAdminRole, async (req, re
     }
     client.release();
 
-    // ── Phase 2: satellite + Street View vision, no DB connection held ───────
-    let satelliteResult = null;
-    try {
-        satelliteResult = await verification.analyzeSatelliteVision(pool, verificationId);
-    } catch (e) {
-        console.warn('[recheck] Satellite vision analysis failed (non-fatal):', e.message);
-        satelliteResult = { status: 'error', note: e.message };
+    // ── Phase 2+4: Maps/Bedrock vision + Sentinel EE in parallel ─────────────
+    // Never wait on Gemini. Cap each upstream so Recheck cannot hang the ALB.
+    const withTimeout = (promise, ms, label) =>
+        Promise.race([
+            promise,
+            new Promise((resolve) =>
+                setTimeout(
+                    () => resolve({ status: 'error', note: `${label} timed out. Try Recheck again.` }),
+                    ms,
+                ),
+            ),
+        ]);
+
+    const [satelliteRaw, sentinelRaw] = await Promise.all([
+        withTimeout(
+            verification.analyzeSatelliteVision(pool, verificationId).catch((e) => ({
+                status: 'error',
+                note: e.message,
+            })),
+            25000,
+            'AI Vision (Maps + Bedrock)',
+        ),
+        withTimeout(
+            (async () => {
+                const sentClient = await pool.connect();
+                try {
+                    await sentClient.query('BEGIN');
+                    const result = await withSavepoint(sentClient, 'sp_recheck_sentinel', () =>
+                        verification.runSentinelTemporalCheck(sentClient, verificationId, {
+                            force: true,
+                            timeoutMs: 25000,
+                        }),
+                    );
+                    trust = await verification.computeTrustScore(sentClient, verificationId);
+                    await sentClient.query('COMMIT');
+                    return result;
+                } catch (e) {
+                    try { await sentClient.query('ROLLBACK'); } catch { /* ignore */ }
+                    console.warn('[recheck] Sentinel temporal failed (non-fatal):', e.message);
+                    return { status: 'error', note: e.message };
+                } finally {
+                    sentClient.release();
+                }
+            })(),
+            28000,
+            'Earth Engine',
+        ),
+    ]);
+
+    let satelliteResult = satelliteRaw;
+    let sentinelResult = sentinelRaw;
+    if (satelliteResult && satelliteResult.note) {
+        satelliteResult = {
+            ...satelliteResult,
+            note: verification.humanizeGeoCheckNote(satelliteResult.note),
+        };
+    }
+    if (sentinelResult && sentinelResult.note) {
+        sentinelResult = {
+            ...sentinelResult,
+            note: verification.humanizeGeoCheckNote(sentinelResult.note),
+        };
+    }
+    if (satelliteResult && satelliteResult.status !== 'complete' && satelliteResult.status !== 'error') {
+        if (satelliteResult.status === 'unavailable' || satelliteResult.status === 'no_geometry') {
+            satelliteResult = {
+                ...satelliteResult,
+                note: verification.humanizeGeoCheckNote(satelliteResult.note || satelliteResult.status),
+            };
+        }
     }
 
     // ── Phase 3: persist the vision result + recompute trust ─────────────────
@@ -989,7 +1430,34 @@ router.post('/verifications/:listingId/recheck', verifyAdminRole, async (req, re
         }
     }
 
-    res.json({ findings, footprint_check: footprintResult, satellite_check: satelliteResult, trust });
+    // Soft AI auto-notify lister when checks raise clear blocks (never blocks recheck).
+    let autoWhatsapp = null;
+    try {
+        const listingIdForNotify = await resolveListingIdForVerificationParam(
+            pool,
+            req.params.listingId,
+        );
+        if (listingIdForNotify && verificationId) {
+            const ops = require('../services/intakeSellerOps');
+            autoWhatsapp = await ops.maybeAutoNotifyVerificationProblems({
+                listingId: listingIdForNotify,
+                verificationId,
+                trigger: 'recheck',
+            });
+        }
+    } catch (waErr) {
+        console.warn('[recheck] auto WhatsApp soft-fail:', waErr.message);
+        autoWhatsapp = { ok: false, skipped: false, error: waErr.message };
+    }
+
+    res.json({
+        findings,
+        footprint_check: footprintResult,
+        satellite_check: satelliteResult,
+        sentinel_check: sentinelResult,
+        trust,
+        auto_whatsapp: autoWhatsapp,
+    });
 });
 
 // ── POST /admin/verifications/:listingId/geo-checks ───────────────────────────
@@ -1031,6 +1499,7 @@ router.post('/verifications/:listingId/geo-checks', verifyAdminRole, async (req,
         const { rows: cacheRows } = await pool.query(
             `SELECT lv.satellite_vision_result, lv.satellite_vision_at,
                     lv.footprint_check_result, lv.footprint_check_at,
+                    lv.sentinel_temporal_result, lv.sentinel_temporal_at,
                     lv.detected_built_footprint_sqm, lv.model_confidence,
                     p.latitude, p.longitude, p.polygon_geojson, p.property_type
              FROM listing_verifications lv
@@ -1094,7 +1563,9 @@ router.post('/verifications/:listingId/geo-checks', verifyAdminRole, async (req,
             }
         }
 
-        // Always attach live geometries for the map (cheap).
+        // Always attach live geometries for the map (cheap PostGIS + optional live OSM).
+        // Root cause of "only Google Buildings": features lacked properties.source so the
+        // Queue map styled every polygon orange; OSM/both legend never got tags.
         if (includeGeometries && footprintResult && footprintResult.status !== 'dataset_not_loaded') {
             try {
                 const poly = cache.polygon_geojson;
@@ -1108,8 +1579,6 @@ router.post('/verifications/:listingId/geo-checks', verifyAdminRole, async (req,
                           SELECT ST_GeogFromText('SRID=4326;' || ST_AsText(ST_GeomFromGeoJSON($1::text))) AS geog
                         )
                         SELECT
-                          COUNT(*)::int AS buildings_inside_count,
-                          COALESCE(SUM(bf.area_in_meters), 0)::numeric AS total_footprint_area_m2,
                           ST_Area((SELECT geog FROM search_geog))::numeric AS polygon_area_m2,
                           json_agg(
                             json_build_object(
@@ -1117,25 +1586,24 @@ router.post('/verifications/:listingId/geo-checks', verifyAdminRole, async (req,
                               'geometry', ST_AsGeoJSON(bf.geom::geometry)::json,
                               'properties', json_build_object(
                                 'confidence', bf.confidence,
-                                'area_in_meters', bf.area_in_meters
+                                'area_in_meters', bf.area_in_meters,
+                                'source_version', bf.source_version
                               )
                             ) ORDER BY bf.confidence DESC
                           ) FILTER (WHERE bf.id IS NOT NULL) AS building_features
                         FROM (
-                          SELECT bf.id, bf.geom, bf.confidence, bf.area_in_meters
+                          SELECT bf.id, bf.geom, bf.confidence, bf.area_in_meters, bf.source_version
                           FROM building_footprints_abuja bf, search_geog
                           WHERE ST_Intersects(bf.geom, search_geog.geog) AND bf.confidence >= 0.7
-                          LIMIT 200
+                          LIMIT 400
                         ) bf, search_geog`;
                     params = [poly];
                 } else if (lat != null && lng != null) {
                     spatialSql = `
                         WITH search_geog AS (
-                          SELECT ST_Buffer(ST_GeogFromText('SRID=4326;POINT(' || $1 || ' ' || $2 || ')'), 25) AS geog
+                          SELECT ST_Buffer(ST_GeogFromText('SRID=4326;POINT(' || $1 || ' ' || $2 || ')'), 40) AS geog
                         )
                         SELECT
-                          COUNT(*)::int AS buildings_inside_count,
-                          COALESCE(SUM(bf.area_in_meters), 0)::numeric AS total_footprint_area_m2,
                           ST_Area((SELECT geog FROM search_geog))::numeric AS polygon_area_m2,
                           json_agg(
                             json_build_object(
@@ -1143,23 +1611,84 @@ router.post('/verifications/:listingId/geo-checks', verifyAdminRole, async (req,
                               'geometry', ST_AsGeoJSON(bf.geom::geometry)::json,
                               'properties', json_build_object(
                                 'confidence', bf.confidence,
-                                'area_in_meters', bf.area_in_meters
+                                'area_in_meters', bf.area_in_meters,
+                                'source_version', bf.source_version
                               )
                             ) ORDER BY bf.confidence DESC
                           ) FILTER (WHERE bf.id IS NOT NULL) AS building_features
                         FROM (
-                          SELECT bf.id, bf.geom, bf.confidence, bf.area_in_meters
+                          SELECT bf.id, bf.geom, bf.confidence, bf.area_in_meters, bf.source_version
                           FROM building_footprints_abuja bf, search_geog
                           WHERE ST_Intersects(bf.geom, search_geog.geog) AND bf.confidence >= 0.7
-                          LIMIT 200
+                          LIMIT 400
                         ) bf, search_geog`;
                     params = [lng, lat];
                 }
                 if (spatialSql) {
                     const { rows: geoRows } = await pool.query(spatialSql, params);
                     const g = geoRows[0] || {};
-                    const buildingsInside = Number(g.buildings_inside_count) || footprintResult.buildings_inside_count || 0;
-                    const footprintArea = Number(g.total_footprint_area_m2) || footprintResult.total_footprint_area_m2 || 0;
+                    const rawFeatures = (g.building_features || []).map((f) => {
+                        const sv = f?.properties?.source_version;
+                        const source = verification.mapFootprintSourceVersion(sv);
+                        return {
+                            ...f,
+                            properties: {
+                                ...(f.properties || {}),
+                                source,
+                                source_version: sv || null,
+                            },
+                            source,
+                            source_version: sv || null,
+                            confidence: f?.properties?.confidence,
+                            geom: f.geometry,
+                        };
+                    });
+
+                    // Split PostGIS rows: Google OB as primary; OSM/MS as extras for merge.
+                    const primary = rawFeatures.filter((f) => f.properties.source === 'open_buildings');
+                    const storedExtras = rawFeatures
+                        .filter((f) => f.properties.source !== 'open_buildings')
+                        .map((f) => ({
+                            type: 'Feature',
+                            geometry: f.geometry,
+                            properties: { ...f.properties },
+                        }));
+
+                    let liveOsm = [];
+                    if (lat != null && lng != null) {
+                        try {
+                            liveOsm = await fetchOsmBuildings(lat, lng, 80);
+                        } catch (osmErr) {
+                            console.warn('[geo-checks] live OSM skipped:', osmErr.message);
+                        }
+                    }
+
+                    const mergePrimary = primary.length
+                        ? primary
+                        : rawFeatures.map((f) => ({
+                            ...f,
+                            source: f.properties?.source || 'open_buildings',
+                        }));
+                    const { merged, stats: mergeStats } = mergeFootprints(
+                        mergePrimary,
+                        [...storedExtras, ...(liveOsm || [])],
+                    );
+                    // If DB had only OSM rows and no OB primary, still show them.
+                    const features = (merged && merged.length)
+                        ? merged
+                        : rawFeatures.map((f) => ({
+                            type: 'Feature',
+                            geometry: f.geometry,
+                            properties: f.properties,
+                        }));
+
+                    const buildingsInside = features.length
+                        || Number(footprintResult.buildings_inside_count)
+                        || 0;
+                    const footprintArea = features.reduce(
+                        (sum, f) => sum + (Number(f.properties?.area_in_meters) || 0),
+                        0,
+                    ) || Number(footprintResult.total_footprint_area_m2) || 0;
                     const polygonArea = g.polygon_area_m2 != null
                         ? Number(g.polygon_area_m2)
                         : (footprintResult.polygon_area_m2 ?? null);
@@ -1186,15 +1715,16 @@ router.post('/verifications/:listingId/geo-checks', verifyAdminRole, async (req,
                         ...footprintResult,
                         available: true,
                         buildings_inside_count: buildingsInside,
-                        total_footprint_area_m2: Number(footprintArea.toFixed(2)),
+                        total_footprint_area_m2: Number(Number(footprintArea).toFixed(2)),
                         polygon_area_m2: polygonArea != null ? Number(Number(polygonArea).toFixed(2)) : null,
                         coverage_ratio: coverageRatio != null ? Number(coverageRatio.toFixed(4)) : null,
                         findings: footprintResult.findings?.length ? footprintResult.findings : findings,
                         listing_polygon: poly ? (typeof poly === 'string' ? JSON.parse(poly) : poly) : null,
                         building_footprints: {
                             type: 'FeatureCollection',
-                            features: g.building_features || [],
+                            features,
                         },
+                        source_stats: mergeStats || null,
                     };
                 }
             } catch (e) {
@@ -1288,16 +1818,87 @@ router.post('/verifications/:listingId/geo-checks', verifyAdminRole, async (req,
             }
         }
 
+        // Anomaly + location ladder + capture content QA BEFORE trust.
+        // Without this, geo-only coverage stamped trust 100 / Looks solid on junk.
+        try {
+            const anomalyClient = await pool.connect();
+            try {
+                await anomalyClient.query('BEGIN');
+                await withSavepoint(anomalyClient, 'sp_geo_checks_anomaly', () =>
+                    verification.runAnomalyChecks(anomalyClient, verificationId)
+                );
+                await anomalyClient.query('COMMIT');
+            } catch (e) {
+                try { await anomalyClient.query('ROLLBACK'); } catch { /* ignore */ }
+                console.warn('[geo-checks] anomaly checks failed (non-fatal):', e.message);
+            } finally {
+                anomalyClient.release();
+            }
+        } catch (e) {
+            console.warn('[geo-checks] anomaly connect failed (non-fatal):', e.message);
+        }
+
         let trust = null;
         try {
             trust = await verification.computeTrustScore(pool, verificationId);
         } catch { /* non-fatal */ }
 
+        // ── Sentinel temporal (persist when needed / stale) ──────────────────
+        let sentinelResult = null;
+        let sentinelCached = false;
+        try {
+            const sentClient = await pool.connect();
+            try {
+                await sentClient.query('BEGIN');
+                sentinelResult = await withSavepoint(sentClient, 'sp_geo_checks_sentinel', () =>
+                    verification.runSentinelTemporalCheck(sentClient, verificationId, { force })
+                );
+                await sentClient.query('COMMIT');
+            } catch (e) {
+                try { await sentClient.query('ROLLBACK'); } catch { /* ignore */ }
+                console.warn('[geo-checks] sentinel failed (non-fatal):', e.message);
+                sentinelResult = { status: 'error', note: e.message };
+            } finally {
+                sentClient.release();
+            }
+            sentinelCached = !!(sentinelResult && sentinelResult.cached);
+            if (sentinelResult && sentinelResult.status === 'complete') {
+                try {
+                    trust = await verification.computeTrustScore(pool, verificationId);
+                } catch { /* non-fatal */ }
+            }
+        } catch (e) {
+            console.warn('[geo-checks] sentinel connect failed (non-fatal):', e.message);
+            sentinelResult = { status: 'error', note: e.message };
+        }
+
+        // Soft AI auto-notify when geo/AI vision raised clear problems (never blocks).
+        let autoWhatsapp = null;
+        try {
+            if (listingId && verificationId) {
+                const ops = require('../services/intakeSellerOps');
+                autoWhatsapp = await ops.maybeAutoNotifyVerificationProblems({
+                    listingId,
+                    verificationId,
+                    trigger: force ? 'geo_checks_force' : 'geo_checks',
+                });
+            }
+        } catch (waErr) {
+            console.warn('[geo-checks] auto WhatsApp soft-fail:', waErr.message);
+            autoWhatsapp = { ok: false, skipped: false, error: waErr.message };
+        }
+
         res.json({
             footprint: footprintResult,
             satellite: satelliteResult,
-            cached: { footprint: footprintCached, satellite: satelliteCached },
+            sentinel: sentinelResult,
+            cached: {
+                footprint: footprintCached,
+                satellite: satelliteCached,
+                sentinel: sentinelCached,
+            },
             trust,
+            auto_whatsapp: autoWhatsapp,
         });
     } catch (err) {
         console.error('[geo-checks]', err.message);
@@ -1307,6 +1908,43 @@ router.post('/verifications/:listingId/geo-checks', verifyAdminRole, async (req,
 
 // Resolve a single finding. Reviewer says either 'resolved' (the issue was
 // fixed) or 'waived' (we accept the risk; mandatory note).
+router.patch('/verifications/:id/price-opinion', verifyAdminRole, async (req, res) => {
+    try {
+        const { low, mid, high } = req.body;
+        // Find the most recent price opinion for this verification
+        const { rows: po } = await pool.query(
+            `SELECT id FROM listing_price_opinions WHERE verification_id = $1 ORDER BY created_at DESC LIMIT 1`,
+            [req.params.id]
+        );
+        if (po.length === 0) return res.status(404).json({ error: 'Price opinion not found' });
+        
+        await pool.query(
+            `UPDATE listing_price_opinions 
+             SET low_ngn = $1, mid_ngn = $2, high_ngn = $3 
+             WHERE id = $4`,
+            [low || null, mid || null, high || null, po[0].id]
+        );
+        res.json({ ok: true });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+router.patch('/findings/:findingId/payload', verifyAdminRole, async (req, res) => {
+    try {
+        const { rows } = await pool.query(
+            `UPDATE verification_findings 
+             SET payload = payload || $1::jsonb, updated_at = NOW() 
+             WHERE id::text = $2 RETURNING *`,
+            [JSON.stringify(req.body.payload), req.params.findingId]
+        );
+        if (rows.length === 0) return res.status(404).json({ error: 'Finding not found' });
+        res.json(rows[0]);
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
 router.patch('/findings/:findingId', verifyAdminRole, async (req, res) => {
     const body = req.body || {};
     // Accept `status` as a legacy alias — some clients sent {"status":"waived"}.
@@ -1368,19 +2006,32 @@ router.patch('/findings/:findingId', verifyAdminRole, async (req, res) => {
 });
 
 // The decision endpoint. The single function that flips a listing from
-// 'submitted' to 'verified' (or 'rejected'). Refuses to verify while any
-// 'block' finding is still open — the rule lives here, not in the UI.
+// 'submitted' to 'verified' (or 'rejected' / 'needs_info'). Refuses to verify
+// while any 'block' finding is still open — the rule lives here, not in the UI.
+// Needs info / Rejected soft-notify the lister on WhatsApp (never blocks status).
 router.post('/verifications/:listingId/decision', verifyAdminRole, async (req, res) => {
-    const { decision, reason, reviewer_user_id } = req.body || {};
+    const { decision, reason, reviewer_user_id, notify_whatsapp } = req.body || {};
     if (!['verified', 'rejected', 'needs_info'].includes(decision)) {
         return res.status(400).json({ error: "decision must be 'verified','rejected', or 'needs_info'" });
     }
 
+    const reasonText = reason == null ? '' : String(reason).trim();
+    if ((decision === 'rejected' || decision === 'needs_info') && !reasonText) {
+        return res.status(400).json({
+            error: decision === 'rejected'
+                ? 'A rejection reason is required'
+                : 'A needs-info reason is required',
+        });
+    }
+
     const client = await pool.connect();
+    let listingId = null;
+    let listingRow = null;
+    let trust = null;
     try {
         await client.query('BEGIN');
 
-        const listingId = await resolveListingIdForVerificationParam(client, req.params.listingId);
+        listingId = await resolveListingIdForVerificationParam(client, req.params.listingId);
         if (!listingId) {
             await client.query('ROLLBACK');
             return res.status(404).json({ error: 'Property not found' });
@@ -1407,7 +2058,8 @@ router.post('/verifications/:listingId/decision', verifyAdminRole, async (req, r
             }
             await client.query(
                 `UPDATE listing_verifications
-                 SET verified_by_user_id = $1, verified_at = NOW(), updated_at = NOW()
+                 SET verified_by_user_id = $1, verified_at = NOW(),
+                     rejection_reason = NULL, updated_at = NOW()
                  WHERE id = $2`,
                 [reviewer_user_id || null, verificationId]
             );
@@ -1415,32 +2067,33 @@ router.post('/verifications/:listingId/decision', verifyAdminRole, async (req, r
             // Promote to structured property_id PB-string on verification if not already present.
             // Never fail the verify decision if ID generation errors — visibility flip is the priority.
             try {
-                const { rows: propData } = await client.query(
-                    `SELECT property_id, city, location FROM properties WHERE id::text = $1`,
-                    [listingId]
-                );
-                if (propData.length > 0 && !propData[0].property_id) {
+            const { rows: propData } = await client.query(
+                `SELECT property_id, city, location FROM properties WHERE id::text = $1`,
+                [listingId]
+            );
+            if (propData.length > 0 && !propData[0].property_id) {
                     const cityCode = getCityCode(propData[0].city || propData[0].location || '') || 'ABJ';
                     const generatedId = await generatePropertyId(cityCode);
-
-                    await client.query(
-                        `UPDATE properties SET property_id = $1, updated_at = NOW() WHERE id::text = $2`,
-                        [generatedId, listingId]
-                    );
-
-                    await client.query(
-                        `UPDATE listing_verifications SET listing_id = $1, updated_at = NOW() WHERE listing_id::text = $2`,
-                        [generatedId, listingId]
-                    );
+                
+                await client.query(
+                    `UPDATE properties SET property_id = $1, updated_at = NOW() WHERE id::text = $2`,
+                    [generatedId, listingId]
+                );
+                
+                await client.query(
+                    `UPDATE listing_verifications SET listing_id = $1, updated_at = NOW() WHERE listing_id::text = $2`,
+                    [generatedId, listingId]
+                );
                 }
             } catch (idErr) {
                 console.error('[POST /admin/verifications/:id/decision] property_id promote skipped:', idErr.message);
             }
-        } else if (decision === 'rejected') {
+        } else if (decision === 'rejected' || decision === 'needs_info') {
+            // Store ops reason for both rejected and needs_info (agency portal + WA copy).
             await client.query(
                 `UPDATE listing_verifications SET rejection_reason = $1, updated_at = NOW()
                  WHERE id = $2`,
-                [reason || null, verificationId]
+                [reasonText, verificationId]
             );
         }
 
@@ -1464,16 +2117,48 @@ router.post('/verifications/:listingId/decision', verifyAdminRole, async (req, r
         // Legacy auto-agency-from-owner path removed: properties.owner_id does not
         // exist in production. Agency ownership is set at listing create/edit time.
 
-        const trust = await verification.computeTrustScore(client, verificationId);
+        trust = await verification.computeTrustScore(client, verificationId);
+        listingRow = lrows[0];
 
         await client.query('COMMIT');
-        res.json({ listing: lrows[0], trust });
     } catch (err) {
         await client.query('ROLLBACK');
-        res.status(500).json({ error: err.message });
+        return res.status(500).json({ error: err.message });
     } finally {
         client.release();
     }
+
+    // Soft WhatsApp after commit — never roll back status if Twilio fails.
+    let whatsapp = null;
+    const shouldNotify =
+        (decision === 'rejected' || decision === 'needs_info') &&
+        notify_whatsapp !== false &&
+        notify_whatsapp !== 'false';
+    if (shouldNotify && listingId) {
+        try {
+            const ops = require('../services/intakeSellerOps');
+            whatsapp = await ops.notifyListingDecisionWhatsApp({
+                listingId,
+                decision,
+                reason: reasonText,
+                source: 'ops',
+                // Ops explicitly acted — allow re-send even if AI already messaged.
+                skipDedupe: true,
+            });
+        } catch (waErr) {
+            console.warn(
+                '[POST /admin/verifications/:id/decision] WhatsApp soft-fail:',
+                waErr.message,
+            );
+            whatsapp = {
+                ok: false,
+                error: waErr.message || 'WhatsApp failed',
+                skipped: false,
+            };
+        }
+    }
+
+    res.json({ listing: listingRow, trust, whatsapp });
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1575,26 +2260,22 @@ async function bucketObjectUrlLinked(url) {
 
 /** Scan agency-listings/** ; orphans = objects not referenced on any property row or property_images.url */
 async function scanAgencyListingOrphans(maxScan) {
-    const bucketName = process.env.GCS_BUCKET || 'propabridge-listings-us';
+    const bucketName = listingsBucket();
     const prefix = 'agency-listings/';
-    const PUBLIC = `https://${CDN_DOMAIN}/`;
-    const storage = new Storage();
-    const bucket = storage.bucket(bucketName);
-    const [files] = await bucket.getFiles({ prefix });
+    const files = await listKeys(prefix, maxScan);
 
     const orphans = [];
     let scanned = 0;
-    for (const f of files) {
-        if (f.name.endsWith('/')) continue;
-        const parts = f.name.split('/');
+    for (const name of files) {
+        const parts = name.split('/');
         if (parts[0] !== 'agency-listings' || parts.length < 3) continue;
         if (scanned >= maxScan) break;
         scanned += 1;
 
-        const url = `${PUBLIC}${f.name}`;
+        const url = publicUrlForKey(name);
         const linked = await bucketObjectUrlLinked(url);
         if (!linked) {
-            orphans.push({ url, path: f.name, agency_id: parts[1] });
+            orphans.push({ url, path: name, agency_id: parts[1] });
         }
     }
     return { orphans, scanned, bucketName };
@@ -1633,7 +2314,7 @@ router.post('/orphan-bucket-images/delete', verifyAdminRole, express.json(), asy
 
     if (!dryRun && !confirm) {
         return res.status(400).json({
-            error: 'Confirmation required for GCS delete',
+            error: 'Confirmation required for orphan delete',
             hint: 'Pass confirm=DELETE_ORPHANS (query or body) or dryRun: true',
         });
     }
@@ -1653,12 +2334,10 @@ router.post('/orphan-bucket-images/delete', verifyAdminRole, express.json(), asy
             });
         }
 
-        const storage = new Storage();
-        const bucket = storage.bucket(bucketName);
         let deleted = 0;
         for (const o of orphans) {
             try {
-                await bucket.file(o.path).delete();
+                await deleteObject(o.path);
                 deleted += 1;
             } catch (e) {
                 failed.push({ path: o.path, error: e.message || String(e) });
@@ -1681,7 +2360,7 @@ router.post('/orphan-bucket-images/delete', verifyAdminRole, express.json(), asy
 
 // POST /admin/orphan-bucket-images/attach — body: { path, propertyId }
 router.post('/orphan-bucket-images/attach', verifyAdminRole, express.json(), async (req, res) => {
-    const bucketName = process.env.GCS_BUCKET || 'propabridge-listings-us';
+    const bucketName = listingsBucket();
     const PUBLIC = `https://${CDN_DOMAIN}/`;
 
     const objectPath = req.body && req.body.path;
@@ -1744,7 +2423,7 @@ router.post('/orphan-bucket-images/attach', verifyAdminRole, express.json(), asy
 // ─────────────────────────────────────────────────────────────────────────────
 // POST /admin/import-bucket-images
 //
-// Walks gs://propabridge-listings-us/{admin-listings,agency-listings}/** and:
+// Walks listings-bucket {admin-listings,agency-listings}/** and:
 //   - if the URL is already referenced by a properties row (in images JSONB
 //     or cover_image_url), counts it as already_linked and ensures a
 //     property_images row exists.
@@ -1755,9 +2434,8 @@ router.post('/orphan-bucket-images/attach', verifyAdminRole, express.json(), asy
 // Idempotent — safe to re-run.
 
 router.post('/import-bucket-images', verifyAdminRole, async (req, res) => {
-    const bucketName = process.env.GCS_BUCKET || 'propabridge-listings-us';
+    const bucketName = listingsBucket();
     const prefixes   = ['admin-listings/', 'agency-listings/'];
-    const PUBLIC     = `https://storage.googleapis.com/${bucketName}/`;
 
     const stats = {
         total_objects: 0,
@@ -1770,15 +2448,11 @@ router.post('/import-bucket-images', verifyAdminRole, async (req, res) => {
     const sample_rows = [];
 
     try {
-        const storage = new Storage();
-        const bucket  = storage.bucket(bucketName);
-
         for (const prefix of prefixes) {
-            const [files] = await bucket.getFiles({ prefix });
-            for (const f of files) {
-                if (f.name.endsWith('/')) continue;
+            const files = await listKeys(prefix, 15000);
+            for (const name of files) {
                 stats.total_objects += 1;
-                const url = `${PUBLIC}${f.name}`;
+                const url = publicUrlForKey(name);
 
                 // Try to find a properties row that already references this URL.
                 // Priority 1: property_media (the source of truth)
@@ -2077,7 +2751,7 @@ router.post('/manual-footprint-check', verifyAdminRole, async (req, res) => {
 });
 
 // ── POST /admin/manual-satellite-analysis ────────────────────────────────────
-// Runs Gemini Vision on the satellite image of raw coordinates. Gemini is the
+// Runs Amazon Nova Pro Vision on the satellite image of raw coordinates. Nova is the
 // LIVE GROUND TRUTH — what it sees on current satellite imagery is the primary
 // verification. Open Buildings (2023 snapshot) + OSM (live community-edited)
 // serve as corroborating reference datasets, not the source of truth.
@@ -2089,11 +2763,13 @@ router.post('/manual-satellite-analysis', verifyAdminRole, async (req, res) => {
         return res.status(400).json({ error: 'Valid latitude and longitude are required.' });
     }
 
-    const googleKey = process.env.GOOGLE_MAPS_KEY || process.env.GOOGLE_MAPS_API_KEY || process.env.GOOGLE_CLOUD_API_KEY || process.env.GEMINI_API_KEY || '';
+    const googleKey = process.env.GOOGLE_MAPS_KEY || process.env.GOOGLE_MAPS_API_KEY || process.env.GOOGLE_CLOUD_API_KEY || '';
     if (!googleKey) return res.status(503).json({ error: 'No Google API key configured for Maps Static API.' });
 
-    const geminiKey = process.env.GEMINI_API_KEY;
-    if (!geminiKey) return res.status(503).json({ error: 'GEMINI_API_KEY not configured.' });
+    const { bedrockConfigured, converseJson } = require('../services/bedrock');
+    if (!bedrockConfigured()) {
+        return res.status(503).json({ error: 'Propa AI Vision is not configured.' });
+    }
 
     try {
         // Parse declared polygon if provided
@@ -2230,11 +2906,7 @@ router.post('/manual-satellite-analysis', verifyAdminRole, async (req, res) => {
             fetchJson(streetViewMetaUrl).catch(() => null),
         ]);
 
-        const base64Image = imageBuffer.toString('base64');
         const streetViewAvailable = streetViewMeta?.status === 'OK';
-        const base64StreetView = (streetViewAvailable && streetViewBuffer)
-            ? streetViewBuffer.toString('base64')
-            : null;
         const propType = property_type || 'property';
         const propTypeLower = propType.toLowerCase();
 
@@ -2279,10 +2951,7 @@ router.post('/manual-satellite-analysis', verifyAdminRole, async (req, res) => {
                 .map(p => ({ name: p.name, types: (p.types || []).slice(0, 2), vicinity: p.vicinity }));
         }
 
-        // 4. Gemini Vision — live ground truth prompt
-        const genAI = new GoogleGenerativeAI(geminiKey);
-        const model = genAI.getGenerativeModel({ model: process.env.GEMINI_VISION_MODEL || 'gemini-3.1-pro-preview' });
-
+        // 4. Amazon Nova Pro — live ground truth prompt
         const totalOverlays = overlayPaths.length;
         const hasDeclared = !!declaredPolygon;
 
@@ -2373,21 +3042,25 @@ Return ONLY valid JSON in this exact shape — all counts refer to ONLY what's i
 
 ${verification.VISION_OUTPUT_DISCIPLINE}`;
 
-        // Build the content parts
-        const contentParts = [
-            { inlineData: { data: base64Image, mimeType: 'image/png' } },
-        ];
-        if (base64StreetView) {
-            contentParts.push({ inlineData: { data: base64StreetView, mimeType: 'image/jpeg' } });
+        const images = [{ bytes: imageBuffer, mimeType: 'image/png' }];
+        if (streetViewAvailable && streetViewBuffer) {
+            images.push({ bytes: streetViewBuffer, mimeType: 'image/jpeg' });
         }
-        contentParts.push({ text: prompt });
 
-        const result = await model.generateContent(contentParts);
-
-        const raw = result.response.text().trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
         let analysis;
-        try { analysis = JSON.parse(raw); } catch {
-            return res.status(500).json({ error: 'Gemini returned non-JSON.', raw });
+        try {
+            analysis = await converseJson({
+                prompt,
+                images,
+                tier: 'vision',
+                temperature: 0.1,
+                maxTokens: 2048,
+            });
+        } catch (e) {
+            return res.status(502).json({
+                error: 'AI Vision analysis failed. Try again shortly.',
+                detail: String(e.message || e).slice(0, 280),
+            });
         }
 
         // Model output is untrusted input. Strip watermark readings ("Imagery date
@@ -2656,6 +3329,20 @@ router.post('/notifications/ingest', verifyAdminRole, async (req, res) => {
     } catch (err) {
         console.error('[admin/notifications] ingest', err.message);
         res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+/**
+ * Re-run the capture → gallery backfill without a redeploy. It also runs on
+ * every boot; this route exists so ops can trigger it after a late capture.
+ */
+router.post('/maintenance/backfill-capture-media', verifyAdminRole, async (req, res) => {
+    try {
+        const { backfillCaptureMedia } = require('../db/backfill-capture-media');
+        const result = await backfillCaptureMedia();
+        res.json(result);
+    } catch (err) {
+        res.status(500).json({ ok: false, error: err.message });
     }
 });
 

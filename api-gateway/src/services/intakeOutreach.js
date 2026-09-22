@@ -14,6 +14,9 @@ const KINDS = new Set([
     'capture_nudge',
     'price_suggest',
     'agency_invite',
+    'needs_info_decision',
+    'rejected_decision',
+    'ai_needs_info',
 ]);
 
 const KIND_LABELS = {
@@ -22,6 +25,9 @@ const KIND_LABELS = {
     capture_nudge: 'Capture nudge',
     price_suggest: 'Price suggest',
     agency_invite: 'Agency invite',
+    needs_info_decision: 'Needs info (ops)',
+    rejected_decision: 'Rejected (ops)',
+    ai_needs_info: 'Needs info (AI)',
 };
 
 const RECENT_HOURS = Math.max(1, Number(process.env.INTAKE_OUTREACH_RECENT_HOURS) || 24);
@@ -30,6 +36,9 @@ function mapNotifyKind(kind) {
     if (kind === 'nudge') return 'capture_nudge';
     if (kind === 'missing_info') return 'missing_info';
     if (kind === 'invite' || kind === 'capture' || !kind) return 'capture_request';
+    if (kind === 'needs_info_decision' || kind === 'ai_needs_info' || kind === 'rejected_decision') {
+        return kind;
+    }
     if (KINDS.has(kind)) return kind;
     return 'capture_request';
 }
@@ -280,13 +289,15 @@ async function summarizeOutreachForPending(rows) {
     const byId = new Map(ids.map((id) => [id, { ...empty, counts: {} }]));
 
     try {
+        // Prefer last successful send for the "Capture WA · …" cue; keep failed
+        // separately so UI never treats Twilio-accepted-then-undelivered as success.
         const { rows: events } = await pool.query(
             `SELECT DISTINCT ON (pending_listing_id)
                 pending_listing_id::text AS pending_listing_id,
                 kind, status, sent_at, message_sid, message_preview, phone
              FROM intake_outreach_events
              WHERE pending_listing_id = ANY($1::uuid[])
-               AND status IN ('sent', 'mock', 'failed')
+               AND status IN ('sent', 'mock')
              ORDER BY pending_listing_id, sent_at DESC`,
             [ids],
         );

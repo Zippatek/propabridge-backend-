@@ -283,7 +283,11 @@ async function verifyFirebaseToken(req, res, next) {
   if (match && jwtSecret) {
     try {
       const payload = _jwtVerify(match[1], jwtSecret);
-      req.user = { uid: normalizeUserId(payload.sub), id: normalizeUserId(payload.sub) };
+      req.user = {
+        uid: normalizeUserId(payload.sub),
+        id: normalizeUserId(payload.sub),
+        email: payload.email || null,
+      };
       return next();
     } catch (_) { /* fall through to Firebase */ }
   }

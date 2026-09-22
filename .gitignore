@@ -49,3 +49,6 @@ logs/
 *.log
 api-gateway/.env
 api-gateway/public/uploads/
+
+# Large geo archives (mirror in gs://propabridge-listings-us/geo/)
+data/geo/

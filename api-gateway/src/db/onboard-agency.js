@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /**
- * Onboard a new affiliate agency from the CLI.
+ * Onboard a new partner agency from the CLI.
  *
  * Usage (interactive):
  *   npm run agency:onboard
  *
  * Usage (non-interactive — for CI / scripts):
  *   AGENCY_NAME="Sites & Lifestyle" \
- *   AGENCY_EMAIL=affiliateships@sitesandlifestyle.com \
+ *   AGENCY_EMAIL=partnerships@sitesandlifestyle.com \
  *   AGENCY_PASSWORD='strong-temp-password' \
  *   AGENCY_COMMISSION_RATE=0.05 \
  *   AGENCY_PHONE='+2348012345678' \
