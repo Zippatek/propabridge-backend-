@@ -3,14 +3,24 @@
  * gs://propabridge-listings-us. Set MEDIA_STORAGE=gcs only for local GCS.
  */
 
-const {
-    S3Client,
-    PutObjectCommand,
-    GetObjectCommand,
-    DeleteObjectCommand,
-    ListObjectsV2Command,
-} = require('@aws-sdk/client-s3');
-const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
+let S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectCommand, ListObjectsV2Command;
+try {
+    const aws = require('@aws-sdk/client-s3');
+    S3Client = aws.S3Client;
+    PutObjectCommand = aws.PutObjectCommand;
+    GetObjectCommand = aws.GetObjectCommand;
+    DeleteObjectCommand = aws.DeleteObjectCommand;
+    ListObjectsV2Command = aws.ListObjectsV2Command;
+} catch (e) {
+    // Optional in local dev when aws-sdk is not installed
+}
+
+let getSignedUrl;
+try {
+    getSignedUrl = require('@aws-sdk/s3-request-presigner').getSignedUrl;
+} catch (e) {
+    // Optional in local dev
+}
 const { Storage } = require('@google-cloud/storage');
 const {
     GCS_BUCKET,

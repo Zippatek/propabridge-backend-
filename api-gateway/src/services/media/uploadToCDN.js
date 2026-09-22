@@ -3,14 +3,28 @@
  * Handles physical persistence to AWS S3.
  */
 
-const { S3Client, PutObjectCommand } = require('@aws-sdk/client-s3');
+let S3Client, PutObjectCommand;
+try {
+    const aws = require('@aws-sdk/client-s3');
+    S3Client = aws.S3Client;
+    PutObjectCommand = aws.PutObjectCommand;
+} catch (e) {
+    // Optional in local dev when aws-sdk is not installed
+}
 const { v4: uuidv4 } = require('uuid');
 const sharp = require('sharp');
 
 // -- S3 SETUP --
-const s3Client = new S3Client({
-    region: (process.env.AWS_REGION || 'us-east-1').trim().replace(/['"]/g, '')
-});
+let s3Client = null;
+if (S3Client) {
+    try {
+        s3Client = new S3Client({
+            region: (process.env.AWS_REGION || 'us-east-1').trim().replace(/['"]/g, '')
+        });
+    } catch (e) {
+        // Ignored in dev
+    }
+}
 const s3BucketName = (process.env.S3_BUCKET || 'propabridge-listings-099623381267').trim().replace(/['"]/g, '');
 
 // The custom domain for production media (canonical path; see publicMediaUrl.js for serving)
