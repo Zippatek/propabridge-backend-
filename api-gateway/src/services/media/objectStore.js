@@ -3,14 +3,24 @@
  * gs://propabridge-listings-us. Set MEDIA_STORAGE=gcs only for local GCS.
  */
 
-const {
-    S3Client,
-    PutObjectCommand,
-    GetObjectCommand,
-    DeleteObjectCommand,
-    ListObjectsV2Command,
-} = require('@aws-sdk/client-s3');
-const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
+let S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectCommand, ListObjectsV2Command;
+try {
+    const aws = require('@aws-sdk/client-s3');
+    S3Client = aws.S3Client;
+    PutObjectCommand = aws.PutObjectCommand;
+    GetObjectCommand = aws.GetObjectCommand;
+    DeleteObjectCommand = aws.DeleteObjectCommand;
+    ListObjectsV2Command = aws.ListObjectsV2Command;
+} catch (e) {
+    // Optional in local dev when aws-sdk is not installed
+}
+
+let getSignedUrl;
+try {
+    getSignedUrl = require('@aws-sdk/s3-request-presigner').getSignedUrl;
+} catch (e) {
+    // Optional in local dev
+}
 const { Storage } = require('@google-cloud/storage');
 const {
     GCS_BUCKET,
@@ -78,16 +88,32 @@ async function putObject({ key, buffer, contentType, cacheControl, isPublic = tr
     logBackendOnce();
 
     if (usesS3()) {
-        await s3().send(
-            new PutObjectCommand({
-                Bucket: S3_BUCKET,
-                Key: objectKey,
-                Body: buffer,
-                ContentType: type,
-                CacheControl: cache,
-            }),
-        );
-        return publicUrlForKey(objectKey);
+        try {
+            await s3().send(
+                new PutObjectCommand({
+                    Bucket: S3_BUCKET,
+                    Key: objectKey,
+                    Body: buffer,
+                    ContentType: type,
+                    CacheControl: cache,
+                }),
+            );
+            return publicUrlForKey(objectKey);
+        } catch (s3Err) {
+            if (process.env.NODE_ENV !== 'production') {
+                console.warn('[objectStore] S3 upload failed in development, saving to local disk:', s3Err.message);
+                const fs = require('fs');
+                const path = require('path');
+                const localDir = path.resolve(__dirname, '../../../public/uploads', path.dirname(objectKey));
+                if (!fs.existsSync(localDir)) fs.mkdirSync(localDir, { recursive: true });
+                const localPath = path.join(localDir, path.basename(objectKey));
+                await fs.promises.writeFile(localPath, buffer);
+                const port = process.env.PORT || 5001;
+                const baseHost = process.env.BACKEND_PUBLIC_BASE || `http://localhost:${port}`;
+                return `${baseHost}/uploads/${objectKey}`;
+            }
+            throw s3Err;
+        }
     }
 
     const file = gcsBucket().file(objectKey);
@@ -209,11 +235,20 @@ async function signedGetUrl(key, expiresInSeconds = 7 * 24 * 60 * 60) {
     const objectKey = String(key || '').replace(/^\/+/, '');
     logBackendOnce();
     if (usesS3()) {
-        return getSignedUrl(
-            s3(),
-            new GetObjectCommand({ Bucket: S3_BUCKET, Key: objectKey }),
-            { expiresIn: expiresInSeconds },
-        );
+        try {
+            return await getSignedUrl(
+                s3(),
+                new GetObjectCommand({ Bucket: S3_BUCKET, Key: objectKey }),
+                { expiresIn: expiresInSeconds },
+            );
+        } catch (err) {
+            if (process.env.NODE_ENV !== 'production') {
+                const port = process.env.PORT || 5001;
+                const baseHost = process.env.BACKEND_PUBLIC_BASE || `http://localhost:${port}`;
+                return `${baseHost}/uploads/${objectKey}`;
+            }
+            throw err;
+        }
     }
     const file = gcsBucket().file(objectKey);
     const [url] = await file.getSignedUrl({

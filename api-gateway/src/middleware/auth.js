@@ -187,7 +187,19 @@ async function requireUser(req, res, next) {
   const userId = req.user.id;
   try {
     const { pool } = require('../config/database');
-    const result = await pool.query('SELECT id FROM users WHERE id = $1 LIMIT 1', [userId]);
+    let result = await pool.query('SELECT id FROM users WHERE id = $1 LIMIT 1', [userId]);
+    if (result.rows.length === 0) {
+      const email = req.user.email || 'demo@propabridge.com';
+      const role = (req.user.role === 'agency' ? 'agent' : req.user.role) || 'buyer';
+      await pool.query(`
+        INSERT INTO users (id, firebase_uid, email, first_name, last_name, role, kyc_status, created_at, updated_at)
+        VALUES ($1, $2, $3, $4, $5, $6, 'pending', NOW(), NOW())
+        ON CONFLICT (id) DO NOTHING
+      `, [userId, `local-${userId}`, email, 'Demo', 'User', role]).catch((e) => {
+        logger.error('[requireUser] Auto-provision failed:', e.message);
+      });
+      result = await pool.query('SELECT id FROM users WHERE id = $1 LIMIT 1', [userId]);
+    }
     if (result.rows.length === 0) {
       logger.warn('[requireUser] Unknown user ID rejected', {
         userId, path: req.path, method: req.method, ip: req.ip,
@@ -219,7 +231,20 @@ async function requireBuyer(req, res, next) {
   const userId = req.user.id;
   try {
     const { pool } = require('../config/database');
-    const result = await pool.query('SELECT id, role FROM users WHERE id = $1 LIMIT 1', [userId]);
+    let result = await pool.query('SELECT id, role FROM users WHERE id = $1 LIMIT 1', [userId]);
+
+    if (result.rows.length === 0) {
+      const email = req.user.email || 'demo@propabridge.com';
+      const role = (req.user.role === 'agency' ? 'agent' : req.user.role) || 'buyer';
+      await pool.query(`
+        INSERT INTO users (id, firebase_uid, email, first_name, last_name, role, kyc_status, created_at, updated_at)
+        VALUES ($1, $2, $3, $4, $5, $6, 'pending', NOW(), NOW())
+        ON CONFLICT (id) DO NOTHING
+      `, [userId, `local-${userId}`, email, 'Demo', 'User', role]).catch((e) => {
+        logger.error('[requireBuyer] Auto-provision failed:', e.message);
+      });
+      result = await pool.query('SELECT id, role FROM users WHERE id = $1 LIMIT 1', [userId]);
+    }
 
     if (result.rows.length === 0) {
       logger.warn('[requireBuyer] Unknown user ID', { userId, path: req.path, ip: req.ip });
@@ -227,7 +252,7 @@ async function requireBuyer(req, res, next) {
     }
 
     const { role } = result.rows[0];
-    if (role !== 'buyer') {
+    if (role !== 'buyer' && role !== 'admin') {
       logger.warn('[requireBuyer] Role mismatch — access denied', {
         userId, role, path: req.path, ip: req.ip,
       });

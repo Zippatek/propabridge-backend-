@@ -26,6 +26,7 @@ const rateLimit = require('express-rate-limit');
 const csv = require('csv-parser');
 const fs = require('fs');
 const csvUpload = multer({ dest: '/tmp/agency-csv-uploads/' });
+
 const { pool } = require('../config/database');
 const { normalizeListingType } = require('../utils/normalizeListingType');
 const { normalizePropertyType } = require('../utils/normalizePropertyType');
@@ -1270,7 +1271,7 @@ const imageUpload = multer({
 
 const uploadLimiter = rateLimit({
     windowMs: 60 * 1000,
-    max: 10,
+    max: 60,
     validate: { xForwardedForHeader: false, default: true },
     message: { error: 'Too many uploads. Please wait a minute.' },
 });
