@@ -6,7 +6,8 @@
  * NOTE: Transitioned from 'listings' table to 'properties' table (Framer Source)
  */
 
-const { pool } = require('../config/database');
+const dbConfig = require('../config/database');
+const { pool } = dbConfig;
 const { normalizePropertyType } = require('../utils/normalizePropertyType');
 const {
     toPublicMediaUrl,
@@ -760,7 +761,24 @@ async function getProperties(filters = {}) {
 
     // LEFT JOINs are intentional: pre-VOS listings have no verification /
     // certificate rows — columns come back null and mapPropertyRow stays safe.
-    const query = `
+    const isMock = dbConfig.isMock;
+    const query = isMock
+        ? `
+        SELECT properties.*,
+            lv.trust_score AS trust_score,
+            lv.trust_score_band AS trust_score_band,
+            NULL AS certificate_id,
+            NULL AS vos_tier,
+            NULL AS vos_badge,
+            NULL AS vos_trust_score,
+            NULL AS vo_public_id
+        FROM properties
+        LEFT JOIN listing_verifications lv ON lv.listing_id = properties.property_id
+        ${whereClause}
+        ORDER BY properties.featured DESC, COALESCE(properties.sort_order, 0) DESC, properties.updated_at DESC
+        LIMIT ${limitPlaceholder}
+        `
+        : `
         SELECT properties.*,
             lv.trust_score AS trust_score,
             lv.trust_score_band AS trust_score_band,
@@ -804,8 +822,20 @@ async function getProperties(filters = {}) {
 }
 
 async function getProperty(propertyId) {
-    const result = await pool.query(
-        `SELECT p.*,
+    const isMock = dbConfig.isMock;
+    const query = isMock
+        ? `SELECT p.*,
+            lv.trust_score AS trust_score,
+            lv.trust_score_band AS trust_score_band,
+            NULL AS certificate_id,
+            NULL AS vos_tier,
+            NULL AS vos_badge,
+            NULL AS vos_trust_score,
+            NULL AS vo_public_id
+        FROM properties p
+        LEFT JOIN listing_verifications lv ON lv.listing_id = p.property_id
+        WHERE p.details->>'external_property_id' = $1 OR p.id::text = $1 OR p.slug = $1 OR p.property_id = $1`
+        : `SELECT p.*,
             lv.trust_score AS trust_score,
             lv.trust_score_band AS trust_score_band,
             vos.certificate_id,
@@ -836,9 +866,9 @@ async function getProperty(propertyId) {
             ORDER BY o.delivered_at DESC NULLS LAST
             LIMIT 1
         ) vo ON true
-        WHERE p.details->>'external_property_id' = $1 OR p.id::text = $1 OR p.slug = $1 OR p.property_id = $1`,
-        [propertyId]
-    );
+        WHERE p.details->>'external_property_id' = $1 OR p.id::text = $1 OR p.slug = $1 OR p.property_id = $1`;
+
+    const result = await pool.query(query, [propertyId]);
     if (!result.rows[0]) return null;
     
     const property = mapPropertyRow(result.rows[0]);

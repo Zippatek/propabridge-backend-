@@ -843,7 +843,8 @@ class LazyPool extends EventEmitter {
                     ['title_documents', 'VARCHAR[]'],
                     ['is_land', 'BOOLEAN DEFAULT FALSE'],
                     ['has_site_plan', 'BOOLEAN DEFAULT FALSE'],
-                    ['virtual_tour_url', 'VARCHAR']
+                    ['virtual_tour_url', 'VARCHAR'],
+                    ['property_id', 'VARCHAR']
                 ];
                 for (const [colName, colType] of propertiesColumns) {
                     try {
@@ -863,7 +864,7 @@ class LazyPool extends EventEmitter {
                         'estate_name', 'favorites', 'featured', 'has_site_plan', 'id', 'intent',
                         'is_estate_unit', 'is_land', 'latitude', 'listing_type', 'longitude', 'neighborhood',
                         'payment_plan', 'plan_file_name', 'plan_url', 'plot_number', 'polygon_geojson',
-                        'power_supply', 'previous_price', 'price', 'propabridge_commission_pct', 'property_type',
+                        'power_supply', 'previous_price', 'price', 'property_id', 'propabridge_commission_pct', 'property_type',
                         'road_access', 'search_keywords', 'selling_entity_legal_name', 'selling_entity_type',
                         'service_charge_ngn_per_year', 'sewage', 'size_sqm', 'slug', 'sort_order', 'status',
                         'summary', 'title', 'title_documents', 'title_file_no', 'title_holder_name',
